@@ -25,7 +25,7 @@ const CITY_CHANGE_START = 6146u;
 //no node: a ray that can't hit anything, see getCityStart
 const CITY_NONE = 0xFFFFFFFFu;
 
-//the nodes, records and edges (see CityTraceBlock) are in cityBuffer: array<vec4<f32>>, which the including shader
+//the nodes, records and points (see CityTraceBlock) are in cityBuffer: array<vec4<f32>>, which the including shader
 //declares at a binding of its own (updateSkyVisibilityLightmap.wgsl, deferredShading.wgsl)
 
 //large instead of infinite for axis aligned rays, so a ray in the plane of a box side gives no NaN
@@ -46,18 +46,39 @@ fn cross2(a: vec2<f32>, b: vec2<f32>) -> f32 {
 	return a.x * b.y - a.y * b.x;
 }
 
+//the low bit of the x of a footprint point: the first point of a ring after the first, see CityTraceBlock
+const CITY_RING_START = 1u;
+
+/*
+a footprint point of the buildings (x, z) at a point index (a half vec4 index, 2 per vec4), see CityTraceBlock. ringStart:
+whether it is the first point of a ring after the first: the segment to it from the point before is no wall. Its x
+without that bit, so it is the same as the copy of the point that closes the ring
+ */
+struct CityPoint {
+	p: vec2<f32>,
+	ringStart: bool,
+}
+
+fn getCityPoint(index: u32) -> CityPoint {
+	let v = cityBuffer[index >> 1u];
+	let p = select(v.xy, v.zw, (index & 1u) != 0u);
+	let x = bitcast<u32>(p.x);
+	return CityPoint(vec2(bitcast<f32>(x & ~CITY_RING_START), p.y), (x & CITY_RING_START) != 0u);
+}
+
 /*
 whether the ray hits a building: its footprint (with its holes) extruded from its base to its flat roof, see
 intersectBuilding in cityTrace.wgsl. A wall the ray crosses between the base and the roof ends it in the loop over the
-edges. Else the point where the ray crosses the plane of the roof (from above) or of the floor (from below) is inside the
-footprint, even-odd, which takes all edges.
-r0: the building record (base, top, edgeStart, edgeCount)
+walls. Else the point where the ray crosses the plane of the roof (from above) or of the floor (from below) is inside the
+footprint, even-odd, which takes all walls. The walls are the segments between its points (rings, closed), 8 bytes a
+wall: as edges of 2 points each (16 bytes) this loop was the most of the trace of the lightmap
+r0: the building record (base, top, pointStart, pointCount)
  */
 fn hitsBuilding(ro: vec3<f32>, rd: vec3<f32>, r0: vec4<f32>) -> bool {
 	let base = r0.x;
 	let top = r0.y;
-	let edgeStart = bitcast<u32>(r0.z);
-	let edgeCount = bitcast<u32>(r0.w);
+	let pointStart = bitcast<u32>(r0.z);
+	let pointCount = bitcast<u32>(r0.w);
 
 	var tCap = -1.;
 	if(rd.y < 0. && ro.y >= top){
@@ -68,29 +89,32 @@ fn hitsBuilding(ro: vec3<f32>, rd: vec3<f32>, r0: vec4<f32>) -> bool {
 	let testCap = tCap > MIN_DIST;
 	let capPoint = ro.xz + rd.xz * tCap;
 	var inside = false;
-	for(var i = 0u; i < edgeCount; i++){
-		let e = cityBuffer[edgeStart + i];
-		let a = e.xy;
-		let b = e.zw;
-		let d = b - a;
-		let denom = cross2(rd.xz, d);
-		if(abs(denom) > 1e-20){
-			let w = a - ro.xz;
-			let t = cross2(w, d) / denom;
-			let s = cross2(w, rd.xz) / denom;
-			if(t > MIN_DIST && s >= 0. && s <= 1.){
-				let y = ro.y + rd.y * t;
-				if(y >= base && y <= top){
-					return true;
+	var a = getCityPoint(pointStart).p;
+	for(var i = 1u; i < pointCount; i++){
+		let point = getCityPoint(pointStart + i);
+		let b = point.p;
+		if(!point.ringStart){
+			let d = b - a;
+			let denom = cross2(rd.xz, d);
+			if(abs(denom) > 1e-20){
+				let w = a - ro.xz;
+				let t = cross2(w, d) / denom;
+				let s = cross2(w, rd.xz) / denom;
+				if(t > MIN_DIST && s >= 0. && s <= 1.){
+					let y = ro.y + rd.y * t;
+					if(y >= base && y <= top){
+						return true;
+					}
+				}
+			}
+			if(testCap && (a.y > capPoint.y) != (b.y > capPoint.y)){
+				let x = a.x + (capPoint.y - a.y) / (b.y - a.y) * d.x;
+				if(capPoint.x < x){
+					inside = !inside;
 				}
 			}
 		}
-		if(testCap && (a.y > capPoint.y) != (b.y > capPoint.y)){
-			let x = a.x + (capPoint.y - a.y) / (b.y - a.y) * d.x;
-			if(capPoint.x < x){
-				inside = !inside;
-			}
-		}
+		a = b;
 	}
 	return inside;
 }

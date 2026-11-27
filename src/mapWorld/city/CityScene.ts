@@ -176,12 +176,12 @@ export default class CityScene {
         words[w] = child >= CITY_LEAF ? (((child & ~CITY_LEAF) + offset) | CITY_LEAF) >>> 0 : child + offset;
       }
     }
-    //the starts of the edges of the building records, of their atlas words (a word index), their header and their
-    //wall bottoms (a half word index), and the header of the tree records
+    //the starts of the points of the building records (a half vec4 index), of their atlas words (a word index), their
+    //header and their wall bottoms (a half word index), and the header of the tree records
     const recordStart = block.nodeCount * 4;
     for (let r = 0; r < block.buildingCount; r++) {
       const w = (recordStart + r * CITY_RECORD_VEC4S) * 4;
-      words[w + 2] += offset;
+      words[w + 2] += offset * 2;
       words[w + 4] += offset * 4;
       words[w + 6] += offset;
       words[w + 7] += offset * 8;
@@ -191,7 +191,7 @@ export default class CityScene {
     this.renderer.device.queue.writeBuffer(this.buffer!, offset * 16, words.buffer, words.byteOffset, words.byteLength);
     this.tlasDirty = true;
     this.addChange(block);
-    if (LogGL.ENABLED) LogGL.log(`[CityScene] tile ${key}: ${block.buildingCount} buildings, ${block.treeCount} trees, ${block.edgeCount} edges, BVH depth ${block.depth}, ${(size * 16 / 1048576).toFixed(2)} MB, ${(this.usedVec4s * 16 / 1048576).toFixed(1)} MB used`);
+    if (LogGL.ENABLED) LogGL.log(`[CityScene] tile ${key}: ${block.buildingCount} buildings, ${block.treeCount} trees, ${block.edgeCount} walls (${block.pointCount} points), BVH depth ${block.depth}, ${(size * 16 / 1048576).toFixed(2)} MB, ${(this.usedVec4s * 16 / 1048576).toFixed(1)} MB used`);
   }
 
   //the box of the buildings of the block and how far around them they change the sky visibility

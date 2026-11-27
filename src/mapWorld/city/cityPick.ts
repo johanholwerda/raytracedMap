@@ -1,4 +1,4 @@
-import { CITY_LEAF, CITY_RECORD_VEC4S, CITY_TREE, CITY_TREE_VEC4S } from './cityLayout';
+import { CITY_LEAF, CITY_RECORD_VEC4S, CITY_RING_START, CITY_TREE, CITY_TREE_VEC4S } from './cityLayout';
 import type { CityTraceBlock } from './cityLayout';
 
 /*
@@ -27,34 +27,47 @@ function inverse(d: number): number {
   return (d >= 0 ? 1 : -1) / Math.max(Math.abs(d), 1e-12);
 }
 
+//the x of a point with its bit CITY_RING_START cleared, see intersectBuilding
+const pointX = new Float32Array(1);
+const pointXU = new Uint32Array(pointX.buffer);
+
 //the distance to the first wall, roof or floor of the building of record r0 (a vec4 index), Infinity when it misses
 function intersectBuilding(f: Float32Array, u: Uint32Array, r0: number, ro: number[], rd: number[]): number {
   const base = f[r0 * 4], top = f[r0 * 4 + 1];
-  const edgeStart = u[r0 * 4 + 2], edgeCount = u[r0 * 4 + 3];
+  //the points as half vec4 indices (wall i from point i to i + 1, see CityTraceBlock)
+  const pointStart = u[r0 * 4 + 2], pointCount = u[r0 * 4 + 3];
   let tCap = -1;
   if (rd[1] < 0 && ro[1] >= top) tCap = (top - ro[1]) / rd[1];
   else if (rd[1] > 0 && ro[1] <= base) tCap = (base - ro[1]) / rd[1];
   const capX = ro[0] + rd[0] * tCap, capZ = ro[2] + rd[2] * tCap;
   let inside = false;
   let best = Infinity;
-  for (let i = 0; i < edgeCount; i++) {
-    const e = (edgeStart + i) * 4;
-    const ax = f[e], az = f[e + 1], bx = f[e + 2], bz = f[e + 3];
-    const dx = bx - ax, dz = bz - az;
-    const denom = rd[0] * dz - rd[2] * dx;
-    if (Math.abs(denom) > 1e-20) {
-      const wx = ax - ro[0], wz = az - ro[2];
-      const t = (wx * dz - wz * dx) / denom;
-      const s = (wx * rd[2] - wz * rd[0]) / denom;
-      if (t > 0 && t < best && s >= 0 && s <= 1) {
-        const y = ro[1] + rd[1] * t;
-        if (y >= base && y <= top) best = t;
+  let ax = f[pointStart * 2], az = f[pointStart * 2 + 1];
+  for (let i = 1; i < pointCount; i++) {
+    const e = (pointStart + i) * 2;
+    //the x without the bit, the same as the copy that closes the ring
+    pointX[0] = f[e];
+    pointXU[0] &= ~CITY_RING_START;
+    const bx = pointX[0], bz = f[e + 1];
+    if ((u[e] & CITY_RING_START) === 0) {
+      const dx = bx - ax, dz = bz - az;
+      const denom = rd[0] * dz - rd[2] * dx;
+      if (Math.abs(denom) > 1e-20) {
+        const wx = ax - ro[0], wz = az - ro[2];
+        const t = (wx * dz - wz * dx) / denom;
+        const s = (wx * rd[2] - wz * rd[0]) / denom;
+        if (t > 0 && t < best && s >= 0 && s <= 1) {
+          const y = ro[1] + rd[1] * t;
+          if (y >= base && y <= top) best = t;
+        }
+      }
+      if (tCap > 0 && (az > capZ) !== (bz > capZ)) {
+        const x = ax + (capZ - az) / (bz - az) * dx;
+        if (capX < x) inside = !inside;
       }
     }
-    if (tCap > 0 && (az > capZ) !== (bz > capZ)) {
-      const x = ax + (capZ - az) / (bz - az) * dx;
-      if (capX < x) inside = !inside;
-    }
+    ax = bx;
+    az = bz;
   }
   return inside ? Math.min(best, tCap) : best;
 }

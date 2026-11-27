@@ -52,6 +52,9 @@ export const CITY_ATLAS_NONE = 0xFFFFFFFF;
 const CITY_ATLAS_STEPS = 0xFFFE;
 //the bit of the last word of r0 that a tree record has set, see CityTraceBlock
 export const CITY_TREE = 0x80000000;
+//the low bit of the x word of a footprint point, see CityTraceBlock: set on the first point of every ring after the
+//first (the segment from the point before it is no wall), clear on all others
+export const CITY_RING_START = 1;
 //the most depth of the BVH of a tile, and of the top level BVH over the tiles (1024 tiles at most): together within
 //CITY_STACK_SIZE of skyVisibilityTrace.wgsl
 export const BLOCK_DEPTH_MAX = 22;
@@ -76,7 +79,7 @@ export type BuildingPolygon = {
  *  (the layout of ModelBVH). A child is the vec4 index of a node, or of a record | CITY_LEAF
  * -buildingCount building records, CITY_RECORD_VEC4S each:
  *  r0 (base, top, start, count). The base is the one of the ray tracing: down to the ground for a building on it, see
- *  groundY. start is the vec4 index of its first edge, count the number of its edges
+ *  groundY. start is the point index (a half vec4 index) of its first footprint point, count the number of its points
  *  r1 (atlas, roof chart, header, bottoms): the word index of its first atlas word, the roof chart of its roof (see
  *  getRoofChart), the vec4 index of the header and the half word index of its first wall bottom. Only read for the
  *  lightmap of a hit (the water reflections)
@@ -92,10 +95,16 @@ export type BuildingPolygon = {
  *  square in worldTrees.ts, and they are drawn from their base: 1 word per box, no wall bottoms.
  *  The shape was 2 vec4s of its own that the record pointed at, and every wall had a word and a bottom like a
  *  building's: 7 vec4s per tree and a load more per ray that tests it
- * -edgeCount edges, 1 vec4 each: (a.x, a.z, b.x, b.z)
+ * -pointCount footprint points, 2 per vec4: (x, z). The rings of a building one after the other, each closed (its
+ *  first point again at its end), without points that repeat the one before them: wall i of a building is the segment
+ *  from its point i to point i + 1. The first point of every ring after the first has the bit CITY_RING_START in its x
+ *  (the segment to it from the end of the ring before is no wall), the x of all others has that bit clear, so the
+ *  copies of a point stay the same with the bit masked off. As edges of 2 points each (16 bytes a wall instead of
+ *  about 8): the edge loops are bound by the memory they read, see hitsBuilding
  * -the header, 1 vec4: (the surface id of the wall atlas of the tile, see getWallSurfaceId, the step of the atlas words
  *  and their v offset in world units, 0)
- * -the atlas words, 1 u32 each (4 per vec4): 1 per edge of a building, in the order of its edges. Where the wall
+ * -the atlas words, 1 u32 each (4 per vec4): 1 per point of a building, in the order of its points: that of wall i
+ *  (CITY_ATLAS_NONE at the last point of a ring, which starts no wall). Where the wall
  *  starts in the wall atlas: u in the low 16 bits, its v at world height 0 (the v of the atlas is the height over the
  *  base) in the high 16, as u * step and v * step + the v offset of the header. CITY_ATLAS_NONE: the wall has no place
  *  in the atlas. 4 bytes instead of 2 floats: an atlas is at most 5.24 km (GBUFFER_ATLAS_MAX), a step of 8 cm at
@@ -116,7 +125,9 @@ export type CityTraceBlock = {
   nodeCount: number;
   buildingCount: number;
   treeCount: number;
+  //the walls of the buildings, and their footprint points (see CityTraceBlock)
   edgeCount: number;
+  pointCount: number;
   //the most nodes from the root to a leaf, see CITY_STACK_SIZE in skyVisibilityTrace.wgsl
   depth: number;
   //the vec4 index of the header, see CityTraceBlock
@@ -413,6 +424,52 @@ function setBox(boxes: Float64Array, i: number, x0: number, y0: number, z0: numb
   boxes[o + 3] = x1; boxes[o + 4] = y1; boxes[o + 5] = z1;
 }
 
+//the float32 bits of a number, through floatBits
+const floatBits = new Float32Array(1);
+const floatBitsU = new Uint32Array(floatBits.buffer);
+
+//the points of a ring as getRingPoints leaves them: the float32 bits of x (CITY_RING_START clear) and of z, the value
+//of that x, and the index in the polygon of the point each one is. Grown as rings need
+let ringBitsX = new Uint32Array(64), ringBitsZ = new Uint32Array(64);
+let ringPointsX = new Float32Array(64);
+let ringSources = new Int32Array(64);
+
+/**
+ * The points of ring r of p as the CityTraceBlock has them, in ringBitsX, ringBitsZ, ringPointsX and ringSources: x and
+ * z = -north in float32, the bit CITY_RING_START of x clear, without the points that are the same as the one after them
+ * (around the ring). Their count: 0 when all are the same point, never 1. Not closed: the block repeats the first point
+ * after them
+ */
+function getRingPoints(p: BuildingPolygon, r: number): number {
+  const s = p.ringStarts[r], n = p.ringEnds[r] - s;
+  if (ringBitsX.length < n * 2) {
+    const size = n * 4;
+    ringBitsX = new Uint32Array(size); ringBitsZ = new Uint32Array(size);
+    ringPointsX = new Float32Array(size);
+    ringSources = new Int32Array(size);
+  }
+  //all points first, at n and up, then the ones kept from 0 on: a kept point is never written over before it is read
+  for (let j = 0; j < n; j++) {
+    floatBits[0] = p.coords[(s + j) * 2];
+    ringBitsX[n + j] = (floatBitsU[0] & ~CITY_RING_START) >>> 0;
+    floatBits[0] = -p.coords[(s + j) * 2 + 1];
+    ringBitsZ[n + j] = floatBitsU[0];
+  }
+  let count = 0;
+  for (let j = 0; j < n; j++) {
+    const k = n + ((j + 1) % n);
+    const x = ringBitsX[n + j], z = ringBitsZ[n + j];
+    if (x === ringBitsX[k] && z === ringBitsZ[k]) continue;
+    ringBitsX[count] = x;
+    ringBitsZ[count] = z;
+    floatBitsU[0] = x;
+    ringPointsX[count] = floatBits[0];
+    ringSources[count] = s + j;
+    count++;
+  }
+  return count;
+}
+
 /**
  * The BVH, records and edges of the tile (see CityTraceBlock). groundY: the height of the ground plane of the
  * ray tracing, a building or tree that stands on the ground (base 0) goes down to it, so no ray passes under its walls
@@ -428,20 +485,27 @@ export function buildTraceBlock(polygons: BuildingPolygon[], trees: TraceTree[],
 
   //min.xyz and max.xyz per building, then per tree
   const boxes = new Float64Array((buildingCount + treeCount) * 6);
-  let edgeCount = 0;
+  //the walls, and the points (a ring of n walls is n + 1 points, closed)
+  let edgeCount = 0, pointCount = 0;
   for (let pi = 0; pi < buildingCount; pi++) {
     const p = polygons[pi];
     let minX = Infinity, minZ = Infinity, maxX = -Infinity, maxZ = -Infinity;
     for (let r = 0; r < p.ringStarts.length; r++) {
       const s = p.ringStarts[r], e = p.ringEnds[r];
-      const n = e - s;
-      for (let j = 0; j < n; j++) {
-        const ia = s + j, ib = s + ((j + 1) % n);
-        const x = p.coords[ia * 2], z = -p.coords[ia * 2 + 1];
+      for (let i = s; i < e; i++) {
+        const x = p.coords[i * 2], z = -p.coords[i * 2 + 1];
         minX = Math.min(minX, x); maxX = Math.max(maxX, x);
         minZ = Math.min(minZ, z); maxZ = Math.max(maxZ, z);
-        if (p.coords[ia * 2] !== p.coords[ib * 2] || p.coords[ia * 2 + 1] !== p.coords[ib * 2 + 1]) edgeCount++;
       }
+      //and around the points as the block has them: an x with its low bit clear can be 1 ulp out of the polygon's
+      const count = getRingPoints(p, r);
+      for (let j = 0; j < count; j++) {
+        minX = Math.min(minX, ringPointsX[j]);
+        maxX = Math.max(maxX, ringPointsX[j]);
+      }
+      if (count === 0) continue;
+      edgeCount += count;
+      pointCount += count + 1;
     }
     const base = groundY !== null && p.base <= 0 ? groundY : p.base;
     setBox(boxes, pi, minX, base, minZ, maxX, p.top, maxZ);
@@ -460,12 +524,13 @@ export function buildTraceBlock(polygons: BuildingPolygon[], trees: TraceTree[],
   const nodeCount = bvh.nodeCount;
   const recordStart = nodeCount * 4;
   const treeStart = recordStart + buildingCount * CITY_RECORD_VEC4S;
-  const edgeStart = treeStart + treeCount * CITY_TREE_VEC4S;
-  const headerStart = edgeStart + edgeCount;
+  //the vec4 index of the points, 2 per vec4
+  const pointStart = treeStart + treeCount * CITY_TREE_VEC4S;
+  const headerStart = pointStart + Math.ceil(pointCount / 2);
   const atlasStart = headerStart + 1;
-  //the word index of the wall bottoms, after the atlas words of the edges
-  const bottomStart = atlasStart * 4 + edgeCount;
-  const vec4Count = atlasStart + Math.ceil((edgeCount + Math.ceil(edgeCount / 2)) / 4);
+  //the word index of the wall bottoms, after the atlas words of the points
+  const bottomStart = atlasStart * 4 + pointCount;
+  const vec4Count = atlasStart + Math.ceil((pointCount + Math.ceil(pointCount / 2)) / 4);
   const data = new ArrayBuffer(vec4Count * 16);
   const u = new Uint32Array(data);
   const f = new Float32Array(data);
@@ -485,9 +550,9 @@ export function buildTraceBlock(polygons: BuildingPolygon[], trees: TraceTree[],
   }
 
   //per atlas word the atlas position of the start of its wall: u, and the v at world height 0. NaN: no place. And how
-  //far above the base of the record (recordBase, r0) the wall is drawn. The words of the edges, then 2 per tree (its
+  //far above the base of the record (recordBase, r0) the wall is drawn. The words of the points, then 2 per tree (its
   //trunk and its crown)
-  const atlasWords = edgeCount + treeCount * 2;
+  const atlasWords = pointCount + treeCount * 2;
   const atlasU = new Float64Array(atlasWords).fill(NaN), atlasV = new Float64Array(atlasWords).fill(NaN);
   const atlasBottom = new Float64Array(atlasWords);
   const {layout, pointStarts, edgeBottoms} = atlas;
@@ -498,29 +563,32 @@ export function buildTraceBlock(polygons: BuildingPolygon[], trees: TraceTree[],
     atlasBottom[word] = Math.max(edgeBottoms[point] - recordBase, 0);
   };
 
-  let edge = 0;
+  //the points, each ring closed: wall i from point i to point i + 1, its atlas word the one of point i
+  let point = 0;
   polygons.forEach((p, pi) => {
     const record = (recordStart + pi * CITY_RECORD_VEC4S) * 4;
-    const first = edge;
+    const first = point;
     const ps = pointStarts[pi];
+    let rings = 0;
     for (let r = 0; r < p.ringStarts.length; r++) {
-      const s = p.ringStarts[r], e = p.ringEnds[r];
-      const n = e - s;
-      for (let j = 0; j < n; j++) {
-        const ia = s + j, ib = s + ((j + 1) % n);
-        const ax = p.coords[ia * 2], ay = p.coords[ia * 2 + 1];
-        const bx = p.coords[ib * 2], by = p.coords[ib * 2 + 1];
-        if (ax === bx && ay === by) continue;
-        const o = (edgeStart + edge) * 4;
-        f[o] = ax; f[o + 1] = -ay; f[o + 2] = bx; f[o + 3] = -by;
-        setAtlas(edge, p, ps + ia, boxes[pi * 6 + 1]);
-        edge++;
+      const count = getRingPoints(p, r);
+      if (count === 0) continue;
+      for (let j = 0; j <= count; j++) {
+        const k = j % count;
+        const o = (pointStart * 2 + point) * 2;
+        //the segment from the end of the ring before to the start of this one is no wall
+        u[o] = j === 0 && rings > 0 ? (ringBitsX[k] | CITY_RING_START) >>> 0 : ringBitsX[k];
+        u[o + 1] = ringBitsZ[k];
+        //the last point (the first again) starts no wall: its word stays CITY_ATLAS_NONE
+        if (j < count) setAtlas(point, p, ps + ringSources[k], boxes[pi * 6 + 1]);
+        point++;
       }
+      rings++;
     }
     f[record] = boxes[pi * 6 + 1];
     f[record + 1] = p.top;
-    u[record + 2] = edgeStart + first;
-    u[record + 3] = edge - first;
+    u[record + 2] = pointStart * 2 + first;
+    u[record + 3] = point - first;
     u[record + 4] = atlasStart * 4 + first;
     u[record + 5] = p.roofChart;
     u[record + 6] = headerStart;
@@ -541,7 +609,7 @@ export function buildTraceBlock(polygons: BuildingPolygon[], trees: TraceTree[],
     //with those of the edges, below
     for (let b = 0; b < 2; b++) {
       const footprint = ti * 2 + b, p = atlas.treeFootprints[footprint];
-      setAtlas(edgeCount + ti * 2 + b, p, pointStarts[atlas.treeStart + footprint], f[record]);
+      setAtlas(pointCount + ti * 2 + b, p, pointStarts[atlas.treeStart + footprint], f[record]);
       u[record + 10] = p.roofChart;
     }
     u[record + 11] = headerStart;
@@ -560,7 +628,7 @@ export function buildTraceBlock(polygons: BuildingPolygon[], trees: TraceTree[],
   const wordStart = atlasStart * 4;
   for (let i = 0; i < atlasWords; i++) {
     //of an edge, or in the record of a tree (r2)
-    const word = i < edgeCount ? wordStart + i : (treeStart + ((i - edgeCount) >> 1) * CITY_TREE_VEC4S + 2) * 4 + ((i - edgeCount) & 1);
+    const word = i < pointCount ? wordStart + i : (treeStart + ((i - pointCount) >> 1) * CITY_TREE_VEC4S + 2) * 4 + ((i - pointCount) & 1);
     if (Number.isNaN(atlasU[i])) {
       u[word] = CITY_ATLAS_NONE;
       continue;
@@ -568,7 +636,7 @@ export function buildTraceBlock(polygons: BuildingPolygon[], trees: TraceTree[],
     const qu = Math.min(Math.round(atlasU[i] / step), CITY_ATLAS_STEPS);
     const qv = Math.min(Math.round((atlasV[i] - vMin) / step), CITY_ATLAS_STEPS);
     u[word] = (qu | (qv << 16)) >>> 0;
-    if (i >= edgeCount) continue;
+    if (i >= pointCount) continue;
     const qb = Math.min(Math.round(atlasBottom[i] / step), 0xFFFF);
     u[bottomStart + (i >> 1)] |= qb << ((i & 1) * 16);
   }
@@ -584,5 +652,5 @@ export function buildTraceBlock(polygons: BuildingPolygon[], trees: TraceTree[],
   }
   const recordIds = new Int32Array(buildingCount).fill(-1);
   if (ids) recordIds.set(Array.from(ids).slice(0, buildingCount));
-  return {words: u, ids: recordIds, nodeCount, buildingCount, treeCount, edgeCount, depth: bvh.depth, headerStart, min, max};
+  return {words: u, ids: recordIds, nodeCount, buildingCount, treeCount, edgeCount, pointCount, depth: bvh.depth, headerStart, min, max};
 }
