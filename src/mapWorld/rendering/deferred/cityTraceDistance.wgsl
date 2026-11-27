@@ -48,56 +48,59 @@ fn getCityWord(index : u32) -> u32 {
 }
 
 // where the ray enters the building of r0 (its walls, or its roof or floor plane inside the footprint), -1 when it
-// misses: as hitsBuilding, the nearest of the walls instead of the first, and which one
+// misses: as hitsBuilding, the nearest of the walls instead of the first, and which one (the index of the point it
+// starts at, whose atlas word has that index)
 fn getBuildingHit(ro : vec3<f32>, rd : vec3<f32>, r0 : vec4<f32>) -> RecordHit {
-  let base = r0.x;
-  let top = r0.y;
+  let building = getCityBuildingRay(ro, rd, r0);
   let pointStart = bitcast<u32>(r0.z);
-  let pointCount = bitcast<u32>(r0.w);
-  var tCap = -1.;
-  if (rd.y < 0. && ro.y >= top) {
-    tCap = (top - ro.y) / rd.y;
-  } else if (rd.y > 0. && ro.y <= base) {
-    tCap = (base - ro.y) / rd.y;
-  }
-  let testCap = tCap > MIN_DIST;
-  let capPoint = ro.xz + rd.xz * tCap;
+  let count = bitcast<u32>(r0.w);
+  let pointCount = count & ~CITY_HOLES;
   var inside = false;
   var tWall = 1e30;
   var wall = 0u;
-  var a = getCityPoint(pointStart).p;
-  for (var i = 1u; i < pointCount; i++) {
-    let point = getCityPoint(pointStart + i);
-    let b = point.p;
-    if (!point.ringStart) {
-      let d = b - a;
-      let denom = cross2(rd.xz, d);
-      if (abs(denom) > 1e-20) {
-        let w = a - ro.xz;
-        let t = cross2(w, d) / denom;
-        let s = cross2(w, rd.xz) / denom;
-        if (t > MIN_DIST && s >= 0. && s <= 1.) {
-          let y = ro.y + rd.y * t;
-          if (y >= base && y <= top && t < tWall) {
-            tWall = t;
-            // the wall from point i - 1, whose atlas word has that index
-            wall = i - 1u;
-          }
+  if ((count & CITY_HOLES) != 0u) {
+    var a = getCityPoint(pointStart).p;
+    for (var i = 1u; i < pointCount; i++) {
+      let point = getCityPoint(pointStart + i);
+      if (!point.ringStart) {
+        let w = testCityWall(ro, rd, building, a, point.p);
+        if (w.t < tWall) {
+          tWall = w.t;
+          wall = i - 1u;
         }
+        inside = inside != w.toggle;
       }
-      if (testCap && (a.y > capPoint.y) != (b.y > capPoint.y)) {
-        let x = a.x + (capPoint.y - a.y) / (b.y - a.y) * d.x;
-        if (capPoint.x < x) {
-          inside = !inside;
-        }
-      }
+      a = point.p;
     }
-    a = b;
+  } else {
+    var q = pointStart >> 1u;
+    var v = cityBuffer[q];
+    for (var i = 0u; i + 1u < pointCount; i += 2u) {
+      // wall i in the vec4, wall i + 1 from its second point to the first of the next one
+      let w0 = testCityWall(ro, rd, building, v.xy, v.zw);
+      if (w0.t < tWall) {
+        tWall = w0.t;
+        wall = i;
+      }
+      inside = inside != w0.toggle;
+      if (i + 2u >= pointCount) {
+        break;
+      }
+      q++;
+      let next = cityBuffer[q];
+      let w1 = testCityWall(ro, rd, building, v.zw, next.xy);
+      if (w1.t < tWall) {
+        tWall = w1.t;
+        wall = i + 1u;
+      }
+      inside = inside != w1.toggle;
+      v = next;
+    }
   }
   // the cap comes before every wall: the ray crosses its plane before it is between the base and the top. The roof
   // when the ray comes down on it
   if (inside) {
-    return RecordHit(tCap, select(CITY_FACE_NONE, CITY_FACE_ROOF, rd.y < 0.));
+    return RecordHit(building.tCap, select(CITY_FACE_NONE, CITY_FACE_ROOF, rd.y < 0.));
   }
   return RecordHit(select(-1., tWall, tWall < 1e30), wall);
 }
@@ -130,7 +133,7 @@ fn getTreeHitDistance(ro : vec3<f32>, rd : vec3<f32>, r0 : vec4<f32>, r1 : vec4<
 // trace kept no face: the face of the hit itself is getBuildingHitFace
 fn getBuildingFace(p : vec3<f32>, rd : vec3<f32>, r0 : vec4<f32>) -> CityFace {
   let pointStart = bitcast<u32>(r0.z);
-  let pointCount = bitcast<u32>(r0.w);
+  let pointCount = bitcast<u32>(r0.w) & ~CITY_HOLES;
   var nearest = min(abs(p.y - r0.y), abs(p.y - r0.x));
   // a cap: the roof when the ray comes down on it
   var face = CityFace(vec3(0., -sign(rd.y), 0.), select(CITY_FACE_NONE, CITY_FACE_ROOF, rd.y < 0.), 0.);

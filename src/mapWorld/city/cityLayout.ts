@@ -55,6 +55,8 @@ export const CITY_TREE = 0x80000000;
 //the low bit of the x word of a footprint point, see CityTraceBlock: set on the first point of every ring after the
 //first (the segment from the point before it is no wall), clear on all others
 export const CITY_RING_START = 1;
+//the bit of the last word of r0 that a building record of more than 1 ring (with holes) has set, see CityTraceBlock
+export const CITY_HOLES = 0x40000000;
 //the most depth of the BVH of a tile, and of the top level BVH over the tiles (1024 tiles at most): together within
 //CITY_STACK_SIZE of skyVisibilityTrace.wgsl
 export const BLOCK_DEPTH_MAX = 22;
@@ -79,7 +81,8 @@ export type BuildingPolygon = {
  *  (the layout of ModelBVH). A child is the vec4 index of a node, or of a record | CITY_LEAF
  * -buildingCount building records, CITY_RECORD_VEC4S each:
  *  r0 (base, top, start, count). The base is the one of the ray tracing: down to the ground for a building on it, see
- *  groundY. start is the point index (a half vec4 index) of its first footprint point, count the number of its points
+ *  groundY. start is the point index (a half vec4 index, even) of its first footprint point, count the number of its
+ *  points, | CITY_HOLES when it has more than 1 ring
  *  r1 (atlas, roof chart, header, bottoms): the word index of its first atlas word, the roof chart of its roof (see
  *  getRoofChart), the vec4 index of the header and the half word index of its first wall bottom. Only read for the
  *  lightmap of a hit (the water reflections)
@@ -97,10 +100,14 @@ export type BuildingPolygon = {
  *  building's: 7 vec4s per tree and a load more per ray that tests it
  * -pointCount footprint points, 2 per vec4: (x, z). The rings of a building one after the other, each closed (its
  *  first point again at its end), without points that repeat the one before them: wall i of a building is the segment
- *  from its point i to point i + 1. The first point of every ring after the first has the bit CITY_RING_START in its x
- *  (the segment to it from the end of the ring before is no wall), the x of all others has that bit clear, so the
- *  copies of a point stay the same with the bit masked off. As edges of 2 points each (16 bytes a wall instead of
- *  about 8): the edge loops are bound by the memory they read, see hitsBuilding
+ *  from its point i to point i + 1. Every building starts at an even point (an unused point before it where needed),
+ *  so a vec4 holds the 2 points of a wall and the next one's first: the loops over the walls read 2 walls a vec4. The
+ *  first point of every ring after the first has the bit CITY_RING_START in its x (the segment to it from the end of
+ *  the ring before is no wall), the x of all others has that bit clear, so the copies of a point stay the same with
+ *  the bit masked off. Only a building with CITY_HOLES needs the bit read: its loops go a point at a time. As edges of
+ *  2 points each (16 bytes a wall instead of about 8.5) the city buffer was 12% larger, and the water reflections 3%
+ *  slower; the lightmap traced as fast. A point at a time for all buildings (the bit read for each) made the water
+ *  reflections 10-15% slower than the edges
  * -the header, 1 vec4: (the surface id of the wall atlas of the tile, see getWallSurfaceId, the step of the atlas words
  *  and their v offset in world units, 0)
  * -the atlas words, 1 u32 each (4 per vec4): 1 per point of a building, in the order of its points: that of wall i
@@ -485,10 +492,11 @@ export function buildTraceBlock(polygons: BuildingPolygon[], trees: TraceTree[],
 
   //min.xyz and max.xyz per building, then per tree
   const boxes = new Float64Array((buildingCount + treeCount) * 6);
-  //the walls, and the points (a ring of n walls is n + 1 points, closed)
+  //the walls, and the points (a ring of n walls is n + 1 points, closed; every building from an even point)
   let edgeCount = 0, pointCount = 0;
   for (let pi = 0; pi < buildingCount; pi++) {
     const p = polygons[pi];
+    pointCount += pointCount & 1;
     let minX = Infinity, minZ = Infinity, maxX = -Infinity, maxZ = -Infinity;
     for (let r = 0; r < p.ringStarts.length; r++) {
       const s = p.ringStarts[r], e = p.ringEnds[r];
@@ -563,10 +571,12 @@ export function buildTraceBlock(polygons: BuildingPolygon[], trees: TraceTree[],
     atlasBottom[word] = Math.max(edgeBottoms[point] - recordBase, 0);
   };
 
-  //the points, each ring closed: wall i from point i to point i + 1, its atlas word the one of point i
+  //the points, each ring closed: wall i from point i to point i + 1, its atlas word the one of point i. Every building
+  //from an even point: the unused point before it has the word CITY_ATLAS_NONE
   let point = 0;
   polygons.forEach((p, pi) => {
     const record = (recordStart + pi * CITY_RECORD_VEC4S) * 4;
+    point += point & 1;
     const first = point;
     const ps = pointStarts[pi];
     let rings = 0;
@@ -588,7 +598,7 @@ export function buildTraceBlock(polygons: BuildingPolygon[], trees: TraceTree[],
     f[record] = boxes[pi * 6 + 1];
     f[record + 1] = p.top;
     u[record + 2] = pointStart * 2 + first;
-    u[record + 3] = point - first;
+    u[record + 3] = (point - first) | (rings > 1 ? CITY_HOLES : 0);
     u[record + 4] = atlasStart * 4 + first;
     u[record + 5] = p.roofChart;
     u[record + 6] = headerStart;

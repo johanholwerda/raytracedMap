@@ -1,4 +1,4 @@
-import { CITY_LEAF, CITY_RECORD_VEC4S, CITY_RING_START, CITY_TREE, CITY_TREE_VEC4S } from './cityLayout';
+import { CITY_HOLES, CITY_LEAF, CITY_RECORD_VEC4S, CITY_RING_START, CITY_TREE, CITY_TREE_VEC4S } from './cityLayout';
 import type { CityTraceBlock } from './cityLayout';
 
 /*
@@ -35,7 +35,7 @@ const pointXU = new Uint32Array(pointX.buffer);
 function intersectBuilding(f: Float32Array, u: Uint32Array, r0: number, ro: number[], rd: number[]): number {
   const base = f[r0 * 4], top = f[r0 * 4 + 1];
   //the points as half vec4 indices (wall i from point i to i + 1, see CityTraceBlock)
-  const pointStart = u[r0 * 4 + 2], pointCount = u[r0 * 4 + 3];
+  const pointStart = u[r0 * 4 + 2], pointCount = (u[r0 * 4 + 3] & ~CITY_HOLES) >>> 0;
   let tCap = -1;
   if (rd[1] < 0 && ro[1] >= top) tCap = (top - ro[1]) / rd[1];
   else if (rd[1] > 0 && ro[1] <= base) tCap = (base - ro[1]) / rd[1];

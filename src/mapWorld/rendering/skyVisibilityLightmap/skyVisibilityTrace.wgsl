@@ -46,8 +46,10 @@ fn cross2(a: vec2<f32>, b: vec2<f32>) -> f32 {
 	return a.x * b.y - a.y * b.x;
 }
 
-//the low bit of the x of a footprint point: the first point of a ring after the first, see CityTraceBlock
+//the low bit of the x of a footprint point: the first point of a ring after the first, and the bit of the count of a
+//building record with more than 1 ring, see CityTraceBlock
 const CITY_RING_START = 1u;
+const CITY_HOLES = 0x40000000u;
 
 /*
 a footprint point of the buildings (x, z) at a point index (a half vec4 index, 2 per vec4), see CityTraceBlock. ringStart:
@@ -66,55 +68,106 @@ fn getCityPoint(index: u32) -> CityPoint {
 	return CityPoint(vec2(bitcast<f32>(x & ~CITY_RING_START), p.y), (x & CITY_RING_START) != 0u);
 }
 
+//the shape of a building record r0 for testCityWall: its base and top, and where the ray crosses the plane of its roof
+//(from above) or of its floor (from below), if it does past MIN_DIST (testCap)
+struct CityBuildingRay {
+	base: f32,
+	top: f32,
+	tCap: f32,
+	testCap: bool,
+	capPoint: vec2<f32>,
+}
+
+fn getCityBuildingRay(ro: vec3<f32>, rd: vec3<f32>, r0: vec4<f32>) -> CityBuildingRay {
+	var tCap = -1.;
+	if(rd.y < 0. && ro.y >= r0.y){
+		tCap = (r0.y - ro.y) / rd.y;
+	}else if(rd.y > 0. && ro.y <= r0.x){
+		tCap = (r0.x - ro.y) / rd.y;
+	}
+	return CityBuildingRay(r0.x, r0.y, tCap, tCap > MIN_DIST, ro.xz + rd.xz * tCap);
+}
+
+//a wall of a building from a to b: t the distance where the ray crosses it between the base and the top (1e30 where it
+//doesn't), toggle whether it crosses the ray of the even-odd test of the cap point
+struct CityWallTest {
+	t: f32,
+	toggle: bool,
+}
+
+fn testCityWall(ro: vec3<f32>, rd: vec3<f32>, building: CityBuildingRay, a: vec2<f32>, b: vec2<f32>) -> CityWallTest {
+	var result = CityWallTest(1e30, false);
+	let d = b - a;
+	let denom = cross2(rd.xz, d);
+	if(abs(denom) > 1e-20){
+		let w = a - ro.xz;
+		let t = cross2(w, d) / denom;
+		let s = cross2(w, rd.xz) / denom;
+		if(t > MIN_DIST && s >= 0. && s <= 1.){
+			let y = ro.y + rd.y * t;
+			if(y >= building.base && y <= building.top){
+				result.t = t;
+			}
+		}
+	}
+	let capPoint = building.capPoint;
+	if(building.testCap && (a.y > capPoint.y) != (b.y > capPoint.y)){
+		let x = a.x + (capPoint.y - a.y) / (b.y - a.y) * d.x;
+		result.toggle = capPoint.x < x;
+	}
+	return result;
+}
+
 /*
 whether the ray hits a building: its footprint (with its holes) extruded from its base to its flat roof, see
 intersectBuilding in cityTrace.wgsl. A wall the ray crosses between the base and the roof ends it in the loop over the
 walls. Else the point where the ray crosses the plane of the roof (from above) or of the floor (from below) is inside the
-footprint, even-odd, which takes all walls. The walls are the segments between its points (rings, closed), 8 bytes a
-wall: as edges of 2 points each (16 bytes) this loop was the most of the trace of the lightmap
-r0: the building record (base, top, pointStart, pointCount)
+footprint, even-odd, which takes all walls. The walls are the segments between its points (rings, closed): 2 walls a
+vec4, from the even point it starts at (see CityTraceBlock). A building with holes a point at a time, for the breaks
+between its rings: reading them for every point made the water reflections (getBuildingHit) 10-15% slower
+r0: the building record (base, top, pointStart, pointCount | CITY_HOLES)
  */
 fn hitsBuilding(ro: vec3<f32>, rd: vec3<f32>, r0: vec4<f32>) -> bool {
-	let base = r0.x;
-	let top = r0.y;
+	let building = getCityBuildingRay(ro, rd, r0);
 	let pointStart = bitcast<u32>(r0.z);
-	let pointCount = bitcast<u32>(r0.w);
-
-	var tCap = -1.;
-	if(rd.y < 0. && ro.y >= top){
-		tCap = (top - ro.y) / rd.y;
-	}else if(rd.y > 0. && ro.y <= base){
-		tCap = (base - ro.y) / rd.y;
-	}
-	let testCap = tCap > MIN_DIST;
-	let capPoint = ro.xz + rd.xz * tCap;
+	let count = bitcast<u32>(r0.w);
+	let pointCount = count & ~CITY_HOLES;
 	var inside = false;
-	var a = getCityPoint(pointStart).p;
-	for(var i = 1u; i < pointCount; i++){
-		let point = getCityPoint(pointStart + i);
-		let b = point.p;
-		if(!point.ringStart){
-			let d = b - a;
-			let denom = cross2(rd.xz, d);
-			if(abs(denom) > 1e-20){
-				let w = a - ro.xz;
-				let t = cross2(w, d) / denom;
-				let s = cross2(w, rd.xz) / denom;
-				if(t > MIN_DIST && s >= 0. && s <= 1.){
-					let y = ro.y + rd.y * t;
-					if(y >= base && y <= top){
-						return true;
-					}
+	if((count & CITY_HOLES) != 0u){
+		var a = getCityPoint(pointStart).p;
+		for(var i = 1u; i < pointCount; i++){
+			let point = getCityPoint(pointStart + i);
+			if(!point.ringStart){
+				let wall = testCityWall(ro, rd, building, a, point.p);
+				if(wall.t < 1e30){
+					return true;
 				}
+				inside = inside != wall.toggle;
 			}
-			if(testCap && (a.y > capPoint.y) != (b.y > capPoint.y)){
-				let x = a.x + (capPoint.y - a.y) / (b.y - a.y) * d.x;
-				if(capPoint.x < x){
-					inside = !inside;
-				}
-			}
+			a = point.p;
 		}
-		a = b;
+		return inside;
+	}
+	var q = pointStart >> 1u;
+	var v = cityBuffer[q];
+	for(var i = 0u; i + 1u < pointCount; i += 2u){
+		// wall i in the vec4, wall i + 1 from its second point to the first of the next one
+		let w0 = testCityWall(ro, rd, building, v.xy, v.zw);
+		if(w0.t < 1e30){
+			return true;
+		}
+		inside = inside != w0.toggle;
+		if(i + 2u >= pointCount){
+			break;
+		}
+		q++;
+		let next = cityBuffer[q];
+		let w1 = testCityWall(ro, rd, building, v.zw, next.xy);
+		if(w1.t < 1e30){
+			return true;
+		}
+		inside = inside != w1.toggle;
+		v = next;
 	}
 	return inside;
 }
