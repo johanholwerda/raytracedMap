@@ -105,7 +105,7 @@ export type BuildingPolygon = {
  *  first point of every ring after the first has the bit CITY_RING_START in its x (the segment to it from the end of
  *  the ring before is no wall), the x of all others has that bit clear, so the copies of a point stay the same with
  *  the bit masked off. Only a building with CITY_HOLES needs the bit read: its loops go a point at a time. As edges of
- *  2 points each (16 bytes a wall instead of about 8.5) the city buffer was 8% larger, the trace of the lightmap 6%
+ *  2 points each (16 bytes a wall instead of about 10.6) the city buffer was 8% larger, the trace of the lightmap 6%
  *  slower and the water reflections 4-6% (Amsterdam, RTX 3080). A point at a time for all buildings (the bit read for
  *  each) made the water reflections 10-15% slower than the edges
  * -the header, 1 vec4: (the surface id of the wall atlas of the tile, see getWallSurfaceId, the step of the atlas words
