@@ -114,13 +114,16 @@ const PACKED_SUN_RAYS_MAX = 16u;
 //and the odd frames, and in 6 the ones of them whose texel has less than convergedPaths paths. 7 is unused
 @group(0) @binding(13) var<storage, read_write> traceArgs : array<atomic<u32>, 8>;
 
+#ifndef HAS_ATOMIC_CAS
 /*
 The compare exchanges of the word at index of tileBuffer, lightingBuffer and claimBuffer (no pointer parameters: core
 WGSL only takes them to function and private memory). Without HAS_ATOMIC_CAS (WebKit of iOS 27.2, see Renderer) an
 atomicMax toward a larger value, an atomicMin toward a smaller one. Exact when the word is compare (it becomes value) or
 outside compare..value (it stays). Only a word that another thread changed to between the 2 (since the caller loaded
 compare) is overwritten: the value goes in over that update, and it counts as exchanged. So at worst a sample is lost
-or 2 tiles race for 1 slot in a frame, never a hang: a spinlock on atomicExchange lost the device on an iPhone
+or 2 tiles race for 1 slot in a frame, never a hang: a spinlock on atomicExchange lost the device on an iPhone.
+With HAS_ATOMIC_CAS the call sites compare exchange inline, as before these functions: the native compare exchange
+inside them crashed the GPU process of Chrome on a Galaxy S23 (Adreno 7xx) on the first frame
  */
 struct CasResult {
 	old_value : u32,
@@ -132,10 +135,6 @@ fn emulatedCasResult(old: u32, compare: u32, value: u32) -> CasResult {
 }
 
 fn casTile(index: u32, compare: u32, value: u32) -> CasResult {
-#ifdef HAS_ATOMIC_CAS
-	let r = atomicCompareExchangeWeak(&tileBuffer[index], compare, value);
-	return CasResult(r.old_value, r.exchanged);
-#else
 	if(value == compare){
 		let old = atomicLoad(&tileBuffer[index]);
 		return CasResult(old, old == compare);
@@ -147,14 +146,9 @@ fn casTile(index: u32, compare: u32, value: u32) -> CasResult {
 		old = atomicMin(&tileBuffer[index], value);
 	}
 	return emulatedCasResult(old, compare, value);
-#endif
 }
 
 fn casLighting(index: u32, compare: u32, value: u32) -> CasResult {
-#ifdef HAS_ATOMIC_CAS
-	let r = atomicCompareExchangeWeak(&lightingBuffer[index], compare, value);
-	return CasResult(r.old_value, r.exchanged);
-#else
 	if(value == compare){
 		let old = atomicLoad(&lightingBuffer[index]);
 		return CasResult(old, old == compare);
@@ -166,14 +160,9 @@ fn casLighting(index: u32, compare: u32, value: u32) -> CasResult {
 		old = atomicMin(&lightingBuffer[index], value);
 	}
 	return emulatedCasResult(old, compare, value);
-#endif
 }
 
 fn casClaim(index: u32, compare: u32, value: u32) -> CasResult {
-#ifdef HAS_ATOMIC_CAS
-	let r = atomicCompareExchangeWeak(&claimBuffer[index], compare, value);
-	return CasResult(r.old_value, r.exchanged);
-#else
 	if(value == compare){
 		let old = atomicLoad(&claimBuffer[index]);
 		return CasResult(old, old == compare);
@@ -185,8 +174,8 @@ fn casClaim(index: u32, compare: u32, value: u32) -> CasResult {
 		old = atomicMin(&claimBuffer[index], value);
 	}
 	return emulatedCasResult(old, compare, value);
-#endif
 }
+#endif
 
 //whether a ray from p to a point on the disc of the sun can pass through a box: the buildings in it can be in front of
 //the sun there. The box as wide as the disc at the farthest such a ray can enter it, under its top
@@ -290,7 +279,11 @@ fn findOrInsert(surface: u32, level: u32, tile: vec2<u32>, stamp: u32) -> u32 {
 
 	if(evictIndex != TILE_NONE){
 		for(var j = 0u; j < 4u; j++){
+#ifdef HAS_ATOMIC_CAS
+			let cmp = atomicCompareExchangeWeak(&tileBuffer[evictIndex], evictKey, key);
+#else
 			let cmp = casTile(evictIndex, evictKey, key);
+#endif
 			if(cmp.exchanged){
 				markUsed(evictIndex, stamp);
 				let start = evictIndex * TILE_SIZE * TILE_SIZE;
@@ -313,7 +306,11 @@ fn findOrInsert(surface: u32, level: u32, tile: vec2<u32>, stamp: u32) -> u32 {
 	}
 
 	for(; i < uniforms.searchCount; i++){
+#ifdef HAS_ATOMIC_CAS
+		let cmp = atomicCompareExchangeWeak(&tileBuffer[index], 0u, key);
+#else
 		let cmp = casTile(index, 0u, key);
+#endif
 		if(cmp.exchanged){
 			atomicAdd(&tileCount, 1u);
 		}
@@ -400,7 +397,11 @@ fn addTexelSample(index: u32, visibility: f32, weight: f32, prior: vec2<f32>, co
 			texel = vec2(prior.x, min(prior.y, uniforms.seedCount));
 		}
 		texel = vec2(mix(texel.x, visibility, weight / (texel.y + weight)), min(texel.y + weight, countMax));
+#ifdef HAS_ATOMIC_CAS
+		let cmp = atomicCompareExchangeWeak(texelWord, old, pack2x16float(texel));
+#else
 		let cmp = casLighting(index, old, pack2x16float(texel));
+#endif
 		if(cmp.exchanged){
 			result = texel;
 			break;
@@ -635,7 +636,11 @@ fn setTexelStale(index: u32) -> bool {
 		if(v.y <= STALE_COUNT){
 			return false;
 		}
+#ifdef HAS_ATOMIC_CAS
+		let cmp = atomicCompareExchangeWeak(texelWord, old, pack2x16float(vec2(v.x, STALE_COUNT)));
+#else
 		let cmp = casLighting(index, old, pack2x16float(vec2(v.x, STALE_COUNT)));
+#endif
 		if(cmp.exchanged){
 			return true;
 		}
@@ -685,7 +690,11 @@ fn setPackedTexelStale(index: u32, sky: bool, sun: bool) -> bool {
 		if(stale == old){
 			return false;
 		}
+#ifdef HAS_ATOMIC_CAS
+		let cmp = atomicCompareExchangeWeak(texelWord, old, stale);
+#else
 		let cmp = casLighting(index, old, stale);
+#endif
 		if(cmp.exchanged){
 			return true;
 		}
@@ -792,7 +801,11 @@ fn addPackedBatch(indices: array<u32, ANCESTOR_LEVELS_MAX + 1u>, levels: u32, ba
 			if(all(next == texel)){
 				break;
 			}
+#ifdef HAS_ATOMIC_CAS
+			let cmp = atomicCompareExchangeWeak(texelWord, old, packTexelRays(next));
+#else
 			let cmp = casLighting(index, old, packTexelRays(next));
+#endif
 			if(cmp.exchanged){
 				texel = next;
 				break;
@@ -871,7 +884,11 @@ fn claim_main(@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>) {
 			let ancestorClaim = &claimBuffer[indices[i]];
 			let ancestorOld = atomicLoad(ancestorClaim);
 			if((ancestorOld >> CLAIM_FRAME_SHIFT) != (stamp >> CLAIM_FRAME_SHIFT)){
+#ifdef HAS_ATOMIC_CAS
+				atomicCompareExchangeWeak(ancestorClaim, ancestorOld, stamp);
+#else
 				casClaim(indices[i], ancestorOld, stamp);
+#endif
 			}
 		}
 	}
@@ -883,7 +900,11 @@ fn claim_main(@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>) {
 		if((old >> CLAIM_FRAME_SHIFT) == (key >> CLAIM_FRAME_SHIFT) && old >= key){
 			return;
 		}
+#ifdef HAS_ATOMIC_CAS
+		let cmp = atomicCompareExchangeWeak(claim, old, key);
+#else
 		let cmp = casClaim(texelIndex, old, key);
+#endif
 		if(cmp.exchanged){
 			return;
 		}
