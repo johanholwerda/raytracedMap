@@ -210,11 +210,11 @@ export type TimeOfDaySettings = {
 };
 
 export const timeOfDaySettings: Record<TimeOfDay, TimeOfDaySettings> = {
-  [TimeOfDay.Sunrise]: { sunElevation: .12, sunSide: -1, exposure: 1.8, haze: 2.5, skyBrightness: 15, skyLight: 1 },
-  [TimeOfDay.Morning]: { sunElevation: .55, sunSide: -1, exposure: 1.3, haze: 2, skyBrightness: 15, skyLight: 1 },
-  [TimeOfDay.Noon]: { sunElevation: 1., sunSide: 0, exposure: 1.4, haze: 2, skyBrightness: 15, skyLight: 1 },
-  [TimeOfDay.Afternoon]: { sunElevation: .3, sunSide: 1, exposure: 1.5, haze: 2, skyBrightness: 15, skyLight: 1 },
-  [TimeOfDay.Sunset]: { sunElevation: .1, sunSide: 1, exposure: 1.8, haze: 2.5, skyBrightness: 15, skyLight: 1 },
+  [TimeOfDay.Sunrise]: { sunElevation: .12, sunSide: -1, exposure: 2.9, haze: .5, skyBrightness: 8.3, skyLight: 1 },
+  [TimeOfDay.Morning]: { sunElevation: .55, sunSide: -1, exposure: 1.13, haze: 2.6, skyBrightness: 9.4, skyLight: 2.7 },
+  [TimeOfDay.Noon]: { sunElevation: 1., sunSide: 0, exposure: 1, haze: 2.2, skyBrightness: 15, skyLight: 1.8 },
+  [TimeOfDay.Afternoon]: { sunElevation: .3, sunSide: 1, exposure: 1.5, haze: 3.3, skyBrightness: 18.5, skyLight: 1 },
+  [TimeOfDay.Sunset]: { sunElevation: .1, sunSide: 1, exposure: 3, haze: 6, skyBrightness: 15, skyLight: 1 },
 };
 
 // the relative odds of each time of day being picked at init: sunset twice as likely as the others

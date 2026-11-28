@@ -234,7 +234,7 @@ export default class MapRenderer {
     const setReflectionAlbedo = (name: string, v: Vector3) => {
       for (const m of [...this.deferred.materials, ...this.water.reflectionMaterials]) m.setVector3(name, v);
     };
-    const buildingColor = colorParam('buildings', new Vector3(1, 1, 1), (v) => {
+    const buildingColor = colorParam('buildings', new Vector3(.8, .8, .8), (v) => {
       this.geometry.setBuildingColor(v);
       setReflectionAlbedo('reflectionBuildingAlbedo', v);
     });
