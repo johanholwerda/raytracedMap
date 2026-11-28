@@ -207,7 +207,7 @@ export type TimeOfDaySettings = {
 
 export const timeOfDaySettings: Record<TimeOfDay, TimeOfDaySettings> = {
   [TimeOfDay.Sunrise]: { sunElevation: .12, sunSide: -1, exposure: 1.8, haze: 2.5 },
-  [TimeOfDay.Morning]: { sunElevation: .55, sunSide: -1, exposure: 1.5, haze: 2 },
+  [TimeOfDay.Morning]: { sunElevation: .55, sunSide: -1, exposure: 1.3, haze: 2 },
   [TimeOfDay.Noon]: { sunElevation: 1., sunSide: 0, exposure: 1.4, haze: 2 },
   [TimeOfDay.Afternoon]: { sunElevation: .3, sunSide: 1, exposure: 1.5, haze: 2 },
   [TimeOfDay.Sunset]: { sunElevation: .1, sunSide: 1, exposure: 1.8, haze: 2.5 },

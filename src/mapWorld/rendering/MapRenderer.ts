@@ -607,6 +607,7 @@ export default class MapRenderer {
     this.skyLightmap.destruct();
     this.tiltShift.destruct();
     this.sun.destruct();
+    this.sky.destruct();
     this.wallAtlasView.destruct();
     this.sceneColorRT.destruct();
     this.forwardPath.destruct();
