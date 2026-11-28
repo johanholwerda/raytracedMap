@@ -11,6 +11,8 @@ import type { SnowParams } from '../../map/snowLine';
 import MapGBuffer from './MapGBuffer';
 import terrainReflection from './terrainReflection.wgsl?raw';
 import shader from './waterTerrainHorizon.wgsl?raw';
+import toneMap from 'webGPU-framework/shaders/toneMap.wgsl?raw';
+import skyAtmosphere from '../sky/skyAtmosphere.wgsl?raw';
 
 /**
  * The terrain in the water reflections of MapWorld with a march over the height map (TerrainSunMap.bindHeights) per
@@ -38,7 +40,7 @@ export default class WaterTerrainHorizon {
   constructor(renderer: Renderer, gBuffer: MapGBuffer) {
     this.renderer = renderer;
     this.material = new VertexFragmentShader(renderer, 'waterTerrainHorizon', shader, {
-      includes: [cameraRay, cityLightmapSurface, ...MapGBuffer.readIncludes, terrainReflection, terrainSun, snow],
+      includes: [cameraRay, cityLightmapSurface, ...MapGBuffer.readIncludes, terrainReflection, terrainSun, snow, toneMap, skyAtmosphere],
     });
     this.material.depthWriteEnabled = false;
     this.material.depthCompare = 'always';

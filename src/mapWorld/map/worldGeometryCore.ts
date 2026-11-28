@@ -79,9 +79,9 @@ export const WORLD_LAYERS: WorldLayerConfig[] = [
   { key: 'water',     label: 'water',       color: '#546579', defaultOn: true },
   // the color of the water: the lines of the rivers and canals lie over the water areas, a lighter color showed them
   { key: 'waterways', label: 'waterways',   color: '#546579', defaultOn: true },
-  { key: 'roads',     label: 'roads',       color: '#d1d1d6', defaultOn: true },
+  { key: 'roads',     label: 'roads',       color: '#575757', defaultOn: true },
   { key: 'railways',  label: 'railways',    color: '#595961', defaultOn: true },
-  { key: 'paths',     label: 'paths',       color: '#b3a68c', defaultOn: true },
+  { key: 'paths',     label: 'paths',       color: '#949494', defaultOn: true },
 ];
 
 export const WORLD_LAYER_KEYS: string[] = WORLD_LAYERS.map((l) => l.key);

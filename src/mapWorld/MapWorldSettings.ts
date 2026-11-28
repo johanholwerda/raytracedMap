@@ -182,8 +182,8 @@ export const SKY_VISIBILITY_VIEWS: Partial<Record<DrawMode, LightmapView>> = {
   [DrawMode.LightmapConverging]: LightmapView.Converging,
 };
 
-// The timeOfDay param: the sun direction (the sunAngleX/Y params of SunShadows, see timeOfDaySunAngles) and the sky and
-// sun colors it sets.
+// The timeOfDay param: the sun direction (the sunAngleX/Y params of SunShadows, see timeOfDaySunAngles), which the sky
+// and the sun light follow (MapSky), and the exposure and the sky params it sets.
 export enum TimeOfDay {
   Sunrise,
   Morning,
@@ -199,18 +199,22 @@ export type TimeOfDaySettings = {
   sunElevation: number;
   // -1 before noon (sun in the east), 1 after (west), 0 at noon (on the meridian)
   sunSide: number;
-  skyColor: string;
-  sunColor: string;
-  // the clear color, which the distance fog fades to as well
-  backgroundColor: string;
+  // the exposure param: a low sun is far dimmer, the image less so
+  exposure: number;
+  // the haze param of MapSky: whiter sky, redder low sun
+  haze: number;
+  // the skyBrightness param of MapSky: the light of the sky (in the sky, the water and on the surfaces), not the sun's
+  skyBrightness: number;
+  // the skyLight param: the light of the sky on the surfaces only, lighter or darker shadows
+  skyLight: number;
 };
 
 export const timeOfDaySettings: Record<TimeOfDay, TimeOfDaySettings> = {
-  [TimeOfDay.Sunrise]: { sunElevation: .12, sunSide: -1, skyColor: '#4f5663', sunColor: '#ff9466', backgroundColor: '#c9b8b0' },
-  [TimeOfDay.Morning]: { sunElevation: .55, sunSide: -1, skyColor: '#657995', sunColor: '#d8b794', backgroundColor: '#bcd4ec' },
-  [TimeOfDay.Noon]: { sunElevation: 1., sunSide: 0, skyColor: '#8998a9', sunColor: '#9b703b', backgroundColor: '#a9bbcc' },
-  [TimeOfDay.Afternoon]: { sunElevation: .3, sunSide: 1, skyColor: '#596b80', sunColor: '#dfba9f', backgroundColor: '#b8dbff' },
-  [TimeOfDay.Sunset]: { sunElevation: .1, sunSide: 1, skyColor: '#697398', sunColor: '#ff7e33', backgroundColor: '#d4a088' },
+  [TimeOfDay.Sunrise]: { sunElevation: .12, sunSide: -1, exposure: 2.9, haze: .5, skyBrightness: 8.3, skyLight: 1 },
+  [TimeOfDay.Morning]: { sunElevation: .55, sunSide: -1, exposure: 1.13, haze: 2.6, skyBrightness: 9.4, skyLight: 2.7 },
+  [TimeOfDay.Noon]: { sunElevation: 1., sunSide: 0, exposure: 1, haze: 2.2, skyBrightness: 15, skyLight: 1.8 },
+  [TimeOfDay.Afternoon]: { sunElevation: .3, sunSide: 1, exposure: 1.5, haze: 3.3, skyBrightness: 18.5, skyLight: 1 },
+  [TimeOfDay.Sunset]: { sunElevation: .1, sunSide: 1, exposure: 3, haze: 6, skyBrightness: 15, skyLight: 1 },
 };
 
 // the relative odds of each time of day being picked at init: sunset twice as likely as the others
@@ -232,20 +236,21 @@ export function randomTimeOfDay(): TimeOfDay {
   return weights.length - 1;
 }
 
-// the declination of the sun at the summer solstice, radians
-const SUN_DECLINATION_SUMMER = 23.44 * Math.PI / 180;
+// the declination of the sun on the 21st of March (the March equinox), radians: about 0, the sun over the equator. It
+// rises due east and sets due west everywhere, and is 90 degrees minus the latitude high at noon
+const SUN_DECLINATION = 0;
 
 /**
  * The sunAngleX/Y params of SunShadows (elevation, and heading: 0 = +z = south, positive toward +x = east, see
- * MapProjection) for a time of day at a latitude (degrees), on the midsummer day of that hemisphere (the most daylight,
- * no polar night). The hour angle is the one at which the sun reaches settings.sunElevation on settings.sunSide; where
- * the sun never gets that high (polar regions at noon, morning) it takes noon, where it never gets that low (midnight
- * sun) midnight. So the sun is north of the zenith at noon south of the tropics, in the northwest at a northern
- * summer sunset, low in the north at a polar 'sunset', etc.
+ * MapProjection) for a time of day at a latitude (degrees), on the 21st of March (SUN_DECLINATION). The hour angle is
+ * the one at which the sun reaches settings.sunElevation on settings.sunSide; where the sun never gets that high (high
+ * latitudes: the morning, noon) it takes noon, where it never gets that low midnight (only with a declination toward
+ * the pole, the midnight sun). So the sun is south at noon north of the equator and north south of it, and rises a
+ * little north of east (it is already higher than the horizon there), etc.
  */
 export function timeOfDaySunAngles(settings: TimeOfDaySettings, latitude: number): { angleX: number; angleY: number } {
   const lat = latitude * Math.PI / 180;
-  const dec = latitude < 0 ? -SUN_DECLINATION_SUMMER : SUN_DECLINATION_SUMMER;
+  const dec = SUN_DECLINATION;
   const sinLat = Math.sin(lat), cosLat = Math.cos(lat);
   const sinDec = Math.sin(dec), cosDec = Math.cos(dec);
   // sin(elevation) = sinLat sinDec + cosLat cosDec cos(hourAngle)

@@ -7,8 +7,8 @@
 // and takes their color (getTerrainReflection of terrainHorizonLookup.wgsl) instead of marching and shading it.
 // Out, rgba16float. a: the horizon (a tangent, 0 open water), -1 where the pixel isn't water. rgb: the color, linear
 // (as the shading's before its exposure), with a horizon above 0
-// Needs cameraRay.wgsl, cityLightmapSurface.wgsl, mapGBufferPacking.wgsl, terrainReflection.wgsl, terrainSun.wgsl and
-// snow.wgsl
+// Needs cameraRay.wgsl, cityLightmapSurface.wgsl, mapGBufferPacking.wgsl, terrainReflection.wgsl, terrainSun.wgsl,
+// snow.wgsl, toneMap.wgsl and skyAtmosphere.wgsl
 
 struct Uniforms {
   inverseProjection : mat4x4<f32>,
@@ -24,10 +24,20 @@ struct Uniforms {
   terrainSunViewProjection : mat4x4<f32>,
   terrainReflectionTop : f32,
   terrainReflectionBias : f32,
-  // the shading of the ground, the params of the deferred shading by the same names (gamma space colors)
+  // the shading of the ground, the params of the deferred shading by the same names
   lightDirection : vec3<f32>,
-  skyColor : vec3<f32>,
-  sunColor : vec3<f32>,
+  skyLight : f32,
+  sunLight : vec3<f32>,
+  // the light of the sky in spherical harmonics, see getSkyLight of skyAtmosphere.wgsl (MapSky)
+  skySH0 : vec3<f32>,
+  skySH1 : vec3<f32>,
+  skySH2 : vec3<f32>,
+  skySH3 : vec3<f32>,
+  skySH4 : vec3<f32>,
+  skySH5 : vec3<f32>,
+  skySH6 : vec3<f32>,
+  skySH7 : vec3<f32>,
+  skySH8 : vec3<f32>,
   shadowStrength : f32,
   // see getTerrainSunShadow
   terrainSunOffset : f32,
@@ -62,6 +72,8 @@ const TERRAIN_MATERIAL_SNOW = 256u;
 @group(0) @binding(7) var<storage, read> materialPalette : array<vec4<f32>>;
 // the hills in the way of the sun, see terrainSun.wgsl
 @group(0) @binding(8) var terrainSunMap : texture_2d<f32>;
+// the sky of the atmosphere: its light on the ground, see skyAtmosphere.wgsl
+@group(0) @binding(9) var<storage, read> skyBuffer : array<vec4<f32>>;
 
 struct VertexInput {
   @location(0) position : vec3<f32>,
@@ -111,7 +123,7 @@ fn getTerrainColor(world : vec3<f32>) -> vec3<f32> {
   if (nDotL > 0.0) {
     shadow = mix(1.0, getTerrainSunShadow(world, n), uniforms.shadowStrength);
   }
-  return albedo * (uniforms.sunColor * uniforms.sunColor * (nDotL * shadow) + uniforms.skyColor * uniforms.skyColor * (n.y * 0.5 + 0.5));
+  return albedo * (uniforms.sunLight * (nDotL * shadow) + getSkyLight(n) * uniforms.skyLight);
 }
 
 @fragment

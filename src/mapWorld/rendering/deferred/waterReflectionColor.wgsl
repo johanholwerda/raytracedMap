@@ -7,14 +7,15 @@
 // The colors came from the image of the frame before (the TAA history at the hit point) before: a frame late, and only
 // where the screen showed the hit.
 // A hit fades with the fog on the way from it to the water (getReflectionFog): the colors come with the part of the hit
-// the fog leaves, and the rest of the mirror is the sky's, as where a ray hits nothing. The fog has the color of the
-// background, which is what the sky in the water is. The colors were mixed to the background color before, as the
+// the fog leaves, and the rest of the mirror is the sky's, as where a ray hits nothing: the fog ends on the sky at the
+// horizon, close to the sky the ray goes on into. The colors were mixed to the background color before, as the
 // linear color the shading turns into it (the contrast, the gamma and the tone map backwards): of a light sky that is
 // many times brighter than any face (a channel near 1 is at the end of the tone map), and at the part of it the
 // water takes it came out as a saturated color: far woods in the water were bright blue under an afternoon sky.
 // For the deferred shading (a ray per water pixel) and the reduced pass (waterReflectionHalfRes.wgsl, a ray per block).
 // Needs cityTraceDistance.wgsl, the lightmap resolve (SkyVisibilityLightmap.resolveIncludes, with its uniforms and
-// bindings) and the uniforms distanceFog, skyColor, sunColor, lightDirection, shadowStrength (see deferredShading.wgsl),
+// bindings), skyAtmosphere.wgsl (with skyBuffer) and the uniforms distanceFog, skyLight, sunLight, lightDirection,
+// shadowStrength (see deferredShading.wgsl),
 // reflectionUnseen, reflectionBuildingAlbedo, reflectionTreeAlbedo (see getUnseenReflectionColor) and
 // reflectionLevelBias (see getReflectionLevel)
 
@@ -59,8 +60,8 @@ fn getReflectionFog(ro : vec3<f32>, p : vec3<f32>) -> f32 {
 // point sees, cosine weighted) and the sun by n.l times sun (its visibility). a: the part of the hit the fog leaves
 // (getReflectionFog), the color is times that
 fn shadeReflectionHit(ro : vec3<f32>, p : vec3<f32>, n : vec3<f32>, albedo : vec3<f32>, sky : f32, sun : f32) -> vec4<f32> {
-  let skyLight = uniforms.skyColor * uniforms.skyColor * sky;
-  let sunLight = uniforms.sunColor * uniforms.sunColor * (max(dot(n, uniforms.lightDirection), 0.) * sun);
+  let skyLight = getSkyLightPerVisibility(n) * (sky * uniforms.skyLight);
+  let sunLight = uniforms.sunLight * (max(dot(n, uniforms.lightDirection), 0.) * sun);
   let surface = albedo * albedo * (skyLight + sunLight);
   return vec4(surface, 1.) * getReflectionFog(ro, p);
 }
