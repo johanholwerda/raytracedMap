@@ -2,8 +2,9 @@
 The ground of a map tile as a height field (see ElevationService.getTileGrid): a grid of cells over the tile in map
 coordinates (x, north), uniform in both, each cell split in 2 triangles along its diagonal from the south west corner
 to the north east one. The ground is planar on each triangle, so a flat polygon lies on it exactly when it is cut along
-the grid lines and the diagonals and its vertices are lifted to the ground: drapeTriangles (which leaves the cuts
-out where the ground is planar enough). The ground mesh (buildMesh) has the same triangles.
+the grid lines and the diagonals and its vertices are lifted to the ground: drapeTriangles, and drapePolygons, which
+cuts a polygon before it is triangulated (both leave the cuts out where the ground is planar enough). The ground mesh
+(buildMesh) has the same triangles.
 
 The normals are smooth: at the grid points from the heights around them (central differences; the grid comes with a
 ring of the neighbour tiles' heights, so 2 tiles get the same normals on their shared edge), inside a triangle of the
@@ -13,6 +14,7 @@ ground interpolated between its 3 corners. A vertex of the ground mesh or of a d
 Pure (no renderer imports): runs in the map worker.
  */
 import { hypot3 } from 'webGPU-framework/renderer/utils/MathUtils';
+import { triangulate, Triangles } from './triangulate';
 
 /**
  * The coarsest level of detail of the ground of a far tile (WorldTileStreamer.terrainLevel): level l has 2^l times fewer
@@ -354,6 +356,146 @@ export default class TerrainGrid {
     }
   }
 
+  /**
+   * Drapes flat polygons on the ground, as drapeTriangles its triangles, but cut before they are triangulated: a
+   * polygon is split along the grid lines (and in 1 cell along its diagonal) until the ground under each piece is planar
+   * within tolerance, and only then is each piece triangulated (earcut). Triangulated first, a polygon became long thin
+   * triangles across many cells, which the cuts then split into thinner ones. coords: x, north per point; polygon p has
+   * rings polyStart[p] to polyStart[p + 1] (its outer ring first, then its holes), ring r the points ringStart[r] to
+   * ringStart[r + 1]. The pieces of a polygon share their vertices where the cuts give the same points.
+   */
+  public drapePolygons(
+    coords: ArrayLike<number>, ringStart: ArrayLike<number>, polyStart: ArrayLike<number>, polyCount: number,
+    lift: number, tolerance: number, normals: boolean, out: GridMesh,
+  ): void {
+    const scratch = drapeScratch ??= new DrapeScratch();
+    scratch.cut.clear();
+    const drape: Drape = { out, lift, tolerance, normals, points: scratch.pointsFor(0), cut: scratch.cut, scratch };
+    const piece = scratch.ringPieceAt(0);
+    for (let p = 0; p < polyCount; p++) {
+      const r0 = polyStart[p], r1 = polyStart[p + 1];
+      if (r1 <= r0 || ringStart[r0 + 1] - ringStart[r0] < 3) continue;
+      piece.clear();
+      for (let r = r0; r < r1; r++) {
+        const s = ringStart[r], e = ringStart[r + 1];
+        if (e - s < 3) continue;
+        // the outer ring counter-clockwise (x east, y north), the holes clockwise: see splitPolygon
+        let area = 0;
+        for (let i = s, j = e - 1; i < e; j = i++) area += coords[j * 2] * coords[i * 2 + 1] - coords[i * 2] * coords[j * 2 + 1];
+        const reverse = r === r0 ? area < 0 : area > 0;
+        piece.reserve(piece.points + e - s);
+        const d = piece.coords;
+        let o = piece.points * 2;
+        for (let i = 0; i < e - s; i++) {
+          const k = reverse ? e - 1 - i : s + i;
+          d[o++] = coords[k * 2];
+          d[o++] = coords[k * 2 + 1];
+        }
+        piece.points += e - s;
+        piece.endRing();
+      }
+      piece.endPolygon();
+      this.drapeRings(drape, piece, 0, 0, this.cells - 1, 0, this.cells - 1, 1);
+    }
+  }
+
+  /**
+   * drapePolygon for polygon poly of piece (see RingPiece): whole where the ground under it is planar, else split along
+   * the diagonal in 1 cell, else halved along a grid line (splitPolygon: a half can be several polygons). The pieces are
+   * triangulated when they are emitted (emitRings). The halves go into ringPieceAt(depth), see drapePolygon.
+   */
+  private drapeRings(
+    drape: Drape, piece: RingPiece, poly: number, i0: number, i1: number, j0: number, j1: number, depth: number,
+  ): void {
+    // the box of the outer ring: the holes are inside it
+    const c = piece.coords, r0 = piece.firstRing(poly), end = piece.ringEnd[r0];
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (let k = piece.firstPoint(r0) * 2; k < end * 2; k += 2) {
+      const x = c[k], y = c[k + 1];
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    i0 = Math.min(Math.max(this.cellX(minX), i0), i1); i1 = Math.max(Math.min(this.cellX(maxX), i1), i0);
+    j0 = Math.min(Math.max(this.cellY(minY), j0), j1); j1 = Math.max(Math.min(this.cellY(maxY), j1), j0);
+    if (this.planarUnder(i0, i1, j0, j1, drape.tolerance)) {
+      this.emitRings(drape, piece, poly);
+      return;
+    }
+    const half = drape.scratch.ringPieceAt(depth);
+    if (i0 === i1 && j0 === j1) {
+      // the diagonal, see drapePolygon
+      const sx = 1 / this.dx, sy = 1 / this.dy;
+      const ox = this.gridX(i0), oy = this.gridY(j0);
+      const a = sx, b = -sy, cc = -ox * sx + oy * sy;
+      clipPlane[0] = a; clipPlane[1] = b; clipPlane[2] = cc;
+      let m = splitPolygon(piece, poly, half);
+      if (m === CLIP_ALL) this.emitRings(drape, piece, poly);
+      else for (let q = 0; q < m; q++) this.emitRings(drape, half, q);
+      clipPlane[0] = -a; clipPlane[1] = -b; clipPlane[2] = -cc;
+      m = splitPolygon(piece, poly, half);
+      if (m === CLIP_ALL) this.emitRings(drape, piece, poly);
+      else for (let q = 0; q < m; q++) this.emitRings(drape, half, q);
+      return;
+    }
+    // the deeper halves go into the pieces after half: half stays as it is while they are cut
+    if (i1 - i0 >= j1 - j0) {
+      const mid = (i0 + i1 + 1) >> 1, x = this.gridX(mid);
+      clipPlane[0] = -1; clipPlane[1] = 0; clipPlane[2] = x;
+      let m = splitPolygon(piece, poly, half);
+      if (m === CLIP_ALL) this.drapeRings(drape, piece, poly, i0, mid - 1, j0, j1, depth + 1);
+      else for (let q = 0; q < m; q++) this.drapeRings(drape, half, q, i0, mid - 1, j0, j1, depth + 1);
+      clipPlane[0] = 1; clipPlane[1] = 0; clipPlane[2] = -x;
+      m = splitPolygon(piece, poly, half);
+      if (m === CLIP_ALL) this.drapeRings(drape, piece, poly, mid, i1, j0, j1, depth + 1);
+      else for (let q = 0; q < m; q++) this.drapeRings(drape, half, q, mid, i1, j0, j1, depth + 1);
+    } else {
+      const mid = (j0 + j1 + 1) >> 1, y = this.gridY(mid);
+      clipPlane[0] = 0; clipPlane[1] = -1; clipPlane[2] = y;
+      let m = splitPolygon(piece, poly, half);
+      if (m === CLIP_ALL) this.drapeRings(drape, piece, poly, i0, i1, j0, mid - 1, depth + 1);
+      else for (let q = 0; q < m; q++) this.drapeRings(drape, half, q, i0, i1, j0, mid - 1, depth + 1);
+      clipPlane[0] = 0; clipPlane[1] = 1; clipPlane[2] = -y;
+      m = splitPolygon(piece, poly, half);
+      if (m === CLIP_ALL) this.drapeRings(drape, piece, poly, i0, i1, mid, j1, depth + 1);
+      else for (let q = 0; q < m; q++) this.drapeRings(drape, half, q, i0, i1, mid, j1, depth + 1);
+    }
+  }
+
+  /**
+   * Polygon poly of piece triangulated (earcut, its rings after the first its holes), its points lifted to the ground
+   * plus lift. Triangles without area are dropped (points on a cut line in a row).
+   */
+  private emitRings(drape: Drape, piece: RingPiece, poly: number): void {
+    const r0 = piece.firstRing(poly), r1 = piece.polyEnd[poly];
+    const p0 = piece.firstPoint(r0), p1 = piece.ringEnd[r1 - 1];
+    const scratch = drape.scratch, holes = scratch.holes;
+    holes.length = 0;
+    for (let r = r0 + 1; r < r1; r++) holes.push(piece.firstPoint(r) - p0);
+    const tris = scratch.triangles;
+    triangulate(piece.coords.subarray(p0 * 2, p1 * 2), (p1 - p0) * 2, holes, tris);
+    if (tris.length === 0) return;
+    const index = scratch.indexFor(p1 - p0);
+    const c = piece.coords, t3 = tris.data, cut = drape.cut, out = drape.out;
+    for (let t = 0; t < tris.length; t += 3) {
+      const ia = t3[t], ib = t3[t + 1], ic = t3[t + 2];
+      const a = (p0 + ia) * 2, b = (p0 + ib) * 2, cc = (p0 + ic) * 2;
+      if (Math.abs((c[b] - c[a]) * (c[cc + 1] - c[a + 1]) - (c[cc] - c[a]) * (c[b + 1] - c[a + 1])) < 2e-18) continue;
+      for (let k = 0; k < 3; k++) {
+        const q = t3[t + k];
+        if (index[q] >= 0) continue;
+        let v = cut.get(c, p0 + q);
+        if (v < 0) {
+          v = this.pushVertex(drape, c, p0 + q);
+          cut.set(c, p0 + q, v);
+        }
+        index[q] = v;
+      }
+      out.pushTriangle(index[ia], index[ib], index[ic]);
+    }
+  }
+
   /** The vertex of source point k of coords, made on first use. */
   private pointVertex(drape: Drape, coords: ArrayLike<number>, k: number): number {
     if (drape.points[k] < 0) drape.points[k] = this.pushVertex(drape, coords, k);
@@ -538,12 +680,28 @@ type Drape = { out: GridMesh; lift: number; tolerance: number; normals: boolean;
 class DrapeScratch {
   public readonly cut = new PointMap();
   public readonly fan = new Int32Array(PIECE_POINTS_MAX);
+  // emitRings: the holes of a piece and its triangles
+  public readonly holes: number[] = [];
+  public readonly triangles = new Triangles();
   private readonly pieces: Float64Array[] = [];
+  private readonly ringPieces: RingPiece[] = [];
   private points = new Int32Array(8192);
+  private index = new Int32Array(1024);
 
   /** The buffer of the pieces that drapePolygon cuts at depth (the triangle itself at 0): x, y per point. */
   public pieceAt(depth: number): Float64Array {
     return this.pieces[depth] ??= new Float64Array(PIECE_POINTS_MAX * 2);
+  }
+
+  /** The piece that drapeRings cuts at depth (the polygon itself at 0). */
+  public ringPieceAt(depth: number): RingPiece {
+    return this.ringPieces[depth] ??= new RingPiece();
+  }
+
+  /** emitRings: the vertex of each point of a piece, an array of at least count, its first count -1. */
+  public indexFor(count: number): Int32Array {
+    if (this.index.length < count) this.index = new Int32Array(Math.max(count, this.index.length * 2));
+    return this.index.fill(-1, 0, count);
   }
 
   /** An array of at least count, its first count -1. */
@@ -667,4 +825,318 @@ function clipHalf(poly: Float64Array, n: number, out: Float64Array): number {
     }
   }
   return m / 2;
+}
+
+/**
+ * Polygons, for drapePolygons: their rings one after the other, x, y per point in coords. Ring r has the points from
+ * firstPoint(r) to ringEnd[r], polygon p the rings from firstRing(p) to polyEnd[p], its outer ring first (counter-
+ * clockwise), then its holes (clockwise). Grows.
+ */
+class RingPiece {
+  public coords = new Float64Array(512);
+  public ringEnd = new Int32Array(16);
+  public polyEnd = new Int32Array(4);
+  public points = 0;
+  public rings = 0;
+  public polys = 0;
+
+  public clear(): void {
+    this.points = 0;
+    this.rings = 0;
+    this.polys = 0;
+  }
+
+  public firstPoint(ring: number): number {
+    return ring > 0 ? this.ringEnd[ring - 1] : 0;
+  }
+
+  public firstRing(poly: number): number {
+    return poly > 0 ? this.polyEnd[poly - 1] : 0;
+  }
+
+  /** Room for at least count points, keeping the ones there. */
+  public reserve(count: number): void {
+    if (count * 2 <= this.coords.length) return;
+    const grown = new Float64Array(Math.max(count * 2, this.coords.length * 2));
+    grown.set(this.coords.subarray(0, this.points * 2));
+    this.coords = grown;
+  }
+
+  /** Ends a ring at the points there are. */
+  public endRing(): void {
+    if (this.rings === this.ringEnd.length) {
+      const grown = new Int32Array(this.rings * 2);
+      grown.set(this.ringEnd);
+      this.ringEnd = grown;
+    }
+    this.ringEnd[this.rings++] = this.points;
+  }
+
+  /** Ends a polygon at the rings there are. */
+  public endPolygon(): void {
+    if (this.polys === this.polyEnd.length) {
+      const grown = new Int32Array(this.polys * 2);
+      grown.set(this.polyEnd);
+      this.polyEnd = grown;
+    }
+    this.polyEnd[this.polys++] = this.rings;
+  }
+
+  /** Points start to end of coords (x, y each) as a ring of their own. */
+  public copyRing(coords: Float64Array, start: number, end: number): void {
+    this.reserve(this.points + end - start);
+    const d = this.coords;
+    let o = this.points * 2;
+    for (let k = start * 2; k < end * 2; k++) d[o++] = coords[k];
+    this.points += end - start;
+    this.endRing();
+  }
+
+  /** A point at the end of the ring being written, unless it is the point before it. */
+  public pushPoint(x: number, y: number, ringStart: number): void {
+    const o = this.points * 2;
+    if (this.points > ringStart && this.coords[o - 2] === x && this.coords[o - 1] === y) return;
+    if (o + 2 > this.coords.length) this.reserve(this.points + 1);
+    this.coords[o] = x;
+    this.coords[o + 1] = y;
+    this.points++;
+  }
+}
+
+// crossingAt: the point
+let cutX = 0, cutY = 0;
+
+/**
+ * The point where the edge from point p to point q of coords crosses the line of clipPlane, into cutX, cutY. fp and
+ * fq: a * x + b * y + c at p and q, one < 0, the other >= 0. The same point on both sides of a cut (the same edge, the
+ * function negated): t is the same, a point on the line is itself, and on a grid line the coordinate across it is the
+ * line's exactly.
+ */
+function crossingAt(s: Float64Array, p: number, q: number, fp: number, fq: number): void {
+  const a = clipPlane[0], b = clipPlane[1], c = clipPlane[2];
+  if (fp === 0) { cutX = s[p * 2]; cutY = s[p * 2 + 1]; return; }
+  if (fq === 0) { cutX = s[q * 2]; cutY = s[q * 2 + 1]; return; }
+  const px = s[p * 2], py = s[p * 2 + 1];
+  const t = fp / (fp - fq);
+  cutX = b === 0 ? -c / a : px + t * (s[q * 2] - px);
+  cutY = a === 0 ? -c / b : py + t * (s[q * 2 + 1] - py);
+}
+
+/**
+ * What splitPolygon works in, kept: a * x + b * y + c per point of the polygon; per crossing of a ring with the line its
+ * point, its position along the line, whether the ring enters the half there and its chain, and the crossings in their
+ * order along the line; per chain (a run of a ring in the half, from where it enters to where it leaves) the chain
+ * after it along the line and whether it is in an outer ring yet; the outer rings of several chains; the rings that stay
+ * whole and the outer ring each is in. In typed arrays sized for the polygon (it has at most a crossing per point): number[] that were emptied by
+ * setting their length were most of the time of splitPolygon.
+ */
+class SplitScratch {
+  public f = new Float64Array(0);
+  public crossX = new Float64Array(0);
+  public crossY = new Float64Array(0);
+  public crossS = new Float64Array(0);
+  public crossEnter = new Uint8Array(0);
+  public crossChain = new Int32Array(0);
+  public order = new Int32Array(0);
+  public chainNext = new Int32Array(0);
+  public visited = new Uint8Array(0);
+  public whole = new Int32Array(0);
+  public owner = new Int32Array(0);
+  public readonly outers = new RingPiece();
+
+  /** Room for a polygon of points points and rings rings. */
+  public reserve(points: number, rings: number): void {
+    if (this.f.length < points) {
+      const n = Math.max(points, this.f.length * 2, 256);
+      this.f = new Float64Array(n);
+      this.crossX = new Float64Array(n);
+      this.crossY = new Float64Array(n);
+      this.crossS = new Float64Array(n);
+      this.crossEnter = new Uint8Array(n);
+      this.crossChain = new Int32Array(n);
+      this.order = new Int32Array(n);
+      this.chainNext = new Int32Array(n);
+      this.visited = new Uint8Array(n);
+    }
+    if (this.whole.length < rings) {
+      const n = Math.max(rings, this.whole.length * 2, 16);
+      this.whole = new Int32Array(n);
+      this.owner = new Int32Array(n);
+    }
+  }
+}
+
+const split = new SplitScratch();
+
+/**
+ * The part of polygon poly of src where a * x + b * y + c >= 0 (clipPlane), into dst as polygons of their own: returns
+ * how many, or CLIP_ALL when it is all of poly (dst is not written then). Not Sutherland-Hodgman: a concave polygon the
+ * line crosses more than twice falls apart into several polygons, and a hole the line crosses becomes part of the outer
+ * ring, so each polygon is simple (earcut made overlapping triangles of the edges there and back along the line that
+ * Sutherland-Hodgman leaves). The runs of the rings in the half (chains) are joined along the line: with the outer ring
+ * counter-clockwise and the holes clockwise, the half is on the left going along the line in the direction (b, -a), and
+ * where a chain leaves the half the next crossing in that direction is where the chain after it enters. Where that
+ * doesn't hold (a ring that crosses itself) the half is clipRingsBridged's. The points on the line are in both halves,
+ * the new points are the same on both sides (crossingAt).
+ */
+function splitPolygon(src: RingPiece, poly: number, dst: RingPiece): number {
+  const a = clipPlane[0], b = clipPlane[1], c = clipPlane[2];
+  const r0 = src.firstRing(poly), r1 = src.polyEnd[poly];
+  const p0 = src.firstPoint(r0), p1 = src.ringEnd[r1 - 1];
+  const s = src.coords, sp = split;
+  sp.reserve(p1 - p0, r1 - r0);
+  const f = sp.f;
+  let inside = 0;
+  for (let k = p0; k < p1; k++) {
+    const v = f[k - p0] = a * s[k * 2] + b * s[k * 2 + 1] + c;
+    if (v >= 0) inside++;
+  }
+  if (inside === p1 - p0) return CLIP_ALL;
+  dst.clear();
+  if (inside === 0) return 0;
+
+  // the chains as rings of dst: 1 chain (the line crosses the polygon twice, mostly) is its outer ring as it is
+  const chains = dst;
+  const crossX = sp.crossX, crossY = sp.crossY, crossS = sp.crossS, crossEnter = sp.crossEnter, crossChain = sp.crossChain;
+  let count = 0, wholeCount = 0;
+  for (let r = r0; r < r1; r++) {
+    const start = src.firstPoint(r), end = src.ringEnd[r];
+    // an edge where the ring enters the half: the chains start there
+    let k0 = -1, anyIn = false;
+    for (let k = start; k < end; k++) {
+      if (f[k - p0] >= 0) anyIn = true;
+      else if (f[(k + 1 === end ? start : k + 1) - p0] >= 0) { k0 = k; break; }
+    }
+    if (k0 < 0) {
+      // all of the ring on one side. The outer ring can't be all in (then the holes would be too) nor all out
+      if (r === r0) return clipRingsBridged(src, poly, dst);
+      if (anyIn) sp.whole[wholeCount++] = r;
+      continue;
+    }
+    // around the ring from that edge
+    let k = k0;
+    do {
+      const q = k + 1 === end ? start : k + 1;
+      const fk = f[k - p0], fq = f[q - p0];
+      if (fk >= 0) chains.pushPoint(s[k * 2], s[k * 2 + 1], chains.firstPoint(chains.rings));
+      const enters = fk < 0 && fq >= 0;
+      if (enters || (fk >= 0 && fq < 0)) {
+        crossingAt(s, k, q, fk, fq);
+        chains.pushPoint(cutX, cutY, chains.firstPoint(chains.rings));
+        crossX[count] = cutX;
+        crossY[count] = cutY;
+        crossS[count] = b * cutX - a * cutY;
+        crossEnter[count] = enters ? 1 : 0;
+        crossChain[count] = chains.rings;
+        count++;
+        // leaves: the chain ends
+        if (!enters) chains.endRing();
+      }
+      k = q;
+    } while (k !== k0);
+  }
+
+  // the crossings along the line, in the direction (b, -a). Where 2 are at the same point (a ring that touches the line
+  // from outside) the one that leaves goes first: the chain of 1 point between them joins itself and is dropped
+  const order = sp.order;
+  for (let i = 0; i < count; i++) {
+    let j = i;
+    while (j > 0) {
+      const o = order[j - 1], ds = crossS[o] - crossS[i];
+      if (ds < 0 || (ds === 0 && (crossEnter[o] === 0 || crossEnter[i] === 1))) break;
+      order[j] = o;
+      j--;
+    }
+    order[j] = i;
+  }
+  const chainCount = chains.rings, chainNext = sp.chainNext;
+  for (let i = 0; i < count; i++) {
+    const o = order[i];
+    if (crossEnter[o]) continue;
+    if (i + 1 === count || !crossEnter[order[i + 1]]) return clipRingsBridged(src, poly, dst);
+    chainNext[crossChain[o]] = crossChain[order[i + 1]];
+  }
+
+  // 1 chain: its points the outer ring, the last the first again when the polygon touches the line there
+  if (chainCount === 1) {
+    const d = dst.coords, n = dst.points;
+    if (n > 1 && d[0] === d[n * 2 - 2] && d[1] === d[n * 2 - 1]) dst.points = dst.ringEnd[0] = n - 1;
+    if (dst.points < 3) return 0;
+    for (let w = 0; w < wholeCount; w++) dst.copyRing(s, src.firstPoint(sp.whole[w]), src.ringEnd[sp.whole[w]]);
+    dst.endPolygon();
+    return 1;
+  }
+
+  // several: joined into outer rings
+  const outers = sp.outers, visited = sp.visited, cs = chains.coords;
+  outers.clear();
+  for (let ch = 0; ch < chainCount; ch++) visited[ch] = 0;
+  for (let first = 0; first < chainCount; first++) {
+    if (visited[first]) continue;
+    const ringStart = outers.points;
+    let ch = first;
+    do {
+      if (visited[ch]) return clipRingsBridged(src, poly, dst);
+      visited[ch] = 1;
+      for (let k = chains.firstPoint(ch); k < chains.ringEnd[ch]; k++) outers.pushPoint(cs[k * 2], cs[k * 2 + 1], ringStart);
+      ch = chainNext[ch];
+    } while (ch !== first);
+    // the last point the first again
+    const oc = outers.coords, n = outers.points;
+    if (n - ringStart > 1 && oc[ringStart * 2] === oc[n * 2 - 2] && oc[ringStart * 2 + 1] === oc[n * 2 - 1]) outers.points--;
+    if (outers.points - ringStart >= 3) outers.endRing();
+    else outers.points = ringStart;
+  }
+
+  // each outer ring a polygon, with the whole holes in it: a hole in no outer ring (rounding) goes with the first
+  const owner = sp.owner;
+  for (let w = 0; w < wholeCount; w++) {
+    owner[w] = 0;
+    if (outers.rings < 2) continue;
+    const hs = src.firstPoint(sp.whole[w]);
+    for (let o = 0; o < outers.rings; o++) {
+      if (insideRing(outers.coords, outers.firstPoint(o), outers.ringEnd[o], s[hs * 2], s[hs * 2 + 1])) { owner[w] = o; break; }
+    }
+  }
+  dst.clear();
+  for (let o = 0; o < outers.rings; o++) {
+    dst.copyRing(outers.coords, outers.firstPoint(o), outers.ringEnd[o]);
+    for (let w = 0; w < wholeCount; w++) {
+      if (owner[w] === o) dst.copyRing(s, src.firstPoint(sp.whole[w]), src.ringEnd[sp.whole[w]]);
+    }
+    dst.endPolygon();
+  }
+  return dst.polys;
+}
+
+/**
+ * splitPolygon by Sutherland-Hodgman, for the polygons it can't split (a ring that crosses itself): each ring clipped on
+ * its own into 1 polygon of dst, a ring left with under 3 points goes, and with the outer ring all of it. Returns 1 or 0.
+ * A concave ring the line crosses more than twice stays 1 ring, its parts joined by edges there and back along the line.
+ */
+function clipRingsBridged(src: RingPiece, poly: number, dst: RingPiece): number {
+  const a = clipPlane[0], b = clipPlane[1], c = clipPlane[2];
+  const s = src.coords;
+  dst.clear();
+  for (let r = src.firstRing(poly); r < src.polyEnd[poly]; r++) {
+    const start = src.firstPoint(r), end = src.ringEnd[r];
+    const ringStart = dst.points;
+    for (let k = start; k < end; k++) {
+      const q = k + 1 === end ? start : k + 1;
+      const fp = a * s[k * 2] + b * s[k * 2 + 1] + c, fq = a * s[q * 2] + b * s[q * 2 + 1] + c;
+      if (fp >= 0) dst.pushPoint(s[k * 2], s[k * 2 + 1], ringStart);
+      if ((fp >= 0) !== (fq >= 0)) {
+        crossingAt(s, k, q, fp, fq);
+        dst.pushPoint(cutX, cutY, ringStart);
+      }
+    }
+    if (dst.points - ringStart >= 3) {
+      dst.endRing();
+    } else {
+      dst.points = ringStart;
+      if (dst.rings === 0) return 0;
+    }
+  }
+  dst.endPolygon();
+  return 1;
 }

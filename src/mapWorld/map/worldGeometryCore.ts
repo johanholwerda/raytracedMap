@@ -299,7 +299,8 @@ export function buildWorldTile(
   if (wantTerrain) {
     // Indexed like the buildings: earcut already returns indices, so a polygon point is one vertex instead of one per
     // triangle corner (about 3x fewer vertices), and a ribbon segment is 4 vertices instead of 6. Flat (x, north) first:
-    // on the terrain the triangles are cut by the ground grid at the end (see TerrainGrid.drapeTriangles)
+    // on the terrain the ribbon triangles are cut by the ground grid at the end (see TerrainGrid.drapeTriangles), and
+    // the polygons are kept as rings, cut by the grid and only then triangulated (TerrainGrid.drapePolygons)
     const acc = scratch.flat;
     for (const key of WORLD_LAYER_KEYS) (acc[key] ??= new FlatMesh()).reset();
 
@@ -318,6 +319,11 @@ export function buildWorldTile(
           if (!features.polygonToMap(p, extent)) continue;
           const flat = features.polygon;
           const coords = flat.coords.data, length = flat.coords.length;
+          // on the terrain the polygon is cut by the ground grid before it is triangulated (TerrainGrid.drapePolygons)
+          if (terrain) {
+            acc[c.key].polygons.push(coords, length, flat.ringStarts);
+            continue;
+          }
           const tris = scratch.triangles;
           triangulate(coords, length, flat.holes, tris);
           if (tris.length === 0) continue;
@@ -365,7 +371,11 @@ export function buildWorldTile(
       if (terrain) {
         const out = scratch.draped;
         out.reset();
-        terrain.drapeTriangles(coords, indices, y, DRAPE_TOLERANCE, !FLAT_NORMAL_LAYERS.has(key), out);
+        const normals = !FLAT_NORMAL_LAYERS.has(key);
+        terrain.drapeTriangles(coords, indices, y, DRAPE_TOLERANCE, normals, out);
+        const polygons = acc[key].polygons;
+        terrain.drapePolygons(polygons.coordsView, polygons.ringStartView, polygons.polyStartView, polygons.polyCount,
+          y, DRAPE_TOLERANCE, normals, out);
         layers[key] = { ...out.finish(), floats: GRID_VERTEX_FLOATS };
       } else {
         const vertices = new Float32Array(coords.length / 2 * 3);
@@ -399,11 +409,14 @@ class FlatMesh {
   private indices = new Uint32Array(8192);
   private coordCount = 0;
   private indexCount = 0;
+  /** The polygons on the terrain, not triangulated: see TerrainGrid.drapePolygons. The lines are triangles above. */
+  public readonly polygons = new FlatPolygons();
 
   /** Empty again, the arrays stay. */
   public reset(): void {
     this.coordCount = 0;
     this.indexCount = 0;
+    this.polygons.reset();
   }
 
   public get pointCount(): number {
@@ -440,6 +453,68 @@ class FlatMesh {
       this.indices = grown;
     }
     this.indices[this.indexCount++] = index;
+  }
+}
+
+/**
+ * The polygons of a ground layer as rings, for TerrainGrid.drapePolygons: the points (x, north) of all of them one after
+ * the other; ring r from point ringStart[r] to ringStart[r + 1], polygon p the rings polyStart[p] to polyStart[p + 1]
+ * (its outer ring first). Grows by doubling and is kept for the next tile, see FlatMesh.
+ */
+class FlatPolygons {
+  private coords = new Float64Array(16384);
+  private ringStart = new Uint32Array(1024);
+  private polyStart = new Uint32Array(1024);
+  private coordCount = 0;
+  private ringCount = 0;
+  public polyCount = 0;
+
+  /** Empty again, the arrays stay. */
+  public reset(): void {
+    this.coordCount = 0;
+    this.ringCount = 0;
+    this.polyCount = 0;
+  }
+
+  public get coordsView(): Float64Array {
+    return this.coords.subarray(0, this.coordCount);
+  }
+
+  /** ringCount + 1 entries: the last is the end of the last ring. */
+  public get ringStartView(): Uint32Array {
+    this.ringStart[this.ringCount] = this.coordCount / 2;
+    return this.ringStart.subarray(0, this.ringCount + 1);
+  }
+
+  /** polyCount + 1 entries: the last is the end of the last polygon. */
+  public get polyStartView(): Uint32Array {
+    this.polyStart[this.polyCount] = this.ringCount;
+    return this.polyStart.subarray(0, this.polyCount + 1);
+  }
+
+  /** A polygon: the first length numbers of coords (x, north per point), its rings starting at the points ringStarts. */
+  public push(coords: Float64Array, length: number, ringStarts: number[]): void {
+    if (this.coordCount + length > this.coords.length) {
+      const grown = new Float64Array(Math.max(this.coords.length * 2, this.coordCount + length));
+      grown.set(this.coords.subarray(0, this.coordCount));
+      this.coords = grown;
+    }
+    // + 1: room for the end the views write
+    if (this.ringCount + ringStarts.length + 1 > this.ringStart.length) {
+      const grown = new Uint32Array(Math.max(this.ringStart.length * 2, this.ringCount + ringStarts.length + 1));
+      grown.set(this.ringStart.subarray(0, this.ringCount));
+      this.ringStart = grown;
+    }
+    if (this.polyCount + 2 > this.polyStart.length) {
+      const grown = new Uint32Array(this.polyStart.length * 2);
+      grown.set(this.polyStart.subarray(0, this.polyCount));
+      this.polyStart = grown;
+    }
+    const first = this.coordCount / 2;
+    this.coords.set(coords.subarray(0, length), this.coordCount);
+    this.coordCount += length;
+    this.polyStart[this.polyCount++] = this.ringCount;
+    for (const start of ringStarts) this.ringStart[this.ringCount++] = first + start;
   }
 }
 
