@@ -1,6 +1,8 @@
 import Renderer from 'webGPU-framework/renderer/render/Renderer';
 import Mesh from 'webGPU-framework/renderer/mesh/Mesh';
 import VertexFragmentShader from 'webGPU-framework/renderer/material/VertexFragmentShader';
+import Vector3 from 'webGPU-framework/renderer/math/Vector3';
+import Frustum from 'webGPU-framework/utils/camera/Frustum';
 import { NO_FEATURE_ID, VERTEX_FLOATS } from '../map/worldGeometryCore';
 
 /**
@@ -32,6 +34,13 @@ import { NO_FEATURE_ID, VERTEX_FLOATS } from '../map/worldGeometryCore';
  * Renderer caches draw calls in render bundles keyed by mesh id (not index
  * count) — a plain renderer.draw() would bake a stale count into the cached
  * bundle.
+ *
+ * drawVisible culls per tile instead: a draw per run of tiles in the frustum that are next to each other in the index
+ * buffer, from args written for that call. The layers are millions of small triangles, a few times those of the ground
+ * grid, and their part of the gBuffer pass is bound by their count, not by its pixels. The GPU drops the triangles out of
+ * view cheaply already: the culling saves their vertex work, about 4% of the gBuffer pass in a tilted view at 4K
+ * (RTX 3080), more the fewer of the tiles are in view. The cost is in the far tiles in view, whose triangles are below a
+ * pixel.
  */
 
 // Incoming geometry is xyz; stored vertices are the unified vec4.
@@ -42,8 +51,12 @@ const BYTES_PER_INDEX = Uint32Array.BYTES_PER_ELEMENT; // always 32 bit: the til
 const INITIAL_CAPACITY_VERTS = 1 << 16; // 65536 verts (1 MB)
 const INITIAL_CAPACITY_INDICES = 1 << 17; // 131072 indices (512 KB)
 
-// vertices [start, start + count), indices [indexStart, indexStart + indexCount)
-type Range = { start: number; count: number; indexStart: number; indexCount: number };
+// the bytes of the indirect args of a drawIndexedIndirect: indexCount, instanceCount, firstIndex, baseVertex, firstInstance
+const INDIRECT_BYTES = 20;
+
+// vertices [start, start + count), indices [indexStart, indexStart + indexCount), and the bounds of the vertices for the
+// frustum culling of drawVisible
+type Range = { start: number; count: number; indexStart: number; indexCount: number; min: Vector3; max: Vector3 };
 
 /** The free ranges of a buffer of `capacity` elements: first fit, neighbours merged. */
 class RangeAllocator {
@@ -119,6 +132,15 @@ export default class TerrainLayerBuffer {
   private vertexScratch = new Float32Array(0);
   private indexScratch = new Uint32Array(0);
   private zeros = new Uint32Array(0);
+  // drawVisible: the args of its draws, a slot per tile at most per call. Each call of a frame takes the slots after the
+  // ones before it (the queue writes all land before the frame's commands run), the first call of a frame starts over
+  private visibleArgsBuffer: GPUBuffer | null = null;
+  private visibleArgs = new Uint32Array(0);
+  private visibleArgsFrame = -1;
+  private visibleArgsUsed = 0;
+  // the ranges by indexStart, built again after a tile came or went
+  private sortedRanges: Range[] = [];
+  private sortedDirty = true;
 
   /** initialVerts, initialIndices: the capacity of the buffers when the first tile comes. */
   constructor(renderer: Renderer, private initialVerts = INITIAL_CAPACITY_VERTS, private initialIndices = INITIAL_CAPACITY_INDICES) {
@@ -175,6 +197,17 @@ export default class TerrainLayerBuffer {
     }
     const queue = this.renderer.device.queue;
 
+    const min = new Vector3(Infinity, Infinity, Infinity), max = new Vector3(-Infinity, -Infinity, -Infinity);
+    for (let s = 0; s < positions.length; s += srcFloats) {
+      const x = positions[s], y = positions[s + 1], z = positions[s + 2];
+      if (x < min.x) min.x = x;
+      if (x > max.x) max.x = x;
+      if (y < min.y) min.y = y;
+      if (y > max.y) max.y = y;
+      if (z < min.z) min.z = z;
+      if (z > max.z) max.z = z;
+    }
+
     // xyz -> (xyz, NO_FEATURE_ID), xyzw as it is
     let vertexData = positions;
     if (srcFloats !== FLOATS_PER_VERTEX) {
@@ -199,7 +232,8 @@ export default class TerrainLayerBuffer {
     }
     queue.writeBuffer(this.indexBuffer!, indexStart * BYTES_PER_INDEX, idx.buffer as ArrayBuffer, 0, nIndices * BYTES_PER_INDEX);
 
-    this.ranges.set(key, { start, count: nVerts, indexStart, indexCount: nIndices });
+    this.ranges.set(key, { start, count: nVerts, indexStart, indexCount: nIndices, min, max });
+    this.sortedDirty = true;
     this.usedVerts += nVerts;
     this.usedIndices += nIndices;
     this.updateIndirect();
@@ -216,6 +250,7 @@ export default class TerrainLayerBuffer {
       const range = this.ranges.get(key);
       if (!range) continue;
       this.ranges.delete(key);
+      this.sortedDirty = true;
       const zeros = this.zeros = TerrainLayerBuffer.atLeast(this.zeros, range.indexCount);
       this.renderer.device.queue.writeBuffer(this.indexBuffer!, range.indexStart * BYTES_PER_INDEX, zeros.buffer as ArrayBuffer, 0, range.indexCount * BYTES_PER_INDEX);
       this.vertices.release(range.start, range.count);
@@ -232,6 +267,7 @@ export default class TerrainLayerBuffer {
     // The old indices are past the end of the draw. First fit fills from the start, so a hole (which the draw covers) is
     // only ever made by removeTiles, which zeroes it.
     this.ranges.clear();
+    this.sortedDirty = true;
     this.vertices.reset();
     this.indices.reset();
     this.usedVerts = 0;
@@ -245,9 +281,91 @@ export default class TerrainLayerBuffer {
     this.renderer.drawIndirect(this.mesh, material, this.indirectBuffer);
   }
 
+  /**
+   * Draw the tiles whose bounds are in the frustum: a draw per run of them that is contiguous in the index buffer, the
+   * single draw of draw() when all are in it.
+   */
+  public drawVisible(material: VertexFragmentShader, frustum: Frustum): void {
+    if (this.usedIndices === 0 || !this.mesh || !this.indirectBuffer) return;
+    const sorted = this.getSortedRanges();
+    // the runs: firstIndex, indexCount, appended to args
+    let runs = 0, visible = 0;
+    let runStart = -1, runEnd = -1;
+    const args = this.reserveVisibleArgs(sorted.length);
+    const base = this.visibleArgsUsed * 5;
+    for (const range of sorted) {
+      if (!frustum.boxInFrustum(range.min, range.max)) continue;
+      visible++;
+      if (range.indexStart === runEnd) {
+        runEnd += range.indexCount;
+        continue;
+      }
+      if (runStart >= 0) this.setArgs(args, base + runs++ * 5, runStart, runEnd);
+      runStart = range.indexStart;
+      runEnd = range.indexStart + range.indexCount;
+    }
+    if (visible === 0) return;
+    if (visible === sorted.length) {
+      this.renderer.drawIndirect(this.mesh, material, this.indirectBuffer);
+      return;
+    }
+    this.setArgs(args, base + runs++ * 5, runStart, runEnd);
+    const buffer = this.visibleArgsBuffer!;
+    this.renderer.device.queue.writeBuffer(buffer, base * 4, args.buffer as ArrayBuffer, base * 4, runs * INDIRECT_BYTES);
+    for (let i = 0; i < runs; i++) {
+      this.renderer.drawIndirect(this.mesh, material, buffer, (this.visibleArgsUsed + i) * INDIRECT_BYTES);
+    }
+    this.visibleArgsUsed += runs;
+  }
+
+  private setArgs(args: Uint32Array, offset: number, start: number, end: number): void {
+    args[offset] = end - start;
+    args[offset + 1] = 1;
+    args[offset + 2] = start;
+    args[offset + 3] = 0;
+    args[offset + 4] = 0;
+  }
+
+  private getSortedRanges(): Range[] {
+    if (this.sortedDirty) {
+      this.sortedRanges = [...this.ranges.values()].sort((a, b) => a.indexStart - b.indexStart);
+      this.sortedDirty = false;
+    }
+    return this.sortedRanges;
+  }
+
+  /**
+   * Room for count more draws in the args of this frame, see visibleArgsBuffer: grows the buffer when it is full, which
+   * only happens with the first call of a frame (the args of the calls before it are already written to the old one).
+   */
+  private reserveVisibleArgs(count: number): Uint32Array {
+    const frame = this.renderer.time.frameNumber;
+    if (frame !== this.visibleArgsFrame) {
+      this.visibleArgsFrame = frame;
+      this.visibleArgsUsed = 0;
+    }
+    const needed = (this.visibleArgsUsed + count) * 5;
+    if (this.visibleArgs.length < needed) {
+      // a frame has a call or 2 (the gBuffer, the forward pass): room for a few without growing again
+      const length = Math.max(needed, count * 5 * 4, this.visibleArgs.length * 2);
+      const args = new Uint32Array(length);
+      args.set(this.visibleArgs);
+      this.visibleArgs = args;
+      if (this.visibleArgsBuffer) this.renderer.destroyAfterSubmit(this.visibleArgsBuffer);
+      this.visibleArgsBuffer = this.renderer.createBuffer(length * 4, GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST, false, 'terrainLayerVisibleIndirect');
+      // the args of this frame's calls before this one
+      if (this.visibleArgsUsed > 0) this.renderer.device.queue.writeBuffer(this.visibleArgsBuffer, 0, args.buffer as ArrayBuffer, 0, this.visibleArgsUsed * INDIRECT_BYTES);
+    }
+    return this.visibleArgs;
+  }
+
   public destruct(): void {
     this.mesh?.destruct();
     if (this.indirectBuffer) this.renderer.destroyAfterSubmit(this.indirectBuffer);
+    if (this.visibleArgsBuffer) this.renderer.destroyAfterSubmit(this.visibleArgsBuffer);
+    this.visibleArgsBuffer = null;
+    this.sortedRanges = [];
+    this.sortedDirty = true;
     this.mesh = null;
     this.vertexBuffer = null;
     this.indexBuffer = null;

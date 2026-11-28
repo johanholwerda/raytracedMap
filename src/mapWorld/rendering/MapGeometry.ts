@@ -288,19 +288,22 @@ export default class MapGeometry {
     this.drawGround(camera, this.forwardLayerMaterials, this.forwardGroundMaterial);
   }
 
-  /** The layers top first (layerMaterials parallel to layers), the ground (quad or meshes) under them last. */
+  /**
+   * The layers top first (layerMaterials parallel to layers), the ground (quad or meshes) under them last. The tiles of
+   * the layers and the ground meshes culled to the frustum, see TerrainLayerBuffer.drawVisible
+   */
   private drawGround(camera: MapCamera, layerMaterials: VertexFragmentShader[], groundMaterial: VertexFragmentShader): void {
     const stats = this.stats;
     for (let j = this.layers.length - 1; j >= 0; j--) {
       const layer = this.layers[j];
       if (!layer.enabled.value || layer.buffer.vertexCount === 0) continue;
-      layer.buffer.draw(layerMaterials[j]);
+      layer.buffer.drawVisible(layerMaterials[j], this.frustum);
       stats.meshCount++;
       stats.vertexCount += layer.buffer.vertexCount;
     }
     if (this.elevation) {
       if (this.groundBuffer.vertexCount === 0) return;
-      this.groundBuffer.draw(groundMaterial);
+      this.groundBuffer.drawVisible(groundMaterial, this.frustum);
       stats.meshCount++;
       stats.vertexCount += this.groundBuffer.vertexCount;
       return;
