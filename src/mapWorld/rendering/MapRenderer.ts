@@ -283,7 +283,7 @@ export default class MapRenderer {
 
     // the angular radius of the disc of the sun in the sky, in radians: larger than the real one (.0047)
     sunAndSky.addParamFloat('sunSize', .02, 0, .1, params);
-    this.sun.initParams(pgShading, this.shadingMaterials, setDirty);
+    this.sun.initParams(pgShading, sunAndSky, this.shadingMaterials, setDirty);
   }
 
   /** The groups of the passes, after the shading params. */
