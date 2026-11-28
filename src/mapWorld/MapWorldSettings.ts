@@ -151,12 +151,15 @@ export enum DrawMode {
   ShadowMapCascades,
   // the wall atlas of the last city tile that finished, see WallAtlasView
   WallAtlas,
+  // every triangle of the map in a random color, straight to the screen, see MapGeometry.drawTriangles
+  Triangles,
 }
 
 // The options of the drawMode param, label to DrawMode. Without ShadowMap and ShadowMapCascades
 export const DRAW_MODES: Record<string, DrawMode> = {
   'full': DrawMode.Full,
   'overdraw': DrawMode.Overdraw,
+  'triangles': DrawMode.Triangles,
   'bounding boxes': DrawMode.BoundingBoxes,
   'sky light': DrawMode.SkyLight,
   'virtual lightmap': DrawMode.VirtualLightmap,

@@ -11,6 +11,7 @@ import MapCamera from 'webGPU-framework/utils/camera/MapCamera';
 import Frustum from 'webGPU-framework/utils/camera/Frustum';
 import hash from 'webGPU-framework/shaders/hash.wgsl?raw';
 import overdraw from '../debug/overdraw.wgsl?raw';
+import triangles from '../debug/triangles.wgsl?raw';
 import terrainNormal from './shaders/terrainNormal.wgsl?raw';
 import forwardShading from './shaders/shading.wgsl?raw';
 import toneMap from 'webGPU-framework/shaders/toneMap.wgsl?raw';
@@ -72,6 +73,10 @@ export default class MapGeometry {
   private overdrawMaterial: VertexFragmentShader;
   // the building meshes, with their unorm16 vertices
   private overdrawCityMaterial: VertexFragmentShader;
+  // drawTriangles: the ground and its layers, and the buildings. Made on its first call, so the other modes don't
+  // compile them
+  private trianglesMaterial: VertexFragmentShader | null = null;
+  private trianglesCityMaterial: VertexFragmentShader | null = null;
   // the materials of drawMaterialMap: per layer (parallel to layers), and the ground
   private materialMapLayerMaterials: VertexFragmentShader[] = [];
   private materialMapGroundMaterial: VertexFragmentShader;
@@ -368,6 +373,25 @@ export default class MapGeometry {
         this.renderer.draw(mesh, this.overdrawCityMaterial, { indexCount: city.indexCounts[i] });
       });
     }
+  }
+
+  /**
+   * DrawMode.Triangles: what the gBuffer draws (the buildings, the layers and the ground, culled and in the same order),
+   * every triangle in a color of its own (triangles.wgsl), straight to the screen with its depth.
+   */
+  public drawTriangles(camera: MapCamera, city: CityMeshes | null): void {
+    if (!this.trianglesMaterial || !this.trianglesCityMaterial) {
+      this.trianglesMaterial = new VertexFragmentShader(this.renderer, 'triangles', triangles);
+      // the ground draws both sides (see the gBuffer), the layers don't need culling either
+      this.trianglesMaterial.cullMode = 'none';
+      this.trianglesCityMaterial = new VertexFragmentShader(this.renderer, 'triangles', triangles, { defines: { QUANTIZED: true } });
+    }
+    const material = this.trianglesMaterial, cityMaterial = this.trianglesCityMaterial;
+    material.setMatrix('viewProjection', camera.viewProjection);
+    cityMaterial.setMatrix('viewProjection', camera.viewProjection);
+    this.renderer.startRenderPass();
+    if (city) this.drawBuildings(camera, city, -1, cityMaterial);
+    this.drawGround(camera, this.layers.map(() => material), material);
   }
 
   /** In the current pass, without the depth of the scene: a debug view. */
