@@ -278,7 +278,7 @@ export default class MapRenderer {
       this.dirty = true;
     } });
     this.setToneMap(this.toneMap.value);
-    this.exposure = sunAndSky.addParamFloat('exposure', 1.5, 0, 8, params);
+    this.exposure = sunAndSky.addParamFloat('exposure', 1.5, 0, 4, params);
 
     this.water.initParams(pgShading, params, setDirty);
 
