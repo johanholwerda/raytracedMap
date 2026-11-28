@@ -44,7 +44,7 @@ export default class MapSky {
     this.setUniforms(material);
   }
 
-  /** The Sky params into the group (the haze is set by the time of day too, see setHaze). */
+  /** The Sky params into the group (the time of day sets them too, see setHaze and setSkyBrightness). */
   public initParams(group: ParamGroup, onChange: () => void): void {
     const params = { callback: () => {
       this.sunDirection = null;
@@ -62,6 +62,11 @@ export default class MapSky {
   /** The haze param (the GUI follows). */
   public setHaze(value: number): void {
     this.haze.setValue(value);
+  }
+
+  /** The skyBrightness param (the GUI follows). */
+  public setSkyBrightness(value: number): void {
+    this.skyBrightness.setValue(value);
   }
 
   /**

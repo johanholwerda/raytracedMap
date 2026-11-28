@@ -105,6 +105,7 @@ export default class MapRenderer {
   private forward: boolean = false;
   // how the shading puts a color on the screen, which the horizon of the sky follows (MapSky.update)
   private exposure!: ParamFloat;
+  private skyLight!: ParamFloat;
   private contrast!: ParamFloat;
   private toneMap!: ParamBool;
   private distanceFog!: ParamFloat;
@@ -263,7 +264,7 @@ export default class MapRenderer {
     // the atmosphere (haze, skyBrightness), see MapSky
     this.sky.initParams(sunAndSky, setDirty);
     // scales the light of the sky on the surfaces, not the sky itself: shadows lighter or darker
-    sunAndSky.addParamFloat('skyLight', 1, 0, 4, params);
+    this.skyLight = sunAndSky.addParamFloat('skyLight', 1, 0, 4, params);
 
     this.distanceFog = pgShading.addParamFloat('distanceFog', .25, 0, 1, params);
     this.viewDistanceMax = pgShading.addParamFloat('viewDistanceMax', 8, 3, 12, { ...params, callback: () => {
@@ -277,7 +278,7 @@ export default class MapRenderer {
       this.dirty = true;
     } });
     this.setToneMap(this.toneMap.value);
-    this.exposure = pgShading.addParamFloat('exposure', 1.5, 0, 8, params);
+    this.exposure = sunAndSky.addParamFloat('exposure', 1.5, 0, 8, params);
 
     this.water.initParams(pgShading, params, setDirty);
 
@@ -313,10 +314,12 @@ export default class MapRenderer {
     this.dirty = true;
   }
 
-  /** The exposure and the haze of a time of day (which the GUI follows); its sun is set on SunShadows. */
+  /** The exposure and the sky params of a time of day (which the GUI follows); its sun is set on SunShadows. */
   public setTimeOfDay(settings: TimeOfDaySettings): void {
     this.exposure.setValue(settings.exposure);
+    this.skyLight.setValue(settings.skyLight);
     this.sky.setHaze(settings.haze);
+    this.sky.setSkyBrightness(settings.skyBrightness);
     this.dirty = true;
   }
 

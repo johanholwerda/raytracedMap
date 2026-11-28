@@ -183,7 +183,7 @@ export const SKY_VISIBILITY_VIEWS: Partial<Record<DrawMode, LightmapView>> = {
 };
 
 // The timeOfDay param: the sun direction (the sunAngleX/Y params of SunShadows, see timeOfDaySunAngles), which the sky
-// and the sun light follow (MapSky), and the exposure and the haze it sets.
+// and the sun light follow (MapSky), and the exposure and the sky params it sets.
 export enum TimeOfDay {
   Sunrise,
   Morning,
@@ -203,14 +203,18 @@ export type TimeOfDaySettings = {
   exposure: number;
   // the haze param of MapSky: whiter sky, redder low sun
   haze: number;
+  // the skyBrightness param of MapSky: the light of the sky (in the sky, the water and on the surfaces), not the sun's
+  skyBrightness: number;
+  // the skyLight param: the light of the sky on the surfaces only, lighter or darker shadows
+  skyLight: number;
 };
 
 export const timeOfDaySettings: Record<TimeOfDay, TimeOfDaySettings> = {
-  [TimeOfDay.Sunrise]: { sunElevation: .12, sunSide: -1, exposure: 1.8, haze: 2.5 },
-  [TimeOfDay.Morning]: { sunElevation: .55, sunSide: -1, exposure: 1.3, haze: 2 },
-  [TimeOfDay.Noon]: { sunElevation: 1., sunSide: 0, exposure: 1.4, haze: 2 },
-  [TimeOfDay.Afternoon]: { sunElevation: .3, sunSide: 1, exposure: 1.5, haze: 2 },
-  [TimeOfDay.Sunset]: { sunElevation: .1, sunSide: 1, exposure: 1.8, haze: 2.5 },
+  [TimeOfDay.Sunrise]: { sunElevation: .12, sunSide: -1, exposure: 1.8, haze: 2.5, skyBrightness: 15, skyLight: 1 },
+  [TimeOfDay.Morning]: { sunElevation: .55, sunSide: -1, exposure: 1.3, haze: 2, skyBrightness: 15, skyLight: 1 },
+  [TimeOfDay.Noon]: { sunElevation: 1., sunSide: 0, exposure: 1.4, haze: 2, skyBrightness: 15, skyLight: 1 },
+  [TimeOfDay.Afternoon]: { sunElevation: .3, sunSide: 1, exposure: 1.5, haze: 2, skyBrightness: 15, skyLight: 1 },
+  [TimeOfDay.Sunset]: { sunElevation: .1, sunSide: 1, exposure: 1.8, haze: 2.5, skyBrightness: 15, skyLight: 1 },
 };
 
 // the relative odds of each time of day being picked at init: sunset twice as likely as the others
@@ -232,20 +236,21 @@ export function randomTimeOfDay(): TimeOfDay {
   return weights.length - 1;
 }
 
-// the declination of the sun at the summer solstice, radians
-const SUN_DECLINATION_SUMMER = 23.44 * Math.PI / 180;
+// the declination of the sun on the 21st of March (the March equinox), radians: about 0, the sun over the equator. It
+// rises due east and sets due west everywhere, and is 90 degrees minus the latitude high at noon
+const SUN_DECLINATION = 0;
 
 /**
  * The sunAngleX/Y params of SunShadows (elevation, and heading: 0 = +z = south, positive toward +x = east, see
- * MapProjection) for a time of day at a latitude (degrees), on the midsummer day of that hemisphere (the most daylight,
- * no polar night). The hour angle is the one at which the sun reaches settings.sunElevation on settings.sunSide; where
- * the sun never gets that high (polar regions at noon, morning) it takes noon, where it never gets that low (midnight
- * sun) midnight. So the sun is north of the zenith at noon south of the tropics, in the northwest at a northern
- * summer sunset, low in the north at a polar 'sunset', etc.
+ * MapProjection) for a time of day at a latitude (degrees), on the 21st of March (SUN_DECLINATION). The hour angle is
+ * the one at which the sun reaches settings.sunElevation on settings.sunSide; where the sun never gets that high (high
+ * latitudes: the morning, noon) it takes noon, where it never gets that low midnight (only with a declination toward
+ * the pole, the midnight sun). So the sun is south at noon north of the equator and north south of it, and rises a
+ * little north of east (it is already higher than the horizon there), etc.
  */
 export function timeOfDaySunAngles(settings: TimeOfDaySettings, latitude: number): { angleX: number; angleY: number } {
   const lat = latitude * Math.PI / 180;
-  const dec = latitude < 0 ? -SUN_DECLINATION_SUMMER : SUN_DECLINATION_SUMMER;
+  const dec = SUN_DECLINATION;
   const sinLat = Math.sin(lat), cosLat = Math.cos(lat);
   const sinDec = Math.sin(dec), cosDec = Math.cos(dec);
   // sin(elevation) = sinLat sinDec + cosLat cosDec cos(hourAngle)
