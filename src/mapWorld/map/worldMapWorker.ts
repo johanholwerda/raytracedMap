@@ -24,8 +24,8 @@ export type WorldWorkerRequest = {
   wantTrees: boolean;
   // the ground has heights (m, see ElevationService.getTileGrid), relative to the ground at the center of bounds. False: flat
   elevation: boolean;
-  // the level of detail of the ground and its layers (wantTerrain with elevation), 0 the finest, see TERRAIN_LOD_MAX of
-  // terrainGrid.ts. The buildings are on the finest grid at every level
+  // the level of detail of the ground and its layers (wantTerrain with elevation), 0 the finest, see TERRAIN_TOLERANCE_M
+  // of terrainGrid.ts. The buildings are on the ground of level 0 at every level
   terrainLevel: number;
   // asked for ahead of the view (WorldTileStreamer.PREFETCH_MARGIN): fetched at a low priority, built after the jobs of
   // the view, until the pool says it is in view (FetchJobMessage prioritize)
@@ -45,8 +45,6 @@ export type WorldBuildMessage = {
   heights: Float32Array | null;
   // the height of the sea in heights (m, relative to the same origin), see seaMask.ts
   seaLevel: number;
-  // the coarser grid of the ground at job.terrainLevel > 0 (buildWorldTile), null: the ground is on heights
-  terrainHeights: Float32Array | null;
   fetchMs: number;
   waitMs: number;
   times: JobTimes;
@@ -56,7 +54,8 @@ export type WorldBuildMessage = {
 export type WorldBuildDone = { done: number };
 
 /**
- * To the main thread. heights: the ones the ground of the tile is built on (its level of detail, for TerrainHeightField).
+ * To the main thread. heights: the ones the ground of the tile is built on (for TerrainHeightField, with the flags of the
+ * mesh of its level of detail in result.groundFlags).
  * For profiling: fetchMs, waitMs and the ms of the build.
  */
 export type WorldWorkerReply = {
@@ -79,7 +78,7 @@ type WorkerCtx = {
 const ctx = self as unknown as WorkerCtx;
 
 function build(msg: WorldBuildMessage, port: MessagePort): void {
-  const { job, heights, terrainHeights, times } = msg;
+  const { job, heights, times } = msg;
   const start = performance.now();
   times.buildStart = jobClock();
   try {
@@ -92,21 +91,21 @@ function build(msg: WorldBuildMessage, port: MessagePort): void {
       job.wantTrees,
       heights,
       msg.seaLevel,
-      terrainHeights,
+      job.terrainLevel,
     );
     const transfers: Transferable[] = [];
     if (result.terrain) for (const l of Object.values(result.terrain)) transfers.push(l.vertices.buffer, l.indices.buffer);
     if (result.ground) transfers.push(result.ground.vertices.buffer, result.ground.indices.buffer);
+    if (result.groundFlags) transfers.push(result.groundFlags.buffer);
     if (result.roads) transfers.push(result.roads.buffer);
     if (result.buildings) {
       const b = result.buildings;
       transfers.push(b.interleaved, b.indices.buffer);
       if (result.buildings.trace) transfers.push(result.buildings.trace.words.buffer, result.buildings.trace.ids.buffer);
     }
-    const groundHeights = terrainHeights ?? heights;
-    if (groundHeights) transfers.push(groundHeights.buffer);
+    if (heights) transfers.push(heights.buffer);
     times.buildEnd = jobClock();
-    ctx.postMessage({ id: job.id, result, heights: groundHeights, fetchMs: msg.fetchMs, waitMs: msg.waitMs, buildMs: performance.now() - start, times }, transfers);
+    ctx.postMessage({ id: job.id, result, heights, fetchMs: msg.fetchMs, waitMs: msg.waitMs, buildMs: performance.now() - start, times }, transfers);
   } catch (err: any) {
     times.buildEnd = jobClock();
     ctx.postMessage({ id: job.id, error: String(err?.message ?? err), fetchMs: msg.fetchMs, waitMs: msg.waitMs, buildMs: performance.now() - start, times });

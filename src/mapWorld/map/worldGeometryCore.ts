@@ -10,7 +10,9 @@ import type { TraceTree } from '../city/cityLayout';
 import type { BuildingPolygon, CityTraceBlock } from '../city/cityLayout';
 import { buildTrees, TREE_MATERIAL_BASE_ID } from './worldTrees';
 import { findWallBottoms } from '../city/hiddenWalls';
-import TerrainGrid, { GRID_VERTEX_FLOATS, GridMesh, insideRing, TERRAIN_LOD_MAX } from './terrainGrid';
+import TerrainGrid, {
+  GRID_VERTEX_FLOATS, GridMesh, insideRing, TERRAIN_EDGE_TOLERANCE_M, TERRAIN_LOD_MAX, TERRAIN_TOLERANCE_M,
+} from './terrainGrid';
 import { flattenSea } from './seaMask';
 
 /**
@@ -103,9 +105,9 @@ export const LAYER_GAP = 1e-4;
 
 const LAYER_Y: Record<string, number> = Object.fromEntries(WORLD_LAYERS.map((l, i) => [l.key, (i + 1) * LAYER_GAP]));
 
-// How far (world units) a ground layer may be off the ground where it is draped on the terrain without the cuts of the
-// grid (see TerrainGrid.drapeTriangles): twice this. A quarter of the gap, so 2 layers stay half of it apart
-const DRAPE_TOLERANCE = LAYER_GAP / 8;
+// The skirts of the ground mesh (world units), see TerrainGrid.buildMesh: the edges of 2 tiles are the same, the
+// skirts only fill the pixels their T-junctions leave open
+const GROUND_SKIRT = LAYER_GAP;
 
 /** The height of the top ground layer (paths), in world units: the cars stand on it. */
 export const GROUND_TOP_Y = WORLD_LAYERS.length * LAYER_GAP;
@@ -157,6 +159,11 @@ export type WorldTileResult = {
   terrain?: Record<string, WorldTerrainLayer>;
   /** The ground mesh under the layers (only with the terrain and heights), see TerrainGrid.buildMesh. */
   ground?: WorldTerrainLayer;
+  /**
+   * The grid points in the ground mesh (TerrainGrid.flags, with the ground), for TerrainHeightField: with the heights it
+   * makes the same mesh.
+   */
+  groundFlags?: Uint8Array;
   /**
    * The center lines of the roads cars drive on (only with the terrain), see packRoad: per line its point count, width
    * (m), speed (m/s) and oneway (1: only from the first point to the last), then the points in map (x, north) coords.
@@ -263,9 +270,9 @@ const LINE_LAYERS = ['waterway', 'transportation', 'aeroway'];
  * Decode an OpenMapTiles vector tile and build the requested geometry,
  * projected relative to `bounds` (the shared {@link MapProjection} frame).
  * heights: the ground of the tile (m), see ElevationService.getTileGrid. Null: the flat ground at 0. Flattened in place
- * to seaLevel (m, relative to the same origin) where the tile has sea, see seaMask.ts. terrainHeights: a coarser grid
- * of the same ground (terrainLodCells) for the ground mesh and its layers, flattened the same way: the buildings and the
- * trees stay on heights, they are not built again when the ground of the tile changes its level. Null: heights.
+ * to seaLevel (m, relative to the same origin) where the tile has sea, see seaMask.ts. terrainLevel: the level of detail
+ * of the ground mesh and its layers (TERRAIN_TOLERANCE_M). The buildings and the trees stand on the mesh of level 0:
+ * they are not built again when the ground of the tile changes its level.
  */
 export function buildWorldTile(
   bytes: Uint8Array,
@@ -276,7 +283,7 @@ export function buildWorldTile(
   wantTrees = false,
   heights: Float32Array | null = null,
   seaLevel = 0,
-  terrainHeights: Float32Array | null = null,
+  terrainLevel = 0,
 ): WorldTileResult {
   const scratch = tileScratch ??= new TileScratch();
   const vt = new VectorTile(new PbfReader(bytes));
@@ -284,10 +291,10 @@ export function buildWorldTile(
   proj.setBounds(bounds);
   const metersToNorm = proj.metersToNorm;
   if (heights) flattenSea(vt.layers.water, tile, heights, seaLevel);
-  if (terrainHeights) flattenSea(vt.layers.water, tile, terrainHeights, seaLevel);
-  // the finest grid: the buildings, the trees and the depth of the skirts of the ground
-  const fine = heights ? createTerrainGrid(tile, proj, heights) : null;
-  const terrain = terrainHeights ? createTerrainGrid(tile, proj, terrainHeights) : fine;
+  // the ground at the level of the tile, and at level 0 for the buildings and the trees
+  const level = Math.min(Math.max(terrainLevel, 0), TERRAIN_LOD_MAX);
+  const terrain = heights && wantTerrain ? createTerrainGrid(tile, proj, heights, level) : null;
+  const fine = heights && wantBuildings ? (level === 0 && terrain ? terrain : createTerrainGrid(tile, proj, heights, 0)) : null;
 
   // The features are read flat (see tileGeometry.ts), projected from tile units to map (x, north) coords
   const features = scratch.features;
@@ -372,10 +379,10 @@ export function buildWorldTile(
         const out = scratch.draped;
         out.reset();
         const normals = !FLAT_NORMAL_LAYERS.has(key);
-        terrain.drapeTriangles(coords, indices, y, DRAPE_TOLERANCE, normals, out);
+        terrain.drapeTriangles(coords, indices, y, normals, out);
         const polygons = acc[key].polygons;
         terrain.drapePolygons(polygons.coordsView, polygons.ringStartView, polygons.polyStartView, polygons.polyCount,
-          y, DRAPE_TOLERANCE, normals, out);
+          y, normals, out);
         layers[key] = { ...out.finish(), floats: GRID_VERTEX_FLOATS };
       } else {
         const vertices = new Float32Array(coords.length / 2 * 3);
@@ -386,9 +393,10 @@ export function buildWorldTile(
       }
     }
     result.terrain = layers;
-    // the skirts close the gaps to a neighbour on another level (TERRAIN_LOD_MAX). LAYER_GAP more: where the edges
-    // match, the T-junctions of the 2 grids can still leave pixels open
-    if (terrain) result.ground = { ...terrain.buildMesh(fine!.skirtDepth(TERRAIN_LOD_MAX) + LAYER_GAP), floats: GRID_VERTEX_FLOATS };
+    if (terrain) {
+      result.ground = { ...terrain.buildMesh(GROUND_SKIRT), floats: GRID_VERTEX_FLOATS };
+      result.groundFlags = terrain.flags;
+    }
     result.roads = new Float32Array(roads);
   }
 
@@ -536,15 +544,21 @@ class TileScratch {
 
 let tileScratch: TileScratch | null = null;
 
-/** The ground grid of the tile, from its heights in m with their ring (ElevationService.getTileGrid). Also TerrainHeightField. */
-export function createTerrainGrid(tile: TileCoord, proj: MapProjection, heightsM: Float32Array): TerrainGrid {
+/**
+ * The ground grid of the tile, from its heights in m with their ring (ElevationService.getTileGrid), its mesh simplified
+ * at level (TERRAIN_TOLERANCE_M, see TerrainGrid.simplify), or of flags (TerrainGrid.flags, see TerrainHeightField).
+ */
+export function createTerrainGrid(tile: TileCoord, proj: MapProjection, heightsM: Float32Array, level: number, flags?: Uint8Array): TerrainGrid {
   // the same corners as getTileGrid: the edges of 2 neighbours are at the same lat/lng
   const sw = tileToLatLon(0, 1, 1, tile), ne = tileToLatLon(1, 0, 1, tile);
   const [x0, y0] = proj.project(sw.lon, sw.lat);
   const [x1, y1] = proj.project(ne.lon, ne.lat);
   const heights = new Float32Array(heightsM.length);
   for (let k = 0; k < heights.length; k++) heights[k] = heightsM[k] * proj.metersToNorm;
-  return new TerrainGrid(x0, y0, x1, y1, heights);
+  const grid = new TerrainGrid(x0, y0, x1, y1, heights);
+  if (flags) grid.setFlags(flags);
+  else grid.simplify(TERRAIN_TOLERANCE_M[level] * proj.metersToNorm, TERRAIN_EDGE_TOLERANCE_M * proj.metersToNorm);
+  return grid;
 }
 
 /**

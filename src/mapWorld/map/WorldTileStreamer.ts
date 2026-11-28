@@ -892,7 +892,7 @@ export default class WorldTileStreamer {
         this.groundChanged = true;
         bytes += result.ground.vertices.byteLength + result.ground.indices.byteLength;
       }
-      if (heights) this.heightField?.addTile(entry.tile, heights);
+      if (heights) this.heightField?.addTile(entry.tile, heights, result?.groundFlags ?? null);
       if (terrain && LogGL.ENABLED) this.logGroundMemory(key);
       if (result?.roads?.length && !replace) this.roads?.addTile(key, result.roads);
       // Empty tiles are recorded too, so they aren't re-requested.
