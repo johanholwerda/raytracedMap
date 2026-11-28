@@ -182,8 +182,8 @@ export const SKY_VISIBILITY_VIEWS: Partial<Record<DrawMode, LightmapView>> = {
   [DrawMode.LightmapConverging]: LightmapView.Converging,
 };
 
-// The timeOfDay param: the sun direction (the sunAngleX/Y params of SunShadows, see timeOfDaySunAngles) and the sky and
-// sun colors it sets.
+// The timeOfDay param: the sun direction (the sunAngleX/Y params of SunShadows, see timeOfDaySunAngles), which the sky
+// and the sun light follow (MapSky), and the exposure and the haze it sets.
 export enum TimeOfDay {
   Sunrise,
   Morning,
@@ -199,18 +199,18 @@ export type TimeOfDaySettings = {
   sunElevation: number;
   // -1 before noon (sun in the east), 1 after (west), 0 at noon (on the meridian)
   sunSide: number;
-  skyColor: string;
-  sunColor: string;
-  // the clear color, which the distance fog fades to as well
-  backgroundColor: string;
+  // the exposure param: a low sun is far dimmer, the image less so
+  exposure: number;
+  // the haze param of MapSky: whiter sky, redder low sun
+  haze: number;
 };
 
 export const timeOfDaySettings: Record<TimeOfDay, TimeOfDaySettings> = {
-  [TimeOfDay.Sunrise]: { sunElevation: .12, sunSide: -1, skyColor: '#4f5663', sunColor: '#ff9466', backgroundColor: '#c9b8b0' },
-  [TimeOfDay.Morning]: { sunElevation: .55, sunSide: -1, skyColor: '#657995', sunColor: '#d8b794', backgroundColor: '#bcd4ec' },
-  [TimeOfDay.Noon]: { sunElevation: 1., sunSide: 0, skyColor: '#8998a9', sunColor: '#9b703b', backgroundColor: '#a9bbcc' },
-  [TimeOfDay.Afternoon]: { sunElevation: .3, sunSide: 1, skyColor: '#596b80', sunColor: '#dfba9f', backgroundColor: '#b8dbff' },
-  [TimeOfDay.Sunset]: { sunElevation: .1, sunSide: 1, skyColor: '#697398', sunColor: '#ff7e33', backgroundColor: '#d4a088' },
+  [TimeOfDay.Sunrise]: { sunElevation: .12, sunSide: -1, exposure: 1.8, haze: 2.5 },
+  [TimeOfDay.Morning]: { sunElevation: .55, sunSide: -1, exposure: 1.5, haze: 2 },
+  [TimeOfDay.Noon]: { sunElevation: 1., sunSide: 0, exposure: 1.4, haze: 2 },
+  [TimeOfDay.Afternoon]: { sunElevation: .3, sunSide: 1, exposure: 1.5, haze: 2 },
+  [TimeOfDay.Sunset]: { sunElevation: .1, sunSide: 1, exposure: 1.8, haze: 2.5 },
 };
 
 // the relative odds of each time of day being picked at init: sunset twice as likely as the others

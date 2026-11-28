@@ -39,12 +39,23 @@ struct Uniforms {
   carShadowStrength : f32,
   // the shading params of MapWorld, by name
   lightDirection : vec3<f32>,
-  skyColor : vec3<f32>,
-  sunColor : vec3<f32>,
-  backgroundColor : vec3<f32>,
+  // the radiance of the sun at the ground, linear, and the scale of the light of the sky, see deferredShading.wgsl
+  sunLight : vec3<f32>,
+  skyLight : f32,
+  // the light of the sky in spherical harmonics, see getSkyLight of skyAtmosphere.wgsl (MapSky)
+  skySH0 : vec3<f32>,
+  skySH1 : vec3<f32>,
+  skySH2 : vec3<f32>,
+  skySH3 : vec3<f32>,
+  skySH4 : vec3<f32>,
+  skySH5 : vec3<f32>,
+  skySH6 : vec3<f32>,
+  skySH7 : vec3<f32>,
+  skySH8 : vec3<f32>,
   distanceFog : f32,
   // where the fog is 1, see getFog
   viewDistanceMax : f32,
+  exposure : f32,
   contrast : f32,
   shadowStrength : f32,
   VSMBleedThreshold : f32,
@@ -78,6 +89,8 @@ struct Uniforms {
 
 // where the sun shadows of the buildings on the cars come from: 0 none, 1 the VSM cascades, 2 rays, see getSunShadow
 override SUN_SHADOWS : u32 = 1u;
+// the tone map of the image the cars go over, see TONE_MAP of deferredShading.wgsl
+override TONE_MAP : bool = true;
 
 struct ShadowMapData {
   shadowMapViewProjection : mat4x4<f32>,
@@ -95,6 +108,8 @@ struct ShadowMapData {
 @group(0) @binding(10) var<storage, read> cars : array<vec4<f32>>;
 // the ground as the sun sees it (TerrainSunMap.ts): the hills, which the rays don't trace, see terrainSun.wgsl
 @group(0) @binding(13) var terrainSunMap : texture_2d<f32>;
+// the sky of the atmosphere: its light on the cars and the color the fog ends on, see skyAtmosphere.wgsl
+@group(0) @binding(14) var<storage, read> skyBuffer : array<vec4<f32>>;
 #ifdef PER_PIXEL
 // the buildings and trees of the rays, see CityScene and skyVisibilityTrace.wgsl
 @group(0) @binding(11) var<storage, read> cityBuffer : array<vec4<f32>>;
@@ -262,11 +277,16 @@ fn getFog(d : f32) -> f32 {
   return 1. - exp(-d * uniforms.distanceFog) * end;
 }
 
-fn finish(linear : vec3<f32>, d : f32) -> vec3<f32> {
-  var c = sqrt(max(linear, vec3(0.)));
+// the color the fog of a point p ends on: the sky at the horizon behind it, on the screen, as deferredShading.wgsl's
+fn getFogColor(p : vec3<f32>) -> vec3<f32> {
+  return getSkyFogColor(p - uniforms.cameraPosition);
+}
+
+// the linear color of a point p on the screen, with its fog: the finish of deferredShading.wgsl
+fn finish(linear : vec3<f32>, p : vec3<f32>) -> vec3<f32> {
   // the contrast before the fog, like deferredShading.wgsl
-  c = mix(c, smoothstep(vec3<f32>(0.), vec3<f32>(1.), c), uniforms.contrast);
-  return mix(c, uniforms.backgroundColor, getFog(d));
+  let c = toDisplay(linear, uniforms.exposure, uniforms.contrast, TONE_MAP);
+  return mix(c, getFogColor(p), getFog(distance(p.xz, uniforms.cameraPosition.xz)));
 }
 
 fn luminance(c : vec3<f32>) -> f32 {
@@ -378,18 +398,18 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
 #endif
   var sunLight = 0.;
   if (uniforms.lightDirection.y > 0.) {
-    sunLight = luminance(uniforms.sunColor * uniforms.sunColor) * uniforms.lightDirection.y *
+    sunLight = luminance(uniforms.sunLight) * uniforms.lightDirection.y *
       mix(1., getSunShadow(p, vec3(0., 1., 0.), d, raySun), uniforms.shadowStrength);
   }
-  let skyLight = luminance(uniforms.skyColor * uniforms.skyColor) * sky;
+  let skyLight = luminance(getSkyLightPerVisibility(vec3(0., 1., 0.))) * uniforms.skyLight * sky;
   let lit = sunLight + skyLight;
   let left = sunLight * (1. - sunShadow * uniforms.carShadowStrength) + skyLight * (1. - ao * uniforms.aoStrength);
-  // after the sqrt of the shading. The image there is mix(ground, backgroundColor, fog): only the ground part darkens,
-  // the fog keeps its light. ground * keep mixed with the fog = image * keep + fog * backgroundColor * (1 - keep), the
-  // premultiplied blend of this color and alpha
+  // after the sqrt of the shading (the tone map in between is left out). The image there is mix(ground, fogColor, fog):
+  // only the ground part darkens, the fog keeps its light. ground * keep mixed with the fog = image * keep + fog *
+  // fogColor * (1 - keep), the premultiplied blend of this color and alpha
   let keep = sqrt(select(1., left / lit, lit > 0.));
   let fog = getFog(distance(input.world.xz, uniforms.cameraPosition.xz));
-  return vec4(fog * uniforms.backgroundColor * (1. - keep), 1. - keep);
+  return vec4(fog * getFogColor(input.world) * (1. - keep), 1. - keep);
 }
 
 #else
@@ -495,8 +515,9 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
   let n = input.normal;
   let l = uniforms.lightDirection;
   let nDotL = max(dot(n, l), 0.0);
-  let skyColor = uniforms.skyColor * uniforms.skyColor;
-  let sunColor = uniforms.sunColor * uniforms.sunColor;
+  // the light of the sky per unit of sky visibility, in the colors of the sky the face looks at
+  let skyColor = getSkyLightPerVisibility(n) * uniforms.skyLight;
+  let sunColor = uniforms.sunLight;
   let albedo = input.albedo * input.albedo;
 #ifdef PER_PIXEL
   let raySun = 1.;
@@ -515,7 +536,7 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
   var c = albedo * (sunColor * (nDotL * shadow) + skyColor * sky);
   // the windows reflect the sky a little
   c += input.glass * .12 * skyColor * sky;
-  return vec4(finish(c, distance(input.world.xz, uniforms.cameraPosition.xz)), 1.0);
+  return vec4(finish(c, input.world), 1.0);
 }
 
 #endif

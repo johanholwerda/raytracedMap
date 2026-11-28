@@ -13,6 +13,8 @@ import hash from 'webGPU-framework/shaders/hash.wgsl?raw';
 import overdraw from '../debug/overdraw.wgsl?raw';
 import terrainNormal from './shaders/terrainNormal.wgsl?raw';
 import forwardShading from './shaders/shading.wgsl?raw';
+import toneMap from 'webGPU-framework/shaders/toneMap.wgsl?raw';
+import skyAtmosphere from './sky/skyAtmosphere.wgsl?raw';
 import { LayerRuntime } from './layerDefs';
 import TerrainLayerBuffer from './TerrainLayerBuffer';
 import BoundingBoxViewer, { BBoxEntry } from '../debug/BoundingBoxViewer';
@@ -105,12 +107,12 @@ export default class MapGeometry {
 
     const createForwardMaterial = (color: Vector3, cullMode: GPUCullMode, city = false, snowy = false) => {
       const material = new VertexFragmentShader(renderer, 'osm', forwardShading, {
-        includes: city ? [hash] : snowy ? [hash, terrainNormal, snow] : [hash, terrainNormal],
+        includes: [toneMap, skyAtmosphere, ...(city ? [hash] : snowy ? [hash, terrainNormal, snow] : [hash, terrainNormal])],
         // SKY_ALBEDO: the sky term with the albedo, like the deferred shading. TREE_COLORS: the albedos of the trees.
         // TERRAIN_NORMALS: the ground's smooth normal from .w, the buildings keep the flat one of the triangle. SNOW: the
-        // snow above the snow line, see setSnow
-        defines: city ? { FEATURE_IDS: true, SKY_ALBEDO: true, TREE_COLORS: true, QUANTIZED: true }
-          : snowy ? { SKY_ALBEDO: true, TERRAIN_NORMALS: true, SNOW: true } : { SKY_ALBEDO: true, TERRAIN_NORMALS: true },
+        // snow above the snow line, see setSnow. SKY_ATMOSPHERE: the light of the sky and the fog of the atmosphere (MapSky)
+        defines: { SKY_ATMOSPHERE: true, ...(city ? { FEATURE_IDS: true, SKY_ALBEDO: true, TREE_COLORS: true, QUANTIZED: true }
+          : snowy ? { SKY_ALBEDO: true, TERRAIN_NORMALS: true, SNOW: true } : { SKY_ALBEDO: true, TERRAIN_NORMALS: true }) },
       });
       if (city) {
         material.setBuffer('materialPalette', gBuffer.paletteBuffer);

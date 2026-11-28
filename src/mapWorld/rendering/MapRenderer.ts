@@ -2,11 +2,10 @@ import type Renderer from 'webGPU-framework/renderer/render/Renderer';
 import type WebGPUPreLoader from 'webGPU-framework/renderer/core/WebGPUPreLoader';
 import type Matrix4x4 from 'webGPU-framework/renderer/math/Matrix4x4';
 import Vector3 from 'webGPU-framework/renderer/math/Vector3';
-import Color from 'webGPU-framework/renderer/math/Color';
 import type Mesh from 'webGPU-framework/renderer/mesh/Mesh';
 import RenderTexture from 'webGPU-framework/renderer/texture/RenderTexture';
 import type MapCamera from 'webGPU-framework/utils/camera/MapCamera';
-import type ParamColor from 'webGPU-framework/utils/params/ParamColor';
+import type ParamBool from 'webGPU-framework/utils/params/ParamBool';
 import type ParamFloat from 'webGPU-framework/utils/params/ParamFloat';
 import type ParamGroup from 'webGPU-framework/utils/params/ParamGroup';
 import type ParamSelect from 'webGPU-framework/utils/params/ParamSelect';
@@ -34,6 +33,7 @@ import TiltShift from './tiltShift/TiltShift';
 import SkyVisibilityLightmap, { LightmapView } from './skyVisibilityLightmap/SkyVisibilityLightmap';
 import type { LightmapBlur } from './skyVisibilityLightmap/SkyVisibilityLightmap';
 import SunShadows from './sun/SunShadows';
+import MapSky from './sky/MapSky';
 import type { ShadowMapAhead } from './sun/ShadowMap';
 
 // The SSAO (ReprojectedSSAO): off since 2026-11-23, on the sky term alone it is too subtle next to the sky visibility
@@ -89,6 +89,8 @@ export default class MapRenderer {
   public readonly ssao: ReprojectedSSAO | null = null;
   public readonly water: MapWater;
   public readonly snow: MapSnow;
+  // the sky of the atmosphere for the sun of SunShadows: the sky, its light, the sun light and the end of the fog
+  public readonly sky: MapSky;
   private gBuffer: MapGBuffer;
   private deferred: DeferredShading;
   private wallAtlasView: WallAtlasView;
@@ -101,10 +103,10 @@ export default class MapRenderer {
   public drawMode!: ParamSelect;
   // QualitySettings.forward of the quality param
   private forward: boolean = false;
-  private clearColor = Color.fromHex('#b8dbff');
-  private backgroundColor!: ParamColor;
-  private skyColor!: ParamColor;
-  private sunColor!: ParamColor;
+  // how the shading puts a color on the screen, which the horizon of the sky follows (MapSky.update)
+  private exposure!: ParamFloat;
+  private contrast!: ParamFloat;
+  private toneMap!: ParamBool;
   private distanceFog!: ParamFloat;
   // Where the map ends, in world units from the camera: the fog is 1 there (see getFog in deferredShading.wgsl), the
   // far plane, the ground quad and the ground tiles reach that far (see applyViewDistanceMax). At least 3: the pivot is
@@ -179,6 +181,8 @@ export default class MapRenderer {
     for (const material of this.water.materials) this.sun.terrainSun.bindMaterials(material);
 
     this.forwardPath = new ForwardPath(renderer, this.geometry);
+    this.sky = new MapSky(renderer);
+    for (const material of this.shadingMaterials) this.sky.bind(material);
     this.post = new PostProcess(renderer, this.taa, this.tiltShift, this.traffic, this.gBuffer, this.sceneColorRT);
   }
 
@@ -256,12 +260,10 @@ export default class MapRenderer {
     this.snow.initParams(pgShading, setDirty);
 
     const params = { materials: this.shadingMaterials, callback: setDirty };
-    this.backgroundColor = sunAndSky.addParamColor('backgroundColor', this.clearColor.vector3, { ...params, callback: (v) => {
-      this.clearColor.setValues(v.x, v.y, v.z, 1);
-      this.dirty = true;
-    } });
-    this.skyColor = sunAndSky.addParamColor('skyColor', Color.fromHex('#96a3b0').vector3, params);
-    this.sunColor = sunAndSky.addParamColor('sunColor', Color.fromHex('#b0a7a0').vector3, params);
+    // the atmosphere (haze, skyBrightness), see MapSky
+    this.sky.initParams(sunAndSky, setDirty);
+    // scales the light of the sky on the surfaces, not the sky itself: shadows lighter or darker
+    sunAndSky.addParamFloat('skyLight', 1, 0, 4, params);
 
     this.distanceFog = pgShading.addParamFloat('distanceFog', .25, 0, 1, params);
     this.viewDistanceMax = pgShading.addParamFloat('viewDistanceMax', 8, 3, 12, { ...params, callback: () => {
@@ -269,19 +271,18 @@ export default class MapRenderer {
       this.dirty = true;
     } });
     this.applyViewDistanceMax();
-    pgShading.addParamFloat('contrast', .2, 0, 1, params);
-    const toneMap = pgShading.addParamBool('toneMap', true, { callback: (v) => {
-      this.deferred.toneMap = v;
+    this.contrast = pgShading.addParamFloat('contrast', .2, 0, 1, params);
+    this.toneMap = pgShading.addParamBool('toneMap', true, { callback: (v) => {
+      this.setToneMap(v);
       this.dirty = true;
     } });
-    this.deferred.toneMap = toneMap.value;
-    pgShading.addParamFloat('exposure', 1.5, 0, 4, params);
+    this.setToneMap(this.toneMap.value);
+    this.exposure = pgShading.addParamFloat('exposure', 1.5, 0, 8, params);
 
     this.water.initParams(pgShading, params, setDirty);
 
-    // the sun in the sky (deferred only, the forward pass clears to the background color)
+    // the angular radius of the disc of the sun in the sky, in radians: larger than the real one (.0047)
     sunAndSky.addParamFloat('sunSize', .02, 0, .1, params);
-    sunAndSky.addParamFloat('sunGlow', .4, 0, 1, params);
     this.sun.initParams(pgShading, this.shadingMaterials, setDirty);
   }
 
@@ -312,12 +313,17 @@ export default class MapRenderer {
     this.dirty = true;
   }
 
-  /** The sky, sun and background colors of a time of day (which the GUI follows). */
-  public setSkyColors(settings: TimeOfDaySettings): void {
-    this.skyColor.setValue(Color.fromHex(settings.skyColor).vector3);
-    this.sunColor.setValue(Color.fromHex(settings.sunColor).vector3);
-    this.backgroundColor.setValue(Color.fromHex(settings.backgroundColor).vector3);
+  /** The exposure and the haze of a time of day (which the GUI follows); its sun is set on SunShadows. */
+  public setTimeOfDay(settings: TimeOfDaySettings): void {
+    this.exposure.setValue(settings.exposure);
+    this.sky.setHaze(settings.haze);
     this.dirty = true;
+  }
+
+  /** The tone map of the linear color (the override TONE_MAP) in every material that finishes a color for the screen. */
+  private setToneMap(on: boolean): void {
+    this.deferred.toneMap = on;
+    for (const m of [...this.geometry.forwardMaterials, ...this.forwardPath.materials, ...this.traffic.materials]) m.setConstant('TONE_MAP', on);
   }
 
   /** After a change of drawMode: the debug views of the lightmap and the shadows. */
@@ -360,9 +366,10 @@ export default class MapRenderer {
   }
 
   // the materials the sun and sky params go to by their names: with the one that shades the ground in the water
-  // reflections, and the reduced pass of the reflections (the light of what its rays hit, and the fog on the way to it)
+  // reflections, and the reduced pass of the reflections (the light of what its rays hit, and the fog on the way to it),
+  // and the sky of the forward path
   private get shadingMaterials() {
-    return [...this.materials, ...this.water.materials, ...this.water.reflectionMaterials];
+    return [...this.materials, ...this.water.materials, ...this.water.reflectionMaterials, ...this.forwardPath.materials];
   }
 
   /** After the camera moved: the meshes out of view are culled. */
@@ -379,6 +386,9 @@ export default class MapRenderer {
     if (this.snow.update(frame.pivotLatitude, frame.originHeightM)) this.dirty = true;
     if (this.water.updateTerrainReflection(this.skyLightmap.active, this.geometry.elevation, this.projection.metersToNorm)) this.dirty = true;
 
+    // the sky follows the sun (the time of day, the latitude, the sun params)
+    const display = { exposure: this.exposure.value, contrast: this.contrast.value, toneMap: this.toneMap.value };
+    if (this.sky.update(this.sun.lightDir, display)) this.dirty = true;
     const dirty = this.dirty;
     const shadowsSettled = this.updateShadows(frame);
     const mode = this.drawMode.value as DrawMode;
@@ -441,7 +451,7 @@ export default class MapRenderer {
     this.post.invalidate();
     // the forward shading has only the shadow map: none turns it down
     const strength = this.shadowMode === ShadowMode.None ? 0 : this.sun.shadowStrength.value;
-    const renderMap = this.forwardPath.draw(this.camera, frame.city, frame.selectedID, this.clearColor, strength,
+    const renderMap = this.forwardPath.draw(this.camera, frame.city, frame.selectedID, strength,
       this.drawMode.value === DrawMode.BoundingBoxes, changed);
     this.frameState = {
       newJitter: false, lightmapUpdating: false, ssaoAccumulating: false, renderMap, tilesLoading: frame.tilesLoading, cameraMoving: frame.cameraMoving,

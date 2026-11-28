@@ -11,8 +11,8 @@
 // r32uint, which keeps the x only.
 // 1 target: the shading has a texture less to bind, it has the 16 sampled textures a stage has by default
 // Needs cameraRay.wgsl, the includes of the lightmap resolve (SkyVisibilityLightmap.resolveIncludes, its uniforms are set
-// with the deferred shading's: SkyVisibilityLightmap.setResolveUniforms), waterReflection.wgsl,
-// waterReflectionColor.wgsl, skyVisibilityTrace.wgsl and cityTraceDistance.wgsl
+// with the deferred shading's: SkyVisibilityLightmap.setResolveUniforms), toneMap.wgsl, skyAtmosphere.wgsl,
+// waterReflection.wgsl, waterReflectionColor.wgsl, skyVisibilityTrace.wgsl and cityTraceDistance.wgsl
 
 // the texels hold the sun visibility too, see SkyVisibilityLightmap.setSun
 override LIGHTMAP_SUN : bool = false;
@@ -41,9 +41,19 @@ struct Uniforms {
   // the fog between the water and what its rays hit, and the light and the albedos of what they hit, see
   // waterReflectionColor.wgsl
   distanceFog : f32,
-  skyColor : vec3<f32>,
+  skyLight : f32,
   reflectionUnseen : f32,
-  sunColor : vec3<f32>,
+  sunLight : vec3<f32>,
+  // the light of the sky in spherical harmonics, see getSkyLight of skyAtmosphere.wgsl (MapSky)
+  skySH0 : vec3<f32>,
+  skySH1 : vec3<f32>,
+  skySH2 : vec3<f32>,
+  skySH3 : vec3<f32>,
+  skySH4 : vec3<f32>,
+  skySH5 : vec3<f32>,
+  skySH6 : vec3<f32>,
+  skySH7 : vec3<f32>,
+  skySH8 : vec3<f32>,
   shadowStrength : f32,
   lightDirection : vec3<f32>,
   reflectionLevelBias : f32,
@@ -83,6 +93,8 @@ override WATER_RIPPLES : bool = false;
 // the sky visibility lightmap, see SkyVisibilityLightmap
 @group(0) @binding(6) var<storage, read> tileBuffer : array<u32>;
 @group(0) @binding(7) var<storage, read> lightingBuffer : array<u32>;
+// the sky of the atmosphere: its light on what the rays hit, see skyAtmosphere.wgsl
+@group(0) @binding(8) var<storage, read> skyBuffer : array<vec4<f32>>;
 
 struct VertexInput {
   @location(0) position : vec3<f32>,
