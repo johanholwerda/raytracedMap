@@ -41,6 +41,12 @@ const DEM_SIZE = 256;
 export function terrainGridCells(z: number): number {
   return Math.max(1, DEM_SIZE >> Math.max(0, z - ELEVATION_ZOOM));
 }
+
+/** The cells per side of the ground of a tile at zoom z and level of detail level, see TERRAIN_LOD_MAX of terrainGrid.ts. */
+export function terrainLodCells(z: number, level: number): number {
+  const cells = terrainGridCells(z);
+  return Math.max(1, cells >> Math.min(level, Math.log2(cells)));
+}
 // decoded tiles kept (256 KB each)
 const CACHE_MAX = 96;
 // the coarse tiles kept for correctArcticDem: 1 covers 4 x 4 tiles

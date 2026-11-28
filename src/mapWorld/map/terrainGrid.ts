@@ -14,6 +14,15 @@ Pure (no renderer imports): runs in the map worker.
  */
 import { hypot3 } from 'webGPU-framework/renderer/utils/MathUtils';
 
+/**
+ * The coarsest level of detail of the ground of a far tile (WorldTileStreamer.terrainLevel): level l has 2^l times fewer
+ * cells per side than terrainGridCells (terrainLodCells). The ground layers are cut along the cells they cross
+ * (drapeTriangles), so they shrink with it: in Amsterdam (z14, 64 cells) every tile at level 1 had 43% fewer layer
+ * indices, at level 2 64% fewer, and the gBuffer pass took 0.48, 0.40 and 0.37 ms (4K, RTX 3080). The buildings stay
+ * on the finest grid.
+ */
+export const TERRAIN_LOD_MAX = 2;
+
 /** Floats per vertex of a GridMesh and of buildMesh. */
 export const GRID_VERTEX_FLOATS = 4;
 
@@ -237,11 +246,14 @@ export default class TerrainGrid {
 
   /**
    * The ground mesh of the tile: a vertex per grid point (GRID_VERTEX_FLOATS, with its normal), 2 triangles per cell
-   * (counter-clockwise in map space).
+   * (counter-clockwise in map space). skirt > 0: a strip hangs down from each edge by that much (world units), with the
+   * normals of the edge: the neighbour of a tile can have a coarser or finer grid (see terrainLodCells), whose edge is
+   * off this one's between the points they share. The strip of the higher of the 2 fills the gap down to the lower.
    */
-  public buildMesh(): { vertices: Float32Array; indices: Uint32Array } {
+  public buildMesh(skirt = 0): { vertices: Float32Array; indices: Uint32Array } {
     const n = this.cells, side = n + 1;
-    const vertices = new Float32Array(side * side * GRID_VERTEX_FLOATS);
+    const skirtPoints = skirt > 0 ? 4 * side : 0;
+    const vertices = new Float32Array((side * side + skirtPoints) * GRID_VERTEX_FLOATS);
     for (let j = 0; j < side; j++) {
       const y = this.gridY(j);
       for (let i = 0; i < side; i++) {
@@ -252,7 +264,7 @@ export default class TerrainGrid {
         vertices[o + 3] = encodeTerrainNormal(this.normals[k * 3], this.normals[k * 3 + 2]);
       }
     }
-    const indices = new Uint32Array(n * n * 6);
+    const indices = new Uint32Array(n * n * 6 + (skirt > 0 ? 4 * n * 6 : 0));
     let o = 0;
     for (let j = 0; j < n; j++) {
       for (let i = 0; i < n; i++) {
@@ -261,7 +273,51 @@ export default class TerrainGrid {
         indices[o++] = sw; indices[o++] = ne; indices[o++] = nw;
       }
     }
+    if (skirt > 0) {
+      // the 4 edges as (first grid point, step): south, north, west, east. The ground draws without culling
+      const edges = [[0, 1], [n * side, 1], [0, side], [n, side]];
+      let v = side * side;
+      for (const [first, step] of edges) {
+        const bottom = v;
+        for (let a = 0; a < side; a++, v++) {
+          const src = (first + a * step) * GRID_VERTEX_FLOATS, dst = v * GRID_VERTEX_FLOATS;
+          vertices[dst] = vertices[src];
+          vertices[dst + 1] = vertices[src + 1] - skirt;
+          vertices[dst + 2] = vertices[src + 2];
+          vertices[dst + 3] = vertices[src + 3];
+        }
+        for (let a = 0; a < n; a++) {
+          const t0 = first + a * step, t1 = t0 + step, b0 = bottom + a, b1 = b0 + 1;
+          indices[o++] = t0; indices[o++] = b0; indices[o++] = b1;
+          indices[o++] = t0; indices[o++] = b1; indices[o++] = t1;
+        }
+      }
+    }
     return { vertices, indices };
+  }
+
+  /**
+   * How deep the skirts of buildMesh have to go for any grid of the tile coarser by a factor of 2 up to 2^levels
+   * (terrainLodCells) next to it: the most a point on an edge is off the edge of such a grid, which has every 2^l-th of
+   * its points (getTileGrid samples them at the same lat/lng) and is straight between them. Of this grid, the finest:
+   * the neighbours of an edge get the same depth from it, whatever their own grids are. World units.
+   */
+  public skirtDepth(levels: number): number {
+    const n = this.cells, side = n + 1, h = this.heights;
+    let depth = 0;
+    for (let l = 1; l <= levels; l++) {
+      const s = 1 << l;
+      if (s > n || n % s !== 0) break;
+      for (const [first, step] of [[0, 1], [n * side, 1], [0, side], [n, side]]) {
+        for (let a = 0; a < n; a += s) {
+          const ha = h[first + a * step], hb = h[first + (a + s) * step];
+          for (let t = 1; t < s; t++) {
+            depth = Math.max(depth, Math.abs(h[first + (a + t) * step] - (ha + (hb - ha) * t / s)));
+          }
+        }
+      }
+    }
+    return depth;
   }
 
   /**

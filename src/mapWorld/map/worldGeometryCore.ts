@@ -10,7 +10,7 @@ import type { TraceTree } from '../city/cityLayout';
 import type { BuildingPolygon, CityTraceBlock } from '../city/cityLayout';
 import { buildTrees, TREE_MATERIAL_BASE_ID } from './worldTrees';
 import { findWallBottoms } from '../city/hiddenWalls';
-import TerrainGrid, { GRID_VERTEX_FLOATS, GridMesh, insideRing } from './terrainGrid';
+import TerrainGrid, { GRID_VERTEX_FLOATS, GridMesh, insideRing, TERRAIN_LOD_MAX } from './terrainGrid';
 import { flattenSea } from './seaMask';
 
 /**
@@ -263,7 +263,9 @@ const LINE_LAYERS = ['waterway', 'transportation', 'aeroway'];
  * Decode an OpenMapTiles vector tile and build the requested geometry,
  * projected relative to `bounds` (the shared {@link MapProjection} frame).
  * heights: the ground of the tile (m), see ElevationService.getTileGrid. Null: the flat ground at 0. Flattened in place
- * to seaLevel (m, relative to the same origin) where the tile has sea, see seaMask.ts.
+ * to seaLevel (m, relative to the same origin) where the tile has sea, see seaMask.ts. terrainHeights: a coarser grid
+ * of the same ground (terrainLodCells) for the ground mesh and its layers, flattened the same way: the buildings and the
+ * trees stay on heights, they are not built again when the ground of the tile changes its level. Null: heights.
  */
 export function buildWorldTile(
   bytes: Uint8Array,
@@ -274,6 +276,7 @@ export function buildWorldTile(
   wantTrees = false,
   heights: Float32Array | null = null,
   seaLevel = 0,
+  terrainHeights: Float32Array | null = null,
 ): WorldTileResult {
   const scratch = tileScratch ??= new TileScratch();
   const vt = new VectorTile(new PbfReader(bytes));
@@ -281,7 +284,10 @@ export function buildWorldTile(
   proj.setBounds(bounds);
   const metersToNorm = proj.metersToNorm;
   if (heights) flattenSea(vt.layers.water, tile, heights, seaLevel);
-  const terrain = heights ? createTerrainGrid(tile, proj, heights) : null;
+  if (terrainHeights) flattenSea(vt.layers.water, tile, terrainHeights, seaLevel);
+  // the finest grid: the buildings, the trees and the depth of the skirts of the ground
+  const fine = heights ? createTerrainGrid(tile, proj, heights) : null;
+  const terrain = terrainHeights ? createTerrainGrid(tile, proj, terrainHeights) : fine;
 
   // The features are read flat (see tileGeometry.ts), projected from tile units to map (x, north) coords
   const features = scratch.features;
@@ -370,12 +376,14 @@ export function buildWorldTile(
       }
     }
     result.terrain = layers;
-    if (terrain) result.ground = { ...terrain.buildMesh(), floats: GRID_VERTEX_FLOATS };
+    // the skirts close the gaps to a neighbour on another level (TERRAIN_LOD_MAX). LAYER_GAP more: where the edges
+    // match, the T-junctions of the 2 grids can still leave pixels open
+    if (terrain) result.ground = { ...terrain.buildMesh(fine!.skirtDepth(TERRAIN_LOD_MAX) + LAYER_GAP), floats: GRID_VERTEX_FLOATS };
     result.roads = new Float32Array(roads);
   }
 
   if (wantBuildings) {
-    result.buildings = buildBuildings(vt, tile, proj, features, wantTrees, terrain);
+    result.buildings = buildBuildings(vt, tile, proj, features, wantTrees, fine);
   }
 
   return result;

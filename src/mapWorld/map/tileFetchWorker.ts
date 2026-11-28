@@ -1,4 +1,4 @@
-import ElevationService from './ElevationService';
+import ElevationService, { terrainLodCells } from './ElevationService';
 import type { TileGrid } from './ElevationService';
 import type { WorldBuildMessage, WorldBuildDone, WorldWorkerRequest } from './worldMapWorker';
 import { jobClock } from './jobTimes';
@@ -83,16 +83,28 @@ function setOrigin(lat: number, lng: number): void {
   void service.originLoaded.then((height) => ctx.postMessage({ type: 'origin', lat, lng, height }));
 }
 
-/** The heights of the tile of a job (ElevationService.getTileGrid), relative to the ground at the center of its bounds. */
-function getHeights(job: WorldWorkerRequest): Promise<TileGrid> {
+/** The heights of a job: the finest grid, and the grid of the ground at its level of detail when that is coarser. */
+type JobGrid = TileGrid & { terrainHeights: Float32Array | null };
+
+/**
+ * The heights of the tile of a job (ElevationService.getTileGrid), relative to the ground at the center of its bounds.
+ * The finest grid also at a coarser level: the buildings stand on it, and the skirts of the ground take their depth
+ * from it (see buildWorldTile). Both from the same elevation tiles, a few ms.
+ */
+async function getHeights(job: WorldWorkerRequest): Promise<JobGrid> {
   // the projection center, as MapProjection.setBounds has it: where MapWorld puts the origin
   setOrigin((job.bounds.south + job.bounds.north) * 0.5, (job.bounds.west + job.bounds.east) * 0.5);
-  return service.getTileGrid(job.tile);
+  const coarse = job.wantTerrain && job.terrainLevel > 0;
+  const [grid, terrain] = await Promise.all([
+    service.getTileGrid(job.tile),
+    coarse ? service.getTileGrid(job.tile, terrainLodCells(job.tile.z, job.terrainLevel)) : null,
+  ]);
+  return { ...grid, terrainHeights: terrain?.heights ?? null };
 }
 
 // --- the jobs
 
-type Ready = { job: WorldWorkerRequest; pbf: ArrayBuffer; grid: TileGrid | null; fetchMs: number; ready: number; times: JobTimes };
+type Ready = { job: WorldWorkerRequest; pbf: ArrayBuffer; grid: JobGrid | null; fetchMs: number; ready: number; times: JobTimes };
 
 let jobsPort: MessagePort | null = null;
 const builders: { port: MessagePort; busy: boolean }[] = [];
@@ -179,11 +191,15 @@ function dispatch(): void {
     builder.busy = true;
     next.times.dispatched = jobClock();
     const heights = next.grid?.heights ?? null;
+    const terrainHeights = next.grid?.terrainHeights ?? null;
     const message: WorldBuildMessage = {
-      job: next.job, pbf: next.pbf, heights, seaLevel: next.grid?.seaLevel ?? 0, fetchMs: next.fetchMs,
+      job: next.job, pbf: next.pbf, heights, seaLevel: next.grid?.seaLevel ?? 0, terrainHeights, fetchMs: next.fetchMs,
       waitMs: performance.now() - next.ready, times: next.times,
     };
-    builder.port.postMessage(message, heights ? [next.pbf, heights.buffer] : [next.pbf]);
+    const transfers: Transferable[] = [next.pbf];
+    if (heights) transfers.push(heights.buffer);
+    if (terrainHeights) transfers.push(terrainHeights.buffer);
+    builder.port.postMessage(message, transfers);
   }
 }
 
