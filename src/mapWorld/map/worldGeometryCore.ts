@@ -157,6 +157,11 @@ export type WorldTerrainLayer = {
 export type WorldTileResult = {
   /** Per-layer indexed meshes (only when terrain was requested). */
   terrain?: Record<string, WorldTerrainLayer>;
+  /**
+   * The layers of terrain are flat (at their LAYER_Y, not draped on the ground; see buildWorldTile flatLayers): only for
+   * GroundAtlas, which bakes them from above.
+   */
+  flatLayers?: boolean;
   /** The ground mesh under the layers (only with the terrain and heights), see TerrainGrid.buildMesh. */
   ground?: WorldTerrainLayer;
   /**
@@ -272,7 +277,10 @@ const LINE_LAYERS = ['waterway', 'transportation', 'aeroway'];
  * heights: the ground of the tile (m), see ElevationService.getTileGrid. Null: the flat ground at 0. Flattened in place
  * to seaLevel (m, relative to the same origin) where the tile has sea, see seaMask.ts. terrainLevel: the level of detail
  * of the ground mesh and its layers (TERRAIN_TOLERANCE_M). The buildings and the trees stand on the mesh of level 0:
- * they are not built again when the ground of the tile changes its level.
+ * they are not built again when the ground of the tile changes its level. flatLayers: with heights, the layers are not
+ * draped on the ground but triangulated flat (WorldTileResult.flatLayers), for a far tile whose layers GroundAtlas
+ * bakes from above: the ground mesh is still made. Tiles of 4 cities: 5.5 ms per tile instead of 10.8 draped at level 2
+ * (14.6 at level 0), 0.33 MB of layers instead of 0.53.
  */
 export function buildWorldTile(
   bytes: Uint8Array,
@@ -284,6 +292,7 @@ export function buildWorldTile(
   heights: Float32Array | null = null,
   seaLevel = 0,
   terrainLevel = 0,
+  flatLayers = false,
 ): WorldTileResult {
   const scratch = tileScratch ??= new TileScratch();
   const vt = new VectorTile(new PbfReader(bytes));
@@ -302,6 +311,8 @@ export function buildWorldTile(
   const rings = features.rings;
 
   const result: WorldTileResult = {};
+  // the grid the layers are draped on: none with flatLayers
+  const drape = flatLayers ? null : terrain;
 
   if (wantTerrain) {
     // Indexed like the buildings: earcut already returns indices, so a polygon point is one vertex instead of one per
@@ -327,7 +338,7 @@ export function buildWorldTile(
           const flat = features.polygon;
           const coords = flat.coords.data, length = flat.coords.length;
           // on the terrain the polygon is cut by the ground grid before it is triangulated (TerrainGrid.drapePolygons)
-          if (terrain) {
+          if (drape) {
             acc[c.key].polygons.push(coords, length, flat.ringStarts);
             continue;
           }
@@ -375,13 +386,13 @@ export function buildWorldTile(
     for (const key of WORLD_LAYER_KEYS) {
       const coords = acc[key].coordsView, indices = acc[key].indicesView;
       const y = LAYER_Y[key];
-      if (terrain) {
+      if (drape) {
         const out = scratch.draped;
         out.reset();
         const normals = !FLAT_NORMAL_LAYERS.has(key);
-        terrain.drapeTriangles(coords, indices, y, normals, out);
+        drape.drapeTriangles(coords, indices, y, normals, out);
         const polygons = acc[key].polygons;
-        terrain.drapePolygons(polygons.coordsView, polygons.ringStartView, polygons.polyStartView, polygons.polyCount,
+        drape.drapePolygons(polygons.coordsView, polygons.ringStartView, polygons.polyStartView, polygons.polyCount,
           y, normals, out);
         layers[key] = { ...out.finish(), floats: GRID_VERTEX_FLOATS };
       } else {
@@ -393,6 +404,7 @@ export function buildWorldTile(
       }
     }
     result.terrain = layers;
+    if (terrain && !drape) result.flatLayers = true;
     if (terrain) {
       result.ground = { ...terrain.buildMesh(GROUND_SKIRT), floats: GRID_VERTEX_FLOATS };
       result.groundFlags = terrain.flags;

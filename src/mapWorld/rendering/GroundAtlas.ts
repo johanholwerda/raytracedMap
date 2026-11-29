@@ -33,7 +33,7 @@ export type AtlasView = {
 };
 
 /** A tile in the atlas: its slot, its rect in world xz, and what it was baked from (see GroundAtlas.update). */
-type Entry = { slot: AtlasSlot; rect: TileRect; version: number; layers: number };
+type Entry = { slot: AtlasSlot; rect: TileRect; version: number; layers: number; flat: boolean };
 
 /**
  * The ground layers of the far tiles baked into one r8uint texture, from above: per texel the material of the top layer
@@ -50,7 +50,11 @@ type Entry = { slot: AtlasSlot; rect: TileRect; version: number; layers: number 
  * when it gets a slot, when its ground came again (another level of detail, see WorldTileStreamer.terrainLevel), and all
  * of them when a layer is switched on or off. A tile out of view keeps its slot until a tile in view needs it: turning
  * the camera bakes nothing again. By rank instead (the nearest 8 in the largest slots), a turn on a Galaxy S23 baked 92
- * times for 17 tiles, 0.2 ms each. The layers stay in their buffers, draped (TerrainSunMap and the bake read them).
+ * times for 17 tiles, 0.2 ms each. The layers stay in their buffers (the bake reads them).
+ *
+ * A tile whose layers are flat (the farthest ones, see buildWorldTile flatLayers) has nothing else to draw them: it
+ * always has a slot, in view or not (it isn't taken for another tile), the finest one when no slot is fine enough, a
+ * slot of 256 out of view. TerrainSunMap takes its materials from here too (MapGeometry.drawMaterialMap).
  */
 export default class GroundAtlas {
   public readonly texture: RenderTexture;
@@ -65,11 +69,15 @@ export default class GroundAtlas {
   private readonly bakeMaterials: VertexFragmentShader[];
   private readonly rect = new Vector4();
   // the tiles in view that can be in the atlas, by update
-  private readonly candidates: { key: string; distance: number; rect: TileRect; tier: number }[] = [];
+  private readonly candidates: { key: string; distance: number; rect: TileRect; tier: number; flat: boolean }[] = [];
   private readonly inView = new Set<string>();
   private readonly point = new Vector4();
   // the tiles baked in the last update, for the stats
   public baked = 0;
+  // the version of the ground each flat tile was last baked from, see flatDataChanged
+  private readonly bakedVersions = new Map<string, number>();
+  /** In the last update a flat tile was baked from new data: what TerrainSunMap drew of it is stale. */
+  public flatDataChanged = false;
 
   /** layerMaterials: per ground layer, bottom first, the palette index of its gBuffer material. */
   constructor(private renderer: Renderer, layerMaterials: number[]) {
@@ -96,8 +104,8 @@ export default class GroundAtlas {
   /**
    * The tiles of ground (with their rects) in the frustum whose texels a slot can keep small enough on screen (see
    * AtlasView) into the slots, nearest first, and the ones that need it baked. The tiles in view that no slot is good
-   * enough for any more, and the ones that are gone, leave the atlas. layers: per layer (bottom first), whether it is on,
-   * and its buffer. Returns whether the atlas or its tiles changed.
+   * enough for any more, and the ones that are gone, leave the atlas. The tiles with flat layers always (see the class).
+   * layers: per layer (bottom first), whether it is on, and its buffer. Returns whether the atlas or its tiles changed.
    */
   public update(view: AtlasView, ground: TerrainLayerBuffer, layers: { enabled: boolean; buffer: TerrainLayerBuffer }[]): boolean {
     const { eye, frustum, blur } = view;
@@ -108,11 +116,16 @@ export default class GroundAtlas {
     const present = new Set<string>();
     const p = this.point;
     for (const tile of ground.tiles()) {
-      const rect = tile.rect;
-      if (!rect || view.texelPixels <= 0) continue;
+      const rect = tile.rect, flat = tile.flat;
+      // the atlas off: only the flat tiles, until they are built again draped (WorldTileStreamer)
+      if (!rect || (view.texelPixels <= 0 && !flat)) continue;
       present.add(tile.key);
       const { min, max } = tile;
-      if (!frustum.boxInFrustum(min, max)) continue;
+      if (!frustum.boxInFrustum(min, max)) {
+        // out of view: a flat tile keeps its slot or gets one of 256, the others aren't asked for
+        if (flat) candidates.push({ key: tile.key, distance: Infinity, rect, tier: this.entries.get(tile.key)?.slot.tier ?? TIERS.length - 1, flat });
+        continue;
+      }
       inView.add(tile.key);
       // the nearest point of the tile, where its texels are largest on screen
       const d = Math.max(Math.hypot(
@@ -134,8 +147,11 @@ export default class GroundAtlas {
       const ndcY = yMin <= 0 && yMax >= 0 ? 0 : Math.min(Math.abs(yMin), Math.abs(yMax), 1);
       const sigma = Math.min(blur.slope * ndcY, blur.max);
       // the texels the tile needs across: a texel at most texelPixels pixels on screen (more under the blur)
-      const texels = (rect[2] - rect[0]) * view.pixelsPerUnit / (d * view.texelPixels * Math.max(1, sigma));
-      candidates.push({ key: tile.key, distance: d, rect, tier: GroundAtlas.tierFor(texels, this.entries.get(tile.key)?.slot.tier) });
+      const texels = (rect[2] - rect[0]) * view.pixelsPerUnit / (d * Math.max(view.texelPixels, 1) * Math.max(1, sigma));
+      let tier = GroundAtlas.tierFor(texels, this.entries.get(tile.key)?.slot.tier);
+      // no slot fine enough: a flat tile takes the finest
+      if (flat && tier === TIERS.length) tier = 0;
+      candidates.push({ key: tile.key, distance: d, rect, tier, flat });
     }
     candidates.sort((a, b) => a.distance - b.distance);
 
@@ -145,11 +161,12 @@ export default class GroundAtlas {
       this.release(key, entry);
       changed = true;
     }
+    for (const key of this.bakedVersions.keys()) if (!present.has(key)) this.bakedVersions.delete(key);
 
     let layerMask = 0;
     layers.forEach((layer, i) => { if (layer.enabled) layerMask |= 1 << i; });
     const bake: { key: string; entry: Entry }[] = [];
-    for (const { key, rect, tier } of candidates) {
+    for (const { key, rect, tier, flat } of candidates) {
       let entry = this.entries.get(key);
       const current = entry?.slot.tier ?? TIERS.length;
       if (current !== tier) {
@@ -159,22 +176,31 @@ export default class GroundAtlas {
           this.release(key, entry);
           entry = undefined;
         }
-        const slot = this.takeSlot(tier, entry ? current : TIERS.length);
+        let slot = this.takeSlot(tier, entry ? current : TIERS.length);
+        // a flat tile that found none of its tier or smaller: any
+        if (!slot && flat && !entry) slot = this.takeSlot(0, TIERS.length);
         if (slot) {
           if (entry) this.release(key, entry);
-          entry = { slot, rect, version: 0, layers: -1 };
+          entry = { slot, rect, version: 0, layers: -1, flat };
           this.entries.set(key, entry);
           changed = true;
         }
       }
       if (!entry) continue;
       entry.rect = rect;
+      entry.flat = flat;
       const version = ground.tileVersion(key);
       if (entry.version !== version || entry.layers !== layerMask) {
         entry.version = version;
         entry.layers = layerMask;
         bake.push({ key, entry });
       }
+    }
+    this.flatDataChanged = false;
+    for (const { key, entry } of bake) {
+      if (!entry.flat || this.bakedVersions.get(key) === entry.version) continue;
+      this.bakedVersions.set(key, entry.version);
+      this.flatDataChanged = true;
     }
     this.baked = bake.length;
     if (bake.length) this.bake(bake, layers);
@@ -222,15 +248,15 @@ export default class GroundAtlas {
   }
 
   /**
-   * A slot of a tier from `from` up to `until` (smaller and smaller): a free one, else one of a tile out of view, which
-   * leaves the atlas. Null when there is none.
+   * A slot of a tier from `from` up to `until` (smaller and smaller): a free one, else one of a tile out of view (not a
+   * flat one), which leaves the atlas. Null when there is none.
    */
   private takeSlot(from: number, until: number): AtlasSlot | null {
     for (let tier = from; tier < until; tier++) {
       const free = this.free[tier];
       if (free.length) return free.pop()!;
       for (const [key, entry] of this.entries) {
-        if (entry.slot.tier !== tier || this.inView.has(key)) continue;
+        if (entry.slot.tier !== tier || entry.flat || this.inView.has(key)) continue;
         this.entries.delete(key);
         return entry.slot;
       }

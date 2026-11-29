@@ -27,6 +27,8 @@ export type WorldWorkerRequest = {
   // the level of detail of the ground and its layers (wantTerrain with elevation), 0 the finest, see TERRAIN_TOLERANCE_M
   // of terrainGrid.ts. The buildings are on the ground of level 0 at every level
   terrainLevel: number;
+  // the layers flat instead of draped on the ground, for GroundAtlas (see buildWorldTile)
+  flatLayers: boolean;
   // asked for ahead of the view (WorldTileStreamer.PREFETCH_MARGIN): fetched at a low priority, built after the jobs of
   // the view, until the pool says it is in view (FetchJobMessage prioritize)
   margin: boolean;
@@ -92,6 +94,7 @@ function build(msg: WorldBuildMessage, port: MessagePort): void {
       heights,
       msg.seaLevel,
       job.terrainLevel,
+      job.flatLayers,
     );
     const transfers: Transferable[] = [];
     if (result.terrain) for (const l of Object.values(result.terrain)) transfers.push(l.vertices.buffer, l.indices.buffer);

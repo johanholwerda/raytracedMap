@@ -426,7 +426,8 @@ export default class MapRenderer {
     let shadowsSettled = true;
     // the ground casts shadows too, with elevation (without it the flat ground is at 0, what an empty texel means)
     const ground = this.geometry.elevation ? this.geometry.groundBuffer : null;
-    if (frame.groundChanged) this.sun.terrainSun.setDirty();
+    // and the materials of a tile with flat layers come from the ground atlas, baked after its ground came
+    if (this.geometry.consumeFlatAtlasChanged() || frame.groundChanged) this.sun.terrainSun.setDirty();
     // only the shadowMap mode and the debug views of the shadow map need it
     const mode = this.drawMode.value as DrawMode;
     const shadowMapNeeded = this.shadowMode === ShadowMode.ShadowMap || mode === DrawMode.ShadowMap || mode === DrawMode.ShadowMapCascades;
