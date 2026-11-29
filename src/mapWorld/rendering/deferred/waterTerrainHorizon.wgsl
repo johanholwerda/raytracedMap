@@ -20,6 +20,8 @@ struct Uniforms {
   depthParams : vec2<f32>,
   // the gBuffer materials of the water, a bit each
   waterMaterials : u32,
+  // how far (a tangent) the ripples tilt a mirror ray down at most, see getTerrainHorizon (lowTangent)
+  terrainHorizonMargin : f32,
   // the height map, see terrainReflection.wgsl
   terrainSunViewProjection : mat4x4<f32>,
   terrainReflectionTop : f32,
@@ -145,7 +147,8 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(0.0);
   }
   let direction = rd.xz / across;
-  let horizon = getTerrainHorizon(world, direction, rd.y / across);
+  let mirrorTangent = rd.y / across;
+  let horizon = getTerrainHorizon(world, direction, mirrorTangent, max(mirrorTangent - uniforms.terrainHorizonMargin, 0.0));
   if (horizon.tangent <= 0.0) {
     return vec4<f32>(0.0);
   }

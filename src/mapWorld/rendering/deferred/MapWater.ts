@@ -22,6 +22,11 @@ import WaterRippleTexture from './waterRipples/WaterRippleTexture';
 const TERRAIN_REFLECTION_RELIEF_M = 20;
 // the rays start this far above the water, m: the water lies on the ground of the height map, see traceTerrain
 const TERRAIN_REFLECTION_BIAS_M = .5;
+// how far the ripples tilt a mirror ray down at most (a tangent), per rippleSlope and its detail: the horizon of the
+// ground over the water only has to be right for the rays down to that (WaterTerrainHorizon.draw)
+const TERRAIN_HORIZON_RIPPLE_TILT = 4;
+// and on a flat mirror: the rays of the pixels between the blocks of the horizon are a little off theirs
+const TERRAIN_HORIZON_FLAT_MARGIN = .02;
 
 /** What the water does in a frame, see MapWater.plan. */
 export type WaterFrame = {
@@ -230,8 +235,10 @@ export default class MapWater {
     const [blockX, blockY] = REFLECTION_BLOCKS[this.reflectionRays.value];
     const reflectionPass = reflections && reflectBuildings && blockX * blockY > 1 ? this.waterReflection : null;
     // the ground in them: its horizon over the water, which the rays are compared with
-    if (reflections && reflectBuildings && this.reflectTerrainInWater) this.terrainHorizon.draw(camera, gBuffer, this.waterMaterials);
-    else this.terrainHorizon.release();
+    if (reflections && reflectBuildings && this.reflectTerrainInWater) {
+      const margin = rippling ? this.rippleSlope.value * (1 + this.rippleDetail.value) * TERRAIN_HORIZON_RIPPLE_TILT : 0;
+      this.terrainHorizon.draw(camera, gBuffer, this.waterMaterials, margin + TERRAIN_HORIZON_FLAT_MARGIN);
+    } else this.terrainHorizon.release();
     // their colors, lit by the lightmap where they hit
     const reflectionType = this.reflectionType.value as ReflectionType;
     const reflectionColors = reflections && reflectBuildings && reflectionType !== ReflectionType.SolidColor;

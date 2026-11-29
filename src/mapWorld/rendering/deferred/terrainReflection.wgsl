@@ -137,8 +137,14 @@ struct TerrainHorizon {
 // And the ground the mirror ray itself hits, which rises by mirrorTangent: the first ground above it, which is where
 // the horizon first goes above the ray, found between the last sample below the ground and that one by bisection (a
 // hit at the sample itself moves a step when the samples do: with the camera). Where the ray passes over all the
-// ground: the ground of the horizon, what the rays the ripples tilt down hit about
-fn getTerrainHorizon(ro : vec3<f32>, direction : vec2<f32>, mirrorTangent : f32) -> TerrainHorizon {
+// ground: the ground of the horizon, what the rays the ripples tilt down hit about.
+// lowTangent (0 to mirrorTangent): the shallowest ray the horizon has to be right for, the mirror ray tilted down by as
+// much as the ripples tilt it. The line of the horizon starts at that tangent instead of flat: ground below it can't be
+// in the way of a ray at least that steep, so it is skipped like the ground below the line, a whole cell at a time, and
+// the march ends where that line passes over the highest ground. A horizon below lowTangent comes out as 0 (open
+// water): the same for every ray at least as steep as lowTangent, only a ray the ripples tilt further down misses
+// ground it would have hit. Over the open water most blocks then end after a few cells instead of at the edge of the map
+fn getTerrainHorizon(ro : vec3<f32>, direction : vec2<f32>, mirrorTangent : f32, lowTangent : f32) -> TerrainHorizon {
   let size = vec2<i32>(textureDimensions(terrainHeights));
   let sizeF = vec2<f32>(size);
   let ray = getTerrainRay(ro, vec3<f32>(direction.x, 0.0, direction.y), sizeF);
@@ -154,8 +160,9 @@ fn getTerrainHorizon(ro : vec3<f32>, direction : vec2<f32>, mirrorTangent : f32)
   let y0 = ro.y + uniforms.terrainReflectionBias;
   let coarseLast = vec2<i32>(textureDimensions(terrainMaxHeights)) - 1;
   let fineLast = vec2<i32>(textureDimensions(terrainMaxHeightsFine)) - 1;
-  // the rise of the line per texel
-  var rise = 0.0;
+  // the rise of the line per texel, from that of lowTangent
+  let lowRise = lowTangent / ray.speed;
+  var rise = lowRise;
   var s = 0.5 * TERRAIN_HORIZON_STEP;
   // the last place the mirror ray was above the ground, while it hasn't hit: the line of the horizon is below it until
   // then, so the ground of a skipped cell is too
@@ -204,6 +211,10 @@ fn getTerrainHorizon(ro : vec3<f32>, direction : vec2<f32>, mirrorTangent : f32)
     }
     rise = max(rise, slope);
     s += TERRAIN_HORIZON_STEP;
+  }
+  if (rise <= lowRise) {
+    // no ground above the line of lowTangent
+    return TerrainHorizon(0.0, 0.0, 0.0);
   }
   // per texel to per world unit
   return TerrainHorizon(rise * ray.speed, mirrored.x / ray.speed, mirrored.y);
