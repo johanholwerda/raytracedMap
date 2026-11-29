@@ -130,7 +130,7 @@ export default class TiltShift {
     }};
     //off, draw() still presents target (dithered)
     this.enabled = pg.addParamBool('enabled', true, params);
-    this.aperture = pg.addParamFloat('aperture', 0.03, 0, 0.1, params);
+    this.aperture = pg.addParamFloat('aperture', 0.015, 0, 0.1, params);
     this.maxRadius = pg.addParamFloat('maxRadius', 64, 0, 128, params);
     //the blur amount stays the same, but onChange has the host draw a static view again
     this.halfRes = pg.addParamBool('halfRes', false, params);

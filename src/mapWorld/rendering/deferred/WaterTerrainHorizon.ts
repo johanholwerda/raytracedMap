@@ -24,6 +24,10 @@ import skyAtmosphere from '../sky/skyAtmosphere.wgsl?raw';
  * sharp as with a march per pixel.
  * A march per water pixel took .31 ms at 1080p with half of the screen water under a hill (the rest of the shading
  * .25 ms), most of it in the rays that pass over the ground.
+ * A horizon is only right for the rays near the mirror ray of its block (the margin of draw): the march skips the ground
+ * below them and ends once they pass over the highest ground, where it went on to the edge of the map over flat water.
+ * At 4K on an RTX 3080 that took the pass from .54 to .30 ms (Lugano, the mountains in the lake), .71 to .41 (a view
+ * along the lake) and .21 to .105 (Stockholm), the image the same within the noise of the TAA.
  * The material takes the sun and sky params of the shading by their names (materials), and the textures of
  * TerrainSunMap (bind, bindHeights and bindMaterials).
  */
@@ -69,8 +73,12 @@ export default class WaterTerrainHorizon {
     m.setFloat('snowMetersPerUnit', params.metersPerUnit);
   }
 
-  /** The horizons of the gBuffer of this frame, before the passes that read them. waterMaterials: a bit each. */
-  public draw(camera: Camera, gBuffer: MapGBuffer, waterMaterials: number): void {
+  /**
+   * The horizons of the gBuffer of this frame, before the passes that read them. waterMaterials: a bit each. margin: how
+   * far (a tangent) the ripples tilt a mirror ray down at most, the horizons are right for the rays up to that much
+   * below the mirror ray (lowTangent of getTerrainHorizon), a smaller margin is a shorter march.
+   */
+  public draw(camera: Camera, gBuffer: MapGBuffer, waterMaterials: number, margin: number): void {
     const size = gBuffer.target.size;
     const block = WaterTerrainHorizon.BLOCK;
     // rounded up: the blocks cover every pixel
@@ -82,6 +90,7 @@ export default class WaterTerrainHorizon {
     m.setVector2('resolution', size);
     m.setVector2('depthParams', MapGBuffer.depthParams(camera, this.depthParams));
     m.setFloat('waterMaterials', waterMaterials);
+    m.setFloat('terrainHorizonMargin', margin);
     m.setTexture('gBufferTexture', gBuffer.view);
     m.setTexture('gBufferDepth', gBuffer.depthView);
     this.renderer.blit(null, this.target, m);
