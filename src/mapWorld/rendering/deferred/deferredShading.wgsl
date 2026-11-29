@@ -567,7 +567,7 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
   var lightmap = vec4<f32>(0.);
   if (LIGHTMAP_ENABLED) {
     surface = getGBufferSurface(g, world, uniforms.atlasStep);
-    lightmap = getLightmapLookup(coord, surface, getLevel(world, n), nDotL > 0.0);
+    lightmap = getLightmapLookup(coord, surface, getSurfaceLevel(surface.id, world, n), nDotL > 0.0);
   }
 
   if (SHADOW_VIEW == 1u) {
@@ -604,12 +604,12 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
 //        c = indirect;
         c = vec3(lightmap.x);
       } else if (view == 2u) {
-        c = mix(c, fract(vec3<f32>(f32(u32(getLevel(world, n)))) * vec3<f32>(.31, .57, .73)), .5);
-      } else if (view == 3u && getLightmapTexelCount(surface, u32(getLevel(world, n))) < uniforms.accumulationMax) {
+        c = mix(c, fract(vec3<f32>(f32(u32(getSurfaceLevel(surface.id, world, n)))) * vec3<f32>(.31, .57, .73)), .5);
+      } else if (view == 3u && getLightmapTexelCount(surface, u32(getSurfaceLevel(surface.id, world, n))) < uniforms.accumulationMax) {
         c = mix(c, vec3<f32>(1.0, 1.0, 0.0), .5);
       } else if (view == 5u) {
         // the tiles of the level of the pixel in a color each, and its texels as a checkerboard
-        let texel = getTexel(surface, u32(getLevel(world, n)));
+        let texel = getTexel(surface, u32(getSurfaceLevel(surface.id, world, n)));
         let tile = texel / TILE_SIZE;
         let tileColor = vec3<f32>((vec3(tileHash(tile.x ^ tileHash(tile.y ^ tileHash(surface.id)))) >> vec3(0u, 8u, 16u)) & vec3(255u)) / 255.;
         c = mix(c, tileColor * select(.7, 1., (texel.x + texel.y) % 2u == 0u), .5);

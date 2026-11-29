@@ -508,7 +508,7 @@ fn getCellPoint(cellID: vec2<u32>) -> CellPoint {
 //the texels of the point of a cell at its level and the coarser ones, TILE_NONE where the lightmap is full.
 //insert: claim_main adds the tiles that don't exist yet and marks them used, trace_main only finds them
 fn getCellTexels(point: CellPoint, insert: bool) -> array<u32, ANCESTOR_LEVELS_MAX + 1u> {
-	let level = u32(getLevel(point.worldPosition, point.n));
+	let level = u32(getSurfaceLevel(point.surface.id, point.worldPosition, point.n));
 	var indices: array<u32, ANCESTOR_LEVELS_MAX + 1u>;
 	for(var i = 0u; i <= ANCESTOR_LEVELS_MAX; i++){
 		indices[i] = TILE_NONE;
@@ -852,7 +852,7 @@ fn claim_main(@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>) {
 			for(var i = 0u; i <= levels; i++){
 				if(indices[i] != TILE_NONE && resetStaleTexel(indices[i], changeFrames)){
 					//the level as getCellTexels has it
-					let level = u32(getLevel(point.worldPosition, point.n));
+					let level = u32(getSurfaceLevel(point.surface.id, point.worldPosition, point.n));
 					resetStaleNeighbours(point.surface, level + i, changeFrames);
 				}
 			}
