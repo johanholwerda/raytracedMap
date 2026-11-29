@@ -18,6 +18,7 @@ import toneMap from 'webGPU-framework/shaders/toneMap.wgsl?raw';
 import skyAtmosphere from './sky/skyAtmosphere.wgsl?raw';
 import { LayerRuntime } from './layerDefs';
 import TerrainLayerBuffer from './TerrainLayerBuffer';
+import GroundAtlas from './GroundAtlas';
 import BoundingBoxViewer, { BBoxEntry } from '../debug/BoundingBoxViewer';
 import MapProjection from '../map/MapProjection';
 import GroundQuad from './GroundQuad';
@@ -58,6 +59,17 @@ export default class MapGeometry {
   // The bounds of the building meshes, filled by the WorldTileStreamer.
   public readonly meshBounds: Map<Mesh, AABox> = new Map();
   public stats: DrawStats = { meshCount: 0, vertexCount: 0, culledCount: 0 };
+  /**
+   * The layers of the tiles from this distance (in tile sizes, see GroundAtlas.update) on are baked into the
+   * groundAtlas, the gBuffer draws only their ground. 0: none. 4K on an RTX 3080, dist=1700 pitch=1.2, the gBuffer pass:
+   * Amsterdam 0.309 ms without, 0.275 at 1, 0.261 at .5 (37 tiles in it at 1); San Francisco 0.193, 0.186, 0.174. Baking
+   * all 37 again (a layer switched) took 0.18 ms of GPU, 0.4 ms of CPU
+   */
+  public atlasDistance = 1;
+  private readonly groundAtlas: GroundAtlas;
+  // the ground of the tiles in the groundAtlas
+  private groundAtlasMaterial: VertexFragmentShader;
+  private readonly atlasScratch = new Vector2();
   private frustum: Frustum = new Frustum();
   private groundQuad: GroundQuad;
   // The gBuffer materials of the ground quad and the buildings, the layers have theirs in LayerRuntime.material.
@@ -104,6 +116,12 @@ export default class MapGeometry {
         enabled: null as unknown as ParamBool,
       });
     }
+    this.groundAtlas = new GroundAtlas(renderer, this.layers.map(layer => gBuffer.materialIndex(layer.material)));
+    this.groundAtlasMaterial = gBuffer.createMaterial(new Vector3(.5, .5, .5), false, 'none', true, { like: this.groundGBufferMaterial });
+    this.groundAtlasMaterial.setTexture('groundAtlas', this.groundAtlas.texture);
+    let snowyMaterials = 0;
+    for (const layer of this.layers) if (SNOW_LAYERS.has(layer.def.key)) snowyMaterials |= 1 << gBuffer.materialIndex(layer.material);
+    this.groundAtlasMaterial.setFloat('snowyMaterials', snowyMaterials >>> 0);
 
     // The colors of the trees, which the building meshes have (see map/worldTrees.ts): palette entries the city
     // materials pick per vertex.
@@ -255,7 +273,7 @@ export default class MapGeometry {
 
   // the gBuffer materials with SNOW: the ground and SNOW_LAYERS
   private get snowGBufferMaterials(): VertexFragmentShader[] {
-    return [this.groundGBufferMaterial, ...this.layers.filter(layer => SNOW_LAYERS.has(layer.def.key)).map(layer => layer.material)];
+    return [this.groundGBufferMaterial, this.groundAtlasMaterial, ...this.layers.filter(layer => SNOW_LAYERS.has(layer.def.key)).map(layer => layer.material)];
   }
 
   /** The materials of drawForward: they take the shading params (sky, sun, fog, shadows) by name, like the deferred shading. */
@@ -277,7 +295,21 @@ export default class MapGeometry {
    */
   public drawGBuffer(camera: MapCamera, city: CityMeshes | null, selectedID: number): void {
     if (city) this.drawBuildings(camera, city, selectedID, this.cityGBufferMaterial, true);
-    this.drawGround(camera, this.layers.map(layer => layer.material), this.groundGBufferMaterial);
+    this.drawGround(camera, this.layers.map(layer => layer.material), this.groundGBufferMaterial, this.groundAtlasMaterial);
+  }
+
+  /**
+   * Before the gBuffer pass (drawGBuffer, drawTriangles): the far tiles into the groundAtlas, see atlasDistance. In passes
+   * of its own. Returns whether what the gBuffer draws changed.
+   */
+  public prepareGBuffer(camera: MapCamera): boolean {
+    const layers = this.layers.map(layer => ({ enabled: layer.enabled.value, buffer: layer.buffer }));
+    return this.groundAtlas.update(camera.worldPosition, this.groundBuffer, layers, this.elevation ? this.atlasDistance : 0);
+  }
+
+  /** The tiles in the groundAtlas, and the ones baked into it in the last prepareGBuffer. */
+  public get atlasStats(): { tiles: number; baked: number } {
+    return { tiles: this.groundAtlas.entries.size, baked: this.groundAtlas.baked };
   }
 
   /**
@@ -295,20 +327,26 @@ export default class MapGeometry {
 
   /**
    * The layers top first (layerMaterials parallel to layers), the ground (quad or meshes) under them last. The tiles of
-   * the layers and the ground meshes culled to the frustum, see TerrainLayerBuffer.drawVisible
+   * the layers and the ground meshes culled to the frustum, see TerrainLayerBuffer.drawVisible. atlasMaterial: the
+   * layers of the tiles in the groundAtlas are left out, their ground drawn with it (GROUND_ATLAS of mapGBuffer.wgsl:
+   * per tile its uniforms), or with groundMaterial when it doesn't take them (the debug views)
    */
-  private drawGround(camera: MapCamera, layerMaterials: VertexFragmentShader[], groundMaterial: VertexFragmentShader): void {
+  private drawGround(camera: MapCamera, layerMaterials: VertexFragmentShader[], groundMaterial: VertexFragmentShader,
+    atlasMaterial: VertexFragmentShader | null = null): void {
     const stats = this.stats;
+    const atlas = this.elevation && atlasMaterial ? this.groundAtlas.entries : null;
     for (let j = this.layers.length - 1; j >= 0; j--) {
       const layer = this.layers[j];
       if (!layer.enabled.value || layer.buffer.vertexCount === 0) continue;
-      layer.buffer.drawVisible(layerMaterials[j], this.frustum);
+      layer.buffer.drawVisible(layerMaterials[j], this.frustum, atlas);
       stats.meshCount++;
       stats.vertexCount += layer.buffer.vertexCount;
     }
     if (this.elevation) {
       if (this.groundBuffer.vertexCount === 0) return;
-      this.groundBuffer.drawVisible(groundMaterial, this.frustum);
+      const takesAtlas = atlas !== null && atlas.size > 0 && atlasMaterial !== groundMaterial;
+      this.groundBuffer.drawVisible(groundMaterial, this.frustum, takesAtlas ? atlas : null);
+      if (takesAtlas) this.drawAtlasGround(atlasMaterial!, atlas!);
       stats.meshCount++;
       stats.vertexCount += this.groundBuffer.vertexCount;
       return;
@@ -316,6 +354,18 @@ export default class MapGeometry {
     this.groundQuad.drawGBuffer(camera, groundMaterial);
     stats.meshCount++;
     stats.vertexCount += this.groundQuad.vertexCount;
+  }
+
+  /** The ground meshes of the tiles in the groundAtlas, a draw each with its rect and slot. */
+  private drawAtlasGround(material: VertexFragmentShader, entries: GroundAtlas['entries']): void {
+    const v = this.atlasScratch;
+    this.groundBuffer.drawTiles(material, entries.keys(), this.frustum, (key) => {
+      const { rect, slot } = entries.get(key)!;
+      material.setVector2('atlasTileMin', v.setValues(rect[0], rect[1]));
+      material.setVector2('atlasTileScale', v.setValues(1 / (rect[2] - rect[0]), 1 / (rect[3] - rect[1])));
+      material.setVector2('atlasSlot', v.setValues(slot.x, slot.y));
+      material.setFloat('atlasSlotSize', slot.size);
+    });
   }
 
   /** The meshes in the frustum, sorted by the distance of their bounds to the eye. */
@@ -391,7 +441,8 @@ export default class MapGeometry {
     cityMaterial.setMatrix('viewProjection', camera.viewProjection);
     this.renderer.startRenderPass();
     if (city) this.drawBuildings(camera, city, -1, cityMaterial);
-    this.drawGround(camera, this.layers.map(() => material), material);
+    // without the layers of the tiles in the groundAtlas, like the gBuffer
+    this.drawGround(camera, this.layers.map(() => material), material, material);
   }
 
   /** In the current pass, without the depth of the scene: a debug view. */
@@ -410,6 +461,7 @@ export default class MapGeometry {
   destruct(): void {
     this.groundQuad.destruct();
     this.groundBuffer.destruct();
+    this.groundAtlas.destruct();
     for (const layer of this.layers) layer.buffer.destruct();
     this.boundingBoxViewer.destruct();
   }

@@ -63,9 +63,25 @@ struct Uniforms {
   snowNoise : f32,
   snowMetersPerUnit : f32,
 #endif
+#ifdef GROUND_ATLAS
+  // the tile of this draw: its rect in world xz (minX, minZ), 1 / its size, and its slot in groundAtlas (corner and size
+  // in texels), see GroundAtlas.ts
+  atlasTileMin : vec2<f32>,
+  atlasTileScale : vec2<f32>,
+  atlasSlot : vec2<f32>,
+  atlasSlotSize : f32,
+  // a bit per palette index: the snow lies on that layer
+  snowyMaterials : u32,
+#endif
 };
 
 @group(0) @binding(0) var<uniform> uniforms : Uniforms;
+
+#ifdef GROUND_ATLAS
+// GROUND_ATLAS: the ground mesh of a far tile, with the material of its layers from the atlas (the palette index + 1, 0:
+// the ground itself), see GroundAtlas.ts. With SNOW
+@group(0) @binding(1) var groundAtlas : texture_2d<u32>;
+#endif
 
 #ifdef SNOW
 // whether the snow can be anywhere in view (MapGeometry.setSnow): off, the pipeline has none of its code
@@ -139,8 +155,22 @@ fn fs_main(input : VertexOutput) -> FragmentOutput {
   selected = input.selected != 0u;
   material = input.material;
 #endif
+  var snowy = true;
+#ifdef GROUND_ATLAS
+  {
+    let world = input.relative + uniforms.cameraPosition;
+    let uv = clamp((world.xz - uniforms.atlasTileMin) * uniforms.atlasTileScale, vec2(0.), vec2(1.));
+    let size = u32(uniforms.atlasSlotSize);
+    let texel = vec2<u32>(uniforms.atlasSlot) + min(vec2<u32>(uv * uniforms.atlasSlotSize), vec2(size - 1u));
+    let baked = textureLoad(groundAtlas, texel, 0).x;
+    if (baked != 0u) {
+      material = baked - 1u;
+      snowy = ((uniforms.snowyMaterials >> material) & 1u) != 0u;
+    }
+  }
+#endif
 #ifdef SNOW
-  if (SNOW_IN_SCENE) {
+  if (SNOW_IN_SCENE && snowy) {
     let world = input.relative + uniforms.cameraPosition;
     if (isSnowPossible(world.y, uniforms.snowLine, uniforms.snowNoise, uniforms.snowMetersPerUnit)
       && getSnowField(world, n, uniforms.snowLine, uniforms.snowNoise, uniforms.snowMetersPerUnit) > 0.) {

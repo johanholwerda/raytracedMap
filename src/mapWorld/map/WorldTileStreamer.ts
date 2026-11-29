@@ -888,7 +888,8 @@ export default class WorldTileStreamer {
         }
       }
       if (result?.ground && this.ground) {
-        this.ground.addTile(key, result.ground.vertices, result.ground.indices, result.ground.floats);
+        // with the rect of the tile: GroundAtlas bakes the layers of a far tile into it
+        this.ground.addTile(key, result.ground.vertices, result.ground.indices, result.ground.floats, this.tileRect(entry.tile.x, entry.tile.y));
         this.groundChanged = true;
         bytes += result.ground.vertices.byteLength + result.ground.indices.byteLength;
       }

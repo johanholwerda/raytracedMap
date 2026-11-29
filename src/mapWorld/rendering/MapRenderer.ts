@@ -272,6 +272,11 @@ export default class MapRenderer {
       this.dirty = true;
     } });
     this.applyViewDistanceMax();
+    // the layers of the tiles from this many tile sizes on are drawn from a texture, see MapGeometry.atlasDistance. 0: off
+    pgShading.addParamFloat('groundAtlas', this.geometry.atlasDistance, 0, 4, { callback: (v) => {
+      this.geometry.atlasDistance = v;
+      this.dirty = true;
+    } });
     this.contrast = pgShading.addParamFloat('contrast', .2, 0, 1, params);
     this.toneMap = pgShading.addParamBool('toneMap', true, { callback: (v) => {
       this.setToneMap(v);
@@ -552,6 +557,8 @@ export default class MapRenderer {
     // The gBuffer with the camera of this frame: the shading, the lightmap, the SSAO and the TAA read it.
     this.geometry.resetStats();
     if (newJitter) {
+      // the far tiles into the ground atlas, before the pass
+      this.geometry.prepareGBuffer(camera);
       this.gBuffer.render(camera, metersToNorm, () => this.geometry.drawGBuffer(camera, city, frame.selectedID));
     }
     if (plan.lightmapUpdating && newJitter) {
@@ -585,8 +592,12 @@ export default class MapRenderer {
     }
 
     if (this.showGeometryView) {
-      if (this.drawMode.value === DrawMode.Triangles) this.geometry.drawTriangles(camera, city);
-      else this.geometry.drawOverdraw(camera, city);
+      if (this.drawMode.value === DrawMode.Triangles) {
+        this.geometry.prepareGBuffer(camera);
+        this.geometry.drawTriangles(camera, city);
+      } else {
+        this.geometry.drawOverdraw(camera, city);
+      }
     } else if (renderMap) {
       lightmap.setResolveUniforms(camera, blur, metersToNorm, this.taa.enabled.value);
       this.water.draw(plan.water, camera, this.gBuffer, metersToNorm, this.taa.enabled.value && plan.isStatic, lightmap.readable);
