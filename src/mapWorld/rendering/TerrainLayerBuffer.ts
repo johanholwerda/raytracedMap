@@ -55,8 +55,23 @@ const INITIAL_CAPACITY_INDICES = 1 << 17; // 131072 indices (512 KB)
 const INDIRECT_BYTES = 20;
 
 // vertices [start, start + count), indices [indexStart, indexStart + indexCount), and the bounds of the vertices for the
-// frustum culling of drawVisible
-type Range = { start: number; count: number; indexStart: number; indexCount: number; min: Vector3; max: Vector3 };
+// frustum culling of drawVisible. rect: the map tile in world xz (minX, minZ, maxX, maxZ), when addTile was given it.
+// version: unique per addTile, so a tile that was replaced (another level of its ground) can be told apart
+type Range = {
+  key: string; start: number; count: number; indexStart: number; indexCount: number; min: Vector3; max: Vector3;
+  rect: TileRect | null; version: number; flat: boolean;
+};
+
+/** Tiles by key: a Set or a Map of them. */
+export type TileSet = { has(key: string): boolean; readonly size: number };
+
+/** A map tile in world xz: minX, minZ, maxX, maxZ. */
+export type TileRect = [number, number, number, number];
+
+/** What TerrainLayerBuffer.tiles gives of a tile. */
+export type TerrainTileInfo = { readonly key: string; readonly min: Vector3; readonly max: Vector3; readonly rect: TileRect | null; readonly version: number; readonly flat: boolean };
+
+let nextVersion = 1;
 
 /** The free ranges of a buffer of `capacity` elements: first fit, neighbours merged. */
 class RangeAllocator {
@@ -127,6 +142,8 @@ export default class TerrainLayerBuffer {
   private usedVerts = 0;
   private usedIndices = 0;
   private ranges: Map<string, Range> = new Map();
+  /** The tiles added with flat (see addTile): their layers are flat, only GroundAtlas can draw them. */
+  public readonly flatKeys = new Set<string>();
   // reused for the expanded vertices and the offset indices of a tile, and the zeros over a removed one's indices
   // (queue.writeBuffer copies the data right away)
   private vertexScratch = new Float32Array(0);
@@ -178,9 +195,10 @@ export default class TerrainLayerBuffer {
   /**
    * Add a tile under `key`: its positions (xyz, or with srcFloats 4 xyzw: the .w is kept, mapWorld's terrain has its
    * normal there) and its triangles, 3 indices into `positions` each. Without indices `positions` is a triangle soup.
-   * No-op if empty or already present.
+   * rect: the map tile in world xz, see tiles. flat: the layers of the tile are flat (see WorldTileResult.flatLayers), a
+   * flag of a ground tile for GroundAtlas. No-op if empty or already present.
    */
-  public addTile(key: string, positions: Float32Array, indices?: Uint32Array, srcFloats = SRC_FLOATS_PER_VERTEX): void {
+  public addTile(key: string, positions: Float32Array, indices?: Uint32Array, srcFloats = SRC_FLOATS_PER_VERTEX, rect: TileRect | null = null, flat = false): void {
     if (positions.length === 0 || this.ranges.has(key)) return;
     const nVerts = positions.length / srcFloats;
     const nIndices = indices ? indices.length : nVerts;
@@ -232,7 +250,8 @@ export default class TerrainLayerBuffer {
     }
     queue.writeBuffer(this.indexBuffer!, indexStart * BYTES_PER_INDEX, idx.buffer as ArrayBuffer, 0, nIndices * BYTES_PER_INDEX);
 
-    this.ranges.set(key, { start, count: nVerts, indexStart, indexCount: nIndices, min, max });
+    this.ranges.set(key, { key, start, count: nVerts, indexStart, indexCount: nIndices, min, max, rect, version: nextVersion++, flat });
+    if (flat) this.flatKeys.add(key);
     this.sortedDirty = true;
     this.usedVerts += nVerts;
     this.usedIndices += nIndices;
@@ -250,6 +269,7 @@ export default class TerrainLayerBuffer {
       const range = this.ranges.get(key);
       if (!range) continue;
       this.ranges.delete(key);
+      this.flatKeys.delete(key);
       this.sortedDirty = true;
       const zeros = this.zeros = TerrainLayerBuffer.atLeast(this.zeros, range.indexCount);
       this.renderer.device.queue.writeBuffer(this.indexBuffer!, range.indexStart * BYTES_PER_INDEX, zeros.buffer as ArrayBuffer, 0, range.indexCount * BYTES_PER_INDEX);
@@ -267,6 +287,7 @@ export default class TerrainLayerBuffer {
     // The old indices are past the end of the draw. First fit fills from the start, so a hole (which the draw covers) is
     // only ever made by removeTiles, which zeroes it.
     this.ranges.clear();
+    this.flatKeys.clear();
     this.sortedDirty = true;
     this.vertices.reset();
     this.indices.reset();
@@ -285,8 +306,10 @@ export default class TerrainLayerBuffer {
    * Draw the tiles whose bounds are in the frustum: a draw per run of them that is contiguous in the index buffer, the
    * single draw of draw() when all are in it.
    */
-  public drawVisible(material: VertexFragmentShader, frustum: Frustum): void {
+  // frustum null: all of them. skip: tiles left out (their ground is drawn from GroundAtlas instead, see MapGeometry)
+  public drawVisible(material: VertexFragmentShader, frustum: Frustum | null, skip: TileSet | null = null): void {
     if (this.usedIndices === 0 || !this.mesh || !this.indirectBuffer) return;
+    if (skip && skip.size === 0) skip = null;
     const sorted = this.getSortedRanges();
     // the runs: firstIndex, indexCount, appended to args
     let runs = 0, visible = 0;
@@ -294,7 +317,8 @@ export default class TerrainLayerBuffer {
     const args = this.reserveVisibleArgs(sorted.length);
     const base = this.visibleArgsUsed * 5;
     for (const range of sorted) {
-      if (!frustum.boxInFrustum(range.min, range.max)) continue;
+      if (skip && skip.has(range.key)) continue;
+      if (frustum && !frustum.boxInFrustum(range.min, range.max)) continue;
       visible++;
       if (range.indexStart === runEnd) {
         runEnd += range.indexCount;
@@ -316,6 +340,42 @@ export default class TerrainLayerBuffer {
       this.renderer.drawIndirect(this.mesh, material, buffer, (this.visibleArgsUsed + i) * INDIRECT_BYTES);
     }
     this.visibleArgsUsed += runs;
+  }
+
+  /**
+   * A draw per tile of keys that is here (and in the frustum, when one is given), each after setup(key) has set the
+   * uniforms of material for it. Returns the number of draws.
+   */
+  public drawTiles(material: VertexFragmentShader, keys: Iterable<string>, frustum: Frustum | null, setup: (key: string) => void): number {
+    if (this.usedIndices === 0 || !this.mesh) return 0;
+    const ranges: Range[] = [];
+    for (const key of keys) {
+      const range = this.ranges.get(key);
+      if (!range || (frustum && !frustum.boxInFrustum(range.min, range.max))) continue;
+      ranges.push(range);
+    }
+    if (ranges.length === 0) return 0;
+    const args = this.reserveVisibleArgs(ranges.length);
+    const base = this.visibleArgsUsed * 5;
+    ranges.forEach((range, i) => this.setArgs(args, base + i * 5, range.indexStart, range.indexStart + range.indexCount));
+    const buffer = this.visibleArgsBuffer!;
+    this.renderer.device.queue.writeBuffer(buffer, base * 4, args.buffer as ArrayBuffer, base * 4, ranges.length * INDIRECT_BYTES);
+    ranges.forEach((range, i) => {
+      setup(range.key);
+      this.renderer.drawIndirect(this.mesh!, material, buffer, (this.visibleArgsUsed + i) * INDIRECT_BYTES);
+    });
+    this.visibleArgsUsed += ranges.length;
+    return ranges.length;
+  }
+
+  /** The tiles here, see TerrainTileInfo. */
+  public tiles(): IterableIterator<TerrainTileInfo> {
+    return this.ranges.values();
+  }
+
+  /** The version of a tile (see Range), 0 when it isn't here. */
+  public tileVersion(key: string): number {
+    return this.ranges.get(key)?.version ?? 0;
   }
 
   private setArgs(args: Uint32Array, offset: number, start: number, end: number): void {
@@ -371,6 +431,7 @@ export default class TerrainLayerBuffer {
     this.indexBuffer = null;
     this.indirectBuffer = null;
     this.ranges.clear();
+    this.flatKeys.clear();
     this.vertices = new RangeAllocator(0);
     this.indices = new RangeAllocator(0);
     this.usedVerts = 0;

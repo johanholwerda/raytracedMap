@@ -50,7 +50,18 @@ export type WorldTileStreamerTargets = {
   roads?: RoadTileSink;
   /** Gets the ground meshes of the terrain tiles with heights (see setElevation). */
   ground?: TerrainLayerBuffer;
+  /**
+   * Whether the far tiles (FLAT_LEVEL) may get their layers flat, for GroundAtlas to bake (see buildWorldTile
+   * flatLayers): only while the atlas is on. Asked every frame, a change builds those tiles again.
+   */
+  flatLayers?: () => boolean;
 };
+
+// the level of detail of the ground (see WorldTileStreamer.terrainLevel) from which a tile gets its layers flat
+const FLAT_LEVEL = TERRAIN_LOD_MAX;
+// added to the level in terrainLevels, terrainWanted and QueuedTile.terrainLevel when the layers are flat: a tile then
+// is built again when that changes, like for another level. Draped is finer: asked for before flat (see streamTiles)
+const FLAT = 100;
 
 /** The camera the tiles are streamed around: a MapCamera, or a PreviewCamera before there is one. */
 export type StreamCamera = Camera & { pivot: Transform; distance: number };
@@ -80,7 +91,8 @@ export interface RoadTileSink {
 }
 
 /** margin: asked for ahead of the view, not in it (see PREFETCH_MARGIN): not a tile the view waits for. */
-// terrainLevel: of the ground, see WorldTileStreamer.terrainLevel. relevel: the tile has its ground, at another level
+// terrainLevel: of the ground, see WorldTileStreamer.terrainLevel, + FLAT for flat layers. relevel: the tile has its
+// ground, at another level
 type QueuedTile = {
   tile: TileCoord; key: string; terrain: boolean; city: boolean; margin: boolean; terrainLevel: number; relevel: boolean; timing?: TileTiming;
 };
@@ -188,13 +200,17 @@ export default class WorldTileStreamer {
   private cityScene?: CityScene;
   private roads?: RoadTileSink;
   private ground?: TerrainLayerBuffer;
+  // see WorldTileStreamerTargets.flatLayers. Before attach (prefetch): on, as the atlas is by default
+  private flatLayersOn: () => boolean = () => true;
+  private flatLayers = true;
   private heightField?: TerrainHeightField;
   // the heights of the ground, null: the flat ground at 0. See setElevation
   private elevation: ElevationClient | null = null;
 
   // --- tile state ---
   private loadedTerrainTiles: Set<string> = new Set();
-  // the level of detail of the ground of the loaded tiles (see terrainLevel), and the one each tile in view wants
+  // the level of detail of the ground of the loaded tiles (see terrainLevel), and the one each tile in view wants. + FLAT
+  // when the layers are flat
   private terrainLevels: Map<string, number> = new Map();
   private terrainWanted: Map<string, number> = new Map();
   // streamTiles left out tiles that want a coarser ground (see there): it runs again once the streamer is idle
@@ -307,6 +323,7 @@ export default class WorldTileStreamer {
     this.cityScene = targets.cityScene;
     this.roads = targets.roads;
     this.ground = targets.ground;
+    if (targets.flatLayers) this.flatLayersOn = targets.flatLayers;
   }
 
   /**
@@ -501,6 +518,12 @@ export default class WorldTileStreamer {
 
   public update(_dt: number): void {
     if (this.timings) this.frameStart = jobClock();
+    const flat = this.flatLayersOn();
+    if (flat !== this.flatLayers) {
+      // the far tiles are built again, with their layers draped or flat
+      this.flatLayers = flat;
+      this.needsRestream = true;
+    }
     const pivotPos = this.camera.pivot.position;
     const euler = this.camera.euler;
     const moveDist = Vector3.distance(pivotPos, this.lastStreamPos);
@@ -709,8 +732,10 @@ export default class WorldTileStreamer {
         if (cityOn && ring <= cityRadius + keep && kept) this.cityDesired.add(key);
 
         // the ground at the level of detail its distance wants (see terrainLevel): missing, or built again at it
+        // + FLAT for flat layers (the farthest level, while the atlas is on): finer than draped at the same level
         const loadedLevel = this.terrainLevels.get(key);
-        const terrainLevel = terrainOn && inView ? this.terrainLevel(distance, eyeHeight, tileSize, loadedLevel) : 0;
+        const level = terrainOn && inView ? this.terrainLevel(distance, eyeHeight, tileSize, loadedLevel === undefined ? undefined : loadedLevel % FLAT) : 0;
+        const terrainLevel = level + (this.flatLayers && level >= FLAT_LEVEL ? FLAT : 0);
         if (terrainOn && inView) this.terrainWanted.set(key, terrainLevel);
         const missingTerrain = terrainOn && inView && !this.loadedTerrainTiles.has(key);
         const relevel = loadedLevel !== undefined && terrainOn && inView && loadedLevel !== terrainLevel;
@@ -820,7 +845,7 @@ export default class WorldTileStreamer {
     const url = this.tiles.tileUrl(tile);
     const job = this.pool.start({
       url, tile, bounds: this.projection.bounds, wantTerrain: entry.terrain, wantBuildings: entry.city, wantTrees: this.treesEnabled,
-      elevation: this.elevation !== null, margin: entry.margin, terrainLevel: entry.terrainLevel,
+      elevation: this.elevation !== null, margin: entry.margin, terrainLevel: entry.terrainLevel % FLAT, flatLayers: entry.terrainLevel >= FLAT,
     });
     this.inFlight.set(key, { terrain: entry.terrain, city: entry.city, job: job.id, entry });
     // not after a clear, and not when the job was cancelled (the tile may be asked for again by then, as another job)
@@ -888,7 +913,9 @@ export default class WorldTileStreamer {
         }
       }
       if (result?.ground && this.ground) {
-        this.ground.addTile(key, result.ground.vertices, result.ground.indices, result.ground.floats);
+        // with the rect of the tile: GroundAtlas bakes the layers of a far tile into it, a tile with flat layers always
+        this.ground.addTile(key, result.ground.vertices, result.ground.indices, result.ground.floats, this.tileRect(entry.tile.x, entry.tile.y),
+          result.flatLayers === true);
         this.groundChanged = true;
         bytes += result.ground.vertices.byteLength + result.ground.indices.byteLength;
       }

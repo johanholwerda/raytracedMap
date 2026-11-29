@@ -272,6 +272,12 @@ export default class MapRenderer {
       this.dirty = true;
     } });
     this.applyViewDistanceMax();
+    // the layers of the far tiles are drawn from a texture where its texels are at most this many pixels on screen, see
+    // MapGeometry.atlasTexelPixels. 0: off
+    pgShading.addParamFloat('groundAtlas', this.geometry.atlasTexelPixels, 0, 4, { callback: (v) => {
+      this.geometry.atlasTexelPixels = v;
+      this.dirty = true;
+    } });
     this.contrast = pgShading.addParamFloat('contrast', .2, 0, 1, params);
     this.toneMap = pgShading.addParamBool('toneMap', true, { callback: (v) => {
       this.setToneMap(v);
@@ -420,7 +426,8 @@ export default class MapRenderer {
     let shadowsSettled = true;
     // the ground casts shadows too, with elevation (without it the flat ground is at 0, what an empty texel means)
     const ground = this.geometry.elevation ? this.geometry.groundBuffer : null;
-    if (frame.groundChanged) this.sun.terrainSun.setDirty();
+    // and the materials of a tile with flat layers come from the ground atlas, baked after its ground came
+    if (this.geometry.consumeFlatAtlasChanged() || frame.groundChanged) this.sun.terrainSun.setDirty();
     // only the shadowMap mode and the debug views of the shadow map need it
     const mode = this.drawMode.value as DrawMode;
     const shadowMapNeeded = this.shadowMode === ShadowMode.ShadowMap || mode === DrawMode.ShadowMap || mode === DrawMode.ShadowMapCascades;
@@ -552,6 +559,8 @@ export default class MapRenderer {
     // The gBuffer with the camera of this frame: the shading, the lightmap, the SSAO and the TAA read it.
     this.geometry.resetStats();
     if (newJitter) {
+      // the far tiles into the ground atlas, before the pass
+      this.geometry.prepareGBuffer(camera, blur, this.gBuffer.target.height);
       this.gBuffer.render(camera, metersToNorm, () => this.geometry.drawGBuffer(camera, city, frame.selectedID));
     }
     if (plan.lightmapUpdating && newJitter) {
@@ -585,8 +594,12 @@ export default class MapRenderer {
     }
 
     if (this.showGeometryView) {
-      if (this.drawMode.value === DrawMode.Triangles) this.geometry.drawTriangles(camera, city);
-      else this.geometry.drawOverdraw(camera, city);
+      if (this.drawMode.value === DrawMode.Triangles) {
+        this.geometry.prepareGBuffer(camera, blur, this.renderer.canvas.height);
+        this.geometry.drawTriangles(camera, city);
+      } else {
+        this.geometry.drawOverdraw(camera, city);
+      }
     } else if (renderMap) {
       lightmap.setResolveUniforms(camera, blur, metersToNorm, this.taa.enabled.value);
       this.water.draw(plan.water, camera, this.gBuffer, metersToNorm, this.taa.enabled.value && plan.isStatic, lightmap.readable);

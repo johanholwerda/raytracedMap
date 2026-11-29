@@ -196,6 +196,7 @@ export default class MapWorld {
       cityScene: view.skyLightmap.cityScene,
       roads: view.traffic,
       ground: view.geometry.groundBuffer,
+      flatLayers: () => view.geometry.flatLayersWanted,
     });
 
     const { urlCamera, city, time } = await tilesStarted;

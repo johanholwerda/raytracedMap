@@ -91,13 +91,16 @@ export default class MapGBuffer {
   /**
    * A material that draws into the gBuffer. walls: the buildings, with the lightmap attribute and the selection
    * highlight. cullMode: 'back' for closed meshes, 'none' for the ground quad, whose winding doesn't matter. snowy: the
-   * snow lies on it (the define SNOW of mapGBuffer.wgsl, its uniforms set by MapGeometry.setSnow)
+   * snow lies on it (the define SNOW of mapGBuffer.wgsl, its uniforms set by MapGeometry.setSnow). groundAtlas: the
+   * ground of the far tiles, with the materials of their layers from GroundAtlas (the define GROUND_ATLAS, with SNOW),
+   * sharing the palette entry of the material `like` (the ground) instead of a new one
    */
-  public createMaterial(baseColor: Vector3, walls: boolean, cullMode: GPUCullMode = 'back', snowy = false): VertexFragmentShader {
-    const index = this.addPaletteColors([[baseColor.x, baseColor.y, baseColor.z]]);
+  public createMaterial(baseColor: Vector3, walls: boolean, cullMode: GPUCullMode = 'back', snowy = false, groundAtlas: { like: VertexFragmentShader } | null = null): VertexFragmentShader {
+    const index = groundAtlas ? this.materialIndex(groundAtlas.like) : this.addPaletteColors([[baseColor.x, baseColor.y, baseColor.z]]);
+    snowy ||= groundAtlas !== null;
     const material = new VertexFragmentShader(this.renderer, 'mapGBuffer', shader, {
       includes: snowy ? [cityLightmapSurface, packing, terrainNormal, snow] : [cityLightmapSurface, packing, terrainNormal],
-      defines: walls ? { WALLS: true } : snowy ? { SNOW: true } : {},
+      defines: walls ? { WALLS: true } : groundAtlas ? { SNOW: true, GROUND_ATLAS: true } : snowy ? { SNOW: true } : {},
       // the scene is drawn every frame, so it can be missing for the frames that its pipeline compiles in
       asyncPipeline: true,
     });
