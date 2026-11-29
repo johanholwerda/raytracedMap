@@ -70,9 +70,12 @@ export default class MapManager {
   // the gBuffer 0.60 -> 0.36 ms per frame (no trees: 0.22), the image differs 0.2 / 255 on average, at the horizon:
   // their shadows and the sky visibility of the lightmap keep them
   private treeCullPixels!: ParamFloat;
-  // the buildings lower than this many meters are left out of the gBuffer in the tiles whose ground is in the ground
-  // atlas: the largest of LOW_BUILDING_HEIGHTS up to it, 0 = none. See WorldTileStreamer.cullTrees
+  // the buildings lower than this many meters are flat in the tiles whose ground is in the ground atlas: their roofs
+  // baked into it, left out of the gBuffer. The largest of LOW_BUILDING_HEIGHTS up to it, 0 = none. See
+  // CityMeshes.lowStarts. Amsterdam at 1.7 km, leaving them out: mapGBuffer 4K 0.365 -> 0.303 ms, Galaxy S23 1.46 ->
+  // 0.875 at 20 m, little more above it (most buildings there are 10 to 20 m)
   private flatBuildings!: ParamFloat;
+  private readonly lowStarts: number[] = [];
 
   constructor(private hooks: MapManagerHooks) {}
 
@@ -177,7 +180,7 @@ export default class MapManager {
     } });
     this.tileStreamer.setTreesEnabled(trees.value);
     this.treeCullPixels = layersGroup.addParamFloat('treeCullPixels', 3, 0, 8, { callback: () => this.hooks.onRedraw() });
-    this.flatBuildings = layersGroup.addParamFloat('flatBuildings', 0, 0, 40, { callback: () => this.hooks.onRedraw() });
+    this.flatBuildings = layersGroup.addParamFloat('flatBuildings', 20, 0, 40, { callback: () => this.hooks.onRedraw() });
     // the heights of the ground (ElevationService), off: the flat ground at 0. The tiles load again
     this.elevationParam = layersGroup.addParamBool('elevation', true, { callback: () => this.hooks.onElevationChanged() });
   }
@@ -196,7 +199,16 @@ export default class MapManager {
   public get visibleCity(): CityMeshes | null {
     if (!this.buildingsEnabled) return null;
     const s = this.tileStreamer;
-    return { meshes: s.cityMeshes, slots: s.cityMeshSlots, tiles: s.cityMeshTiles, quantization: s.cityMeshQuantization, indexCounts: s.cityMeshIndexCounts };
+    // see flatBuildings: the low buildings from the start of the ones under that height (none: from the trees on)
+    let height = -1;
+    LOW_BUILDING_HEIGHTS.forEach((h, i) => { if (h <= (this.flatBuildings?.value ?? 0)) height = i; });
+    const lowStarts = this.lowStarts;
+    lowStarts.length = s.cityMeshes.length;
+    for (let i = 0; i < lowStarts.length; i++) lowStarts[i] = s.cityMeshLowStarts[i][height] ?? s.cityMeshTreeStarts[i];
+    return {
+      meshes: s.cityMeshes, slots: s.cityMeshSlots, tiles: s.cityMeshTiles, quantization: s.cityMeshQuantization, indexCounts: s.cityMeshIndexCounts,
+      keys: s.cityMeshKeys, lowStarts, treeStarts: s.cityMeshTreeStarts,
+    };
   }
 
   /** Bounds centered on the camera pivot, keeping the current span. */
@@ -289,13 +301,10 @@ export default class MapManager {
    * The trees too small to see are left out of the gBuffer (not out of the shadow map: there they cost next to nothing,
    * and a change of the cut would draw all cascades again).
    */
-  // atlasTiles: the tiles whose ground is in the ground atlas, see flatBuildings
-  public cullTrees(camera: MapCamera, canvasHeight: number, atlasTiles?: ReadonlyMap<string, unknown>): void {
+  public cullTrees(camera: MapCamera, canvasHeight: number): void {
     // the pixels per radian at the center of the screen
     const pixelsPerRadian = canvasHeight / (2 * Math.tan(camera.projection.FOV * 0.5));
-    let height = -1;
-    LOW_BUILDING_HEIGHTS.forEach((h, i) => { if (h <= this.flatBuildings.value) height = i; });
-    this.tileStreamer.cullTrees(camera.worldPosition, pixelsPerRadian, this.treeCullPixels.value, atlasTiles && { tiles: atlasTiles, height });
+    this.tileStreamer.cullTrees(camera.worldPosition, pixelsPerRadian, this.treeCullPixels.value);
   }
 
   /** After a frame is drawn. */

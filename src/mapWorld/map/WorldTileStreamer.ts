@@ -233,11 +233,11 @@ export default class WorldTileStreamer {
   // per mesh the indices to draw: without its trees when they are too small on the screen, see cullTrees
   public cityMeshIndexCounts: number[] = [];
   // per mesh where its trees start in the indices and their size, see WorldBuildingResult.treeIndexStart
-  private cityMeshTreeStarts: number[] = [];
+  public cityMeshTreeStarts: number[] = [];
   private cityMeshTreeSizes: number[] = [];
   // per mesh its tile key and where its low buildings start, see WorldBuildingResult.lowIndexStarts
-  private cityMeshKeys: string[] = [];
-  private cityMeshLowStarts: number[][] = [];
+  public cityMeshKeys: string[] = [];
+  public cityMeshLowStarts: number[][] = [];
   // the meshes whose trees cullTrees left out
   public culledTreeMeshes = 0;
   // The mesh data of the last finalized city tile with walls: the wallAtlas drawMode, see WallAtlasView, which makes a
@@ -1045,10 +1045,9 @@ export default class WorldTileStreamer {
    * Leaves out the trees of the meshes where the largest of them is under minPixels on the screen at the nearest point
    * of the mesh bounds (the trees are the last indices of a mesh, see WorldBuildingResult.treeIndexStart): sets
    * cityMeshIndexCounts. eye: the camera position, pixelsPerRadian: the screen height over the vertical field of view
-   * (its tangent). minPixels 0: all trees. flat: the tiles (by key) whose buildings under LOW_BUILDING_HEIGHTS[flat.height]
-   * are left out too (and their trees), see WorldBuildingResult.lowIndexStarts
+   * (its tangent). minPixels 0: all trees.
    */
-  public cullTrees(eye: Vector3, pixelsPerRadian: number, minPixels: number, flat?: { tiles: ReadonlyMap<string, unknown>; height: number }): void {
+  public cullTrees(eye: Vector3, pixelsPerRadian: number, minPixels: number): void {
     let culled = 0;
     for (let i = 0; i < this.cityMeshes.length; i++) {
       const mesh = this.cityMeshes[i];
@@ -1065,8 +1064,6 @@ export default class WorldTileStreamer {
           culled++;
         }
       }
-      const low = flat && flat.height >= 0 && flat.tiles.has(this.cityMeshKeys[i]) ? this.cityMeshLowStarts[i][flat.height] : undefined;
-      if (low !== undefined) count = Math.min(count, low);
       this.cityMeshIndexCounts[i] = count;
     }
     this.culledTreeMeshes = culled;

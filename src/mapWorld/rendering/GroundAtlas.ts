@@ -8,6 +8,8 @@ import type Matrix4x4 from 'webGPU-framework/renderer/math/Matrix4x4';
 import type Frustum from 'webGPU-framework/utils/camera/Frustum';
 import shader from './shaders/groundAtlasBake.wgsl?raw';
 import type TerrainLayerBuffer from './TerrainLayerBuffer';
+import type Mesh from 'webGPU-framework/renderer/mesh/Mesh';
+import { setMeshQuantization } from './meshQuantization';
 import type { TileRect } from './TerrainLayerBuffer';
 
 /** A slot of the atlas: its corner and size in texels. */
@@ -32,8 +34,14 @@ export type AtlasView = {
   blur: { slope: number; max: number };
 };
 
+/**
+ * The low buildings of a tile, baked into its slot as their roofs: the indices from first (count of them) of its city
+ * mesh, see WorldBuildingResult.lowIndexStarts. quantization and index: the decoding of the mesh, see setMeshQuantization.
+ */
+export type AtlasRoofs = { mesh: Mesh; quantization: number[]; index: number; first: number; count: number };
+
 /** A tile in the atlas: its slot, its rect in world xz, and what it was baked from (see GroundAtlas.update). */
-type Entry = { slot: AtlasSlot; rect: TileRect; version: number; layers: number };
+type Entry = { slot: AtlasSlot; rect: TileRect; version: number; layers: number; roofs: AtlasRoofs | null };
 
 /**
  * The ground layers of the far tiles baked into one r8uint texture, from above: per texel the material of the top layer
@@ -63,6 +71,8 @@ export default class GroundAtlas {
   private readonly clearColor = new Color(0, 0, 0, 0);
   // per layer (parallel to the layers of update) the material that bakes it
   private readonly bakeMaterials: VertexFragmentShader[];
+  // bakes the roofs of the low buildings (AtlasRoofs)
+  private readonly roofMaterial: VertexFragmentShader;
   private readonly rect = new Vector4();
   // the tiles in view that can be in the atlas, by update
   private readonly candidates: { key: string; distance: number; rect: TileRect; tier: number }[] = [];
@@ -71,8 +81,11 @@ export default class GroundAtlas {
   // the tiles baked in the last update, for the stats
   public baked = 0;
 
-  /** layerMaterials: per ground layer, bottom first, the palette index of its gBuffer material. */
-  constructor(private renderer: Renderer, layerMaterials: number[]) {
+  /**
+   * layerMaterials: per ground layer, bottom first, the palette index of its gBuffer material. roofMaterial: that of the
+   * buildings.
+   */
+  constructor(private renderer: Renderer, layerMaterials: number[], roofMaterial: number) {
     this.texture = new RenderTexture(renderer, ATLAS_SIZE, ATLAS_SIZE, { formats: ['r8uint'], depth: false, sampleCount: 1 });
     let y = 0;
     this.free = TIERS.map(({ size, count }, tier) => {
@@ -91,6 +104,14 @@ export default class GroundAtlas {
       m.setFloat('material', index + 1);
       return m;
     });
+    this.roofMaterial = new VertexFragmentShader(renderer, 'groundAtlasRoofs', shader, { defines: { QUANTIZED: true } });
+    this.roofMaterial.cullMode = 'none';
+    this.roofMaterial.setFloat('material', roofMaterial + 1);
+  }
+
+  /** The roofs baked into the slot of a tile, null when it has none (or no slot). */
+  public roofsOf(key: string): AtlasRoofs | null {
+    return this.entries.get(key)?.roofs ?? null;
   }
 
   /**
@@ -99,7 +120,9 @@ export default class GroundAtlas {
    * enough for any more, and the ones that are gone, leave the atlas. layers: per layer (bottom first), whether it is on,
    * and its buffer. Returns whether the atlas or its tiles changed.
    */
-  public update(view: AtlasView, ground: TerrainLayerBuffer, layers: { enabled: boolean; buffer: TerrainLayerBuffer }[]): boolean {
+  // roofs: per tile (by key) its low buildings to bake, see AtlasRoofs
+  public update(view: AtlasView, ground: TerrainLayerBuffer, layers: { enabled: boolean; buffer: TerrainLayerBuffer }[],
+    roofs: (key: string) => AtlasRoofs | null = () => null): boolean {
     const { eye, frustum, blur } = view;
     const candidates = this.candidates, inView = this.inView;
     candidates.length = 0;
@@ -162,7 +185,7 @@ export default class GroundAtlas {
         const slot = this.takeSlot(tier, entry ? current : TIERS.length);
         if (slot) {
           if (entry) this.release(key, entry);
-          entry = { slot, rect, version: 0, layers: -1 };
+          entry = { slot, rect, version: 0, layers: -1, roofs: null };
           this.entries.set(key, entry);
           changed = true;
         }
@@ -170,9 +193,12 @@ export default class GroundAtlas {
       if (!entry) continue;
       entry.rect = rect;
       const version = ground.tileVersion(key);
-      if (entry.version !== version || entry.layers !== layerMask) {
+      const r = roofs(key), had = entry.roofs;
+      const sameRoofs = r && had ? r.mesh === had.mesh && r.first === had.first && r.count === had.count : r === had;
+      if (entry.version !== version || entry.layers !== layerMask || !sameRoofs) {
         entry.version = version;
         entry.layers = layerMask;
+        entry.roofs = r;
         bake.push({ key, entry });
       }
     }
@@ -200,6 +226,13 @@ export default class GroundAtlas {
         material.setVector4('rect', rect);
         layer.buffer.drawTiles(material, [key], null, () => {});
       });
+      // the roofs over the layers
+      const roofs = entry.roofs;
+      if (roofs && roofs.count > 0) {
+        this.roofMaterial.setVector4('rect', rect);
+        setMeshQuantization(this.roofMaterial, roofs.quantization, roofs.index);
+        renderer.draw(roofs.mesh, this.roofMaterial, { firstIndex: roofs.first, indexCount: roofs.count });
+      }
       renderer.endPasses();
       renderer.start().copyTextureToTexture(
         { texture: this.scratch.gpuTexture }, { texture: this.texture.gpuTexture, origin: [x, y, 0] }, [size, size, 1],

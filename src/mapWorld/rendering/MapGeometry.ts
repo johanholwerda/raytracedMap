@@ -18,7 +18,7 @@ import toneMap from 'webGPU-framework/shaders/toneMap.wgsl?raw';
 import skyAtmosphere from './sky/skyAtmosphere.wgsl?raw';
 import { LayerRuntime } from './layerDefs';
 import TerrainLayerBuffer from './TerrainLayerBuffer';
-import GroundAtlas from './GroundAtlas';
+import GroundAtlas, { type AtlasRoofs } from './GroundAtlas';
 import BoundingBoxViewer, { BBoxEntry } from '../debug/BoundingBoxViewer';
 import MapProjection from '../map/MapProjection';
 import GroundQuad from './GroundQuad';
@@ -39,10 +39,18 @@ const SNOW_MATERIAL_LAYER = 'glacier';
 /** The building meshes to draw, with their picking slots (parallel), see WorldTileStreamer. */
 // tiles: per mesh the map tile of its wall atlas, x and y after each other (the uniform wallTile of the gBuffer).
 // quantization: per mesh the decoding of its unorm16 vertices, see setMeshQuantization
-// indexCounts: per mesh the indices to draw, without its trees when they are too small, see WorldTileStreamer.cullTrees
-export type CityMeshes = { meshes: Mesh[]; slots: number[]; tiles: number[]; quantization: number[]; indexCounts: number[] };
+// indexCounts: per mesh the indices to draw, without its trees when they are too small, see WorldTileStreamer.cullTrees.
+// keys: per mesh its tile. lowStarts and treeStarts: per mesh where its low buildings (see MapManager.flatBuildings) and
+// its trees start in the indices, the low ones run to the trees, see WorldBuildingResult.lowIndexStarts
+export type CityMeshes = {
+  meshes: Mesh[]; slots: number[]; tiles: number[]; quantization: number[]; indexCounts: number[];
+  keys: string[]; lowStarts: number[]; treeStarts: number[];
+};
 
 export type DrawStats = { meshCount: number; vertexCount: number; culledCount: number };
+
+// see MapGeometry.drawAtlasFirst
+type AtlasGround = { atlas: GroundAtlas['entries'] | null; takesAtlas: boolean };
 
 /**
  * The geometry of the map and how it is drawn: the ground layers (one packed buffer + gBuffer material each), the
@@ -68,6 +76,8 @@ export default class MapGeometry {
   // the ground of the tiles in the groundAtlas
   private groundAtlasMaterial: VertexFragmentShader;
   private readonly atlasScratch = new Vector2();
+  // per tile key the index of its city mesh, by prepareGBuffer
+  private readonly meshOfTile = new Map<string, number>();
   private frustum: Frustum = new Frustum();
   private groundQuad: GroundQuad;
   // The gBuffer materials of the ground quad and the buildings, the layers have theirs in LayerRuntime.material.
@@ -114,7 +124,7 @@ export default class MapGeometry {
         enabled: null as unknown as ParamBool,
       });
     }
-    this.groundAtlas = new GroundAtlas(renderer, this.layers.map(layer => gBuffer.materialIndex(layer.material)));
+    this.groundAtlas = new GroundAtlas(renderer, this.layers.map(layer => gBuffer.materialIndex(layer.material)), gBuffer.materialIndex(this.cityGBufferMaterial));
     this.groundAtlasMaterial = gBuffer.createMaterial(new Vector3(.5, .5, .5), false, 'none', true, { like: this.groundGBufferMaterial });
     this.groundAtlasMaterial.setTexture('groundAtlas', this.groundAtlas.texture);
     let snowyMaterials = 0;
@@ -292,26 +302,32 @@ export default class MapGeometry {
    * materials.
    */
   public drawGBuffer(camera: MapCamera, city: CityMeshes | null, selectedID: number): void {
-    if (city) this.drawBuildings(camera, city, selectedID, this.cityGBufferMaterial, true);
-    this.drawGround(camera, this.layers.map(layer => layer.material), this.groundGBufferMaterial, this.groundAtlasMaterial);
+    // the ground of the tiles in the atlas first: when it is drawn, their low buildings are roofs in it
+    const atlas = this.drawAtlasFirst(this.groundGBufferMaterial, this.groundAtlasMaterial);
+    if (city) this.drawBuildings(camera, city, selectedID, this.cityGBufferMaterial, true, atlas.takesAtlas && atlas.atlas !== null);
+    this.drawGround(camera, this.layers.map(layer => layer.material), this.groundGBufferMaterial, this.groundAtlasMaterial, atlas);
   }
 
   /**
    * Before the gBuffer pass (drawGBuffer, drawTriangles): the far tiles into the groundAtlas, see atlasDistance. In passes
-   * of its own. Returns whether what the gBuffer draws changed.
+   * of its own, with the roofs of their low buildings (CityMeshes.lowStarts). Returns whether what the gBuffer draws changed.
    */
-  // blur: of the tilt-shift, see AtlasView. height: of the gBuffer, in pixels
-  public prepareGBuffer(camera: MapCamera, blur: { slope: number; max: number }, height: number): boolean {
+  // blur: of the tilt-shift, see AtlasView. height: of the gBuffer, in pixels. city: null while the buildings are hidden
+  public prepareGBuffer(camera: MapCamera, blur: { slope: number; max: number }, height: number, city: CityMeshes | null): boolean {
     const layers = this.layers.map(layer => ({ enabled: layer.enabled.value, buffer: layer.buffer }));
+    const meshOf = this.meshOfTile;
+    meshOf.clear();
+    city?.keys.forEach((key, i) => meshOf.set(key, i));
+    const roofs = (key: string): AtlasRoofs | null => {
+      const i = meshOf.get(key);
+      if (i === undefined || !city) return null;
+      const first = city.lowStarts[i];
+      return { mesh: city.meshes[i], quantization: city.quantization, index: i, first, count: city.treeStarts[i] - first };
+    };
     return this.groundAtlas.update({
       eye: camera.worldPosition, frustum: this.frustum, viewProjection: camera.viewProjection,
       pixelsPerUnit: height / (2 * Math.tan(camera.projection.FOV / 2)), texelPixels: this.elevation ? this.atlasTexelPixels : 0, blur,
-    }, this.groundBuffer, layers);
-  }
-
-  /** The tiles in the groundAtlas, by key (of the last prepareGBuffer). */
-  public get atlasTiles(): ReadonlyMap<string, unknown> {
-    return this.groundAtlas.entries;
+    }, this.groundBuffer, layers, roofs);
   }
 
   /** The tiles in the groundAtlas, and the ones baked into it in the last prepareGBuffer. */
@@ -336,16 +352,13 @@ export default class MapGeometry {
    * The layers top first (layerMaterials parallel to layers), the ground (quad or meshes) under them last. The tiles of
    * the layers and the ground meshes culled to the frustum, see TerrainLayerBuffer.drawVisible. atlasMaterial: the
    * layers of the tiles in the groundAtlas are left out, their ground drawn with it (GROUND_ATLAS of mapGBuffer.wgsl:
-   * per tile its uniforms), or with groundMaterial when it doesn't take them (the debug views)
+   * per tile its uniforms), or with groundMaterial when it doesn't take them (the debug views). drawn: what
+   * drawAtlasFirst drew already (the gBuffer), else it is drawn here
    */
   private drawGround(camera: MapCamera, layerMaterials: VertexFragmentShader[], groundMaterial: VertexFragmentShader,
-    atlasMaterial: VertexFragmentShader | null = null): void {
+    atlasMaterial: VertexFragmentShader | null = null, drawn?: AtlasGround): void {
     const stats = this.stats;
-    let atlas = this.elevation && atlasMaterial && this.groundAtlas.entries.size > 0 ? this.groundAtlas.entries : null;
-    const takesAtlas = atlas !== null && atlasMaterial !== groundMaterial;
-    // the ground of the tiles in the atlas first: its pipeline is made async (asyncPipeline), and until it is there its
-    // draws are dropped, so those tiles are drawn with their layers instead
-    if (takesAtlas && (this.drawAtlasGround(atlasMaterial!, atlas!) === 0 || !atlasMaterial!.pipeline)) atlas = null;
+    const { atlas, takesAtlas } = drawn ?? this.drawAtlasFirst(groundMaterial, atlasMaterial);
     for (let j = this.layers.length - 1; j >= 0; j--) {
       const layer = this.layers[j];
       if (!layer.enabled.value || layer.buffer.vertexCount === 0) continue;
@@ -365,6 +378,19 @@ export default class MapGeometry {
     stats.vertexCount += this.groundQuad.vertexCount;
   }
 
+  /**
+   * The ground of the tiles in the atlas, first (see drawGround). atlas: the tiles whose layers are left out, null when
+   * none: its pipeline is made async (asyncPipeline), and until it is there its draws are dropped, so those tiles are
+   * drawn with their layers instead. takesAtlas: atlasMaterial draws their ground (else groundMaterial does).
+   */
+  private drawAtlasFirst(groundMaterial: VertexFragmentShader, atlasMaterial: VertexFragmentShader | null): AtlasGround {
+    let atlas = this.elevation && atlasMaterial && this.groundAtlas.entries.size > 0 ? this.groundAtlas.entries : null;
+    const takesAtlas = atlas !== null && atlasMaterial !== groundMaterial;
+    // the pipeline only after the draw: it is the one of the target and vertex layout of the last draw
+    if (takesAtlas && (this.drawAtlasGround(atlasMaterial!, atlas!) === 0 || !atlasMaterial!.pipeline)) atlas = null;
+    return { atlas, takesAtlas };
+  }
+
   /** The ground meshes of the tiles in the groundAtlas, a draw each with its rect and slot. Returns the number of draws. */
   private drawAtlasGround(material: VertexFragmentShader, entries: GroundAtlas['entries']): number {
     const v = this.atlasScratch;
@@ -378,8 +404,9 @@ export default class MapGeometry {
   }
 
   /** The meshes in the frustum, sorted by the distance of their bounds to the eye. */
-  // wallTile: the material has the uniform wallTile (the gBuffer)
-  private drawBuildings(camera: MapCamera, city: CityMeshes, selectedID: number, material: VertexFragmentShader, wallTile = false): void {
+  // wallTile: the material has the uniform wallTile (the gBuffer). flat: the low buildings whose roofs are in the
+  // groundAtlas are left out (their trees drawn on their own)
+  private drawBuildings(camera: MapCamera, city: CityMeshes, selectedID: number, material: VertexFragmentShader, wallTile = false, flat = false): void {
     const stats = this.stats;
     material.setFloat('selectedID', selectedID);
     const highlight = selectedID >= 0;
@@ -409,7 +436,15 @@ export default class MapGeometry {
       setMeshQuantization(material, city.quantization, index);
       stats.meshCount++;
       stats.vertexCount += mesh.vertexCount;
-      this.renderer.draw(mesh, material, { indexCount: city.indexCounts[index] });
+      const count = city.indexCounts[index];
+      const roofs = flat ? this.groundAtlas.roofsOf(city.keys[index]) : null;
+      if (roofs && roofs.mesh === mesh && roofs.count > 0) {
+        this.renderer.draw(mesh, material, { indexCount: Math.min(count, roofs.first) });
+        const trees = roofs.first + roofs.count;
+        if (count > trees) this.renderer.draw(mesh, material, { firstIndex: trees, indexCount: count - trees });
+        continue;
+      }
+      this.renderer.draw(mesh, material, { indexCount: count });
     }
   }
 

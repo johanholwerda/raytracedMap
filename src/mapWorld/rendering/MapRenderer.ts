@@ -559,7 +559,7 @@ export default class MapRenderer {
     this.geometry.resetStats();
     if (newJitter) {
       // the far tiles into the ground atlas, before the pass
-      this.geometry.prepareGBuffer(camera, blur, this.gBuffer.target.height);
+      this.geometry.prepareGBuffer(camera, blur, this.gBuffer.target.height, city);
       this.gBuffer.render(camera, metersToNorm, () => this.geometry.drawGBuffer(camera, city, frame.selectedID));
     }
     if (plan.lightmapUpdating && newJitter) {
@@ -594,7 +594,7 @@ export default class MapRenderer {
 
     if (this.showGeometryView) {
       if (this.drawMode.value === DrawMode.Triangles) {
-        this.geometry.prepareGBuffer(camera, blur, this.renderer.canvas.height);
+        this.geometry.prepareGBuffer(camera, blur, this.renderer.canvas.height, city);
         this.geometry.drawTriangles(camera, city);
       } else {
         this.geometry.drawOverdraw(camera, city);
