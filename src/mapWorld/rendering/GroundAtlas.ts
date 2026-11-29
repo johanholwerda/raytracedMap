@@ -13,10 +13,18 @@ import type { TileRect } from './TerrainLayerBuffer';
 /** A slot of the atlas: its corner and size in texels. */
 export type AtlasSlot = { readonly x: number; readonly y: number; readonly size: number; readonly tier: number };
 
-// the size of the atlas, and its slots per tier, largest first: 8 of 1024 (2 rows), 16 of 512 (2 rows) and 64 of 256 (4
-// rows of 16). A tile that finds its tier full takes a smaller slot, so the 512s are the ones not to run short of
+// the size of the atlas, and its slots per tier, largest first, a row each but the last: 2 of 2048, 4 of 1024, 8 of 512,
+// 16 of 256 and 64 of 128 (2 rows of 32), together the whole texture. A tile that finds its tier full takes a smaller
+// slot. Against 8 of 1024, 16 of 512 and 64 of 256 (4K, RTX 3080): looking down from 1812 m the tiles in view need 1024
+// to 2048 texels, none were in the atlas, now all are: the gBuffer of Amsterdam, Berlin and Venice 0.29 -> 0.20, 0.32 ->
+// 0.22, 0.31 -> 0.24 ms. Tilted views gain a tile or 3 (Paris 0.44 -> 0.42 ms). A turn of the camera bakes more (the
+// tiers are smaller): 116 times instead of 70 in Hong Kong, at most 0.16 ms in a frame either way
 const ATLAS_SIZE = 4096;
-const TIERS = [{ size: 1024, count: 8 }, { size: 512, count: 16 }, { size: 256, count: 64 }];
+/** A tier of the atlas: its slot size and how many slots, see TIERS. */
+export type AtlasTier = { size: number; count: number };
+export const TIERS: AtlasTier[] = [
+  { size: 2048, count: 2 }, { size: 1024, count: 4 }, { size: 512, count: 8 }, { size: 256, count: 16 }, { size: 128, count: 64 },
+];
 // a tile keeps its tier until the texels it needs are this part past those of the tier: no bakes when it moves to and
 // fro over the threshold
 const TIER_HYSTERESIS = .15;
@@ -54,7 +62,7 @@ type Entry = { slot: AtlasSlot; rect: TileRect; version: number; layers: number;
  *
  * A tile whose layers are flat (the farthest ones, see buildWorldTile flatLayers) has nothing else to draw them: it
  * always has a slot, in view or not (it isn't taken for another tile), the finest one when no slot is fine enough, a
- * slot of 256 out of view. TerrainSunMap takes its materials from here too (MapGeometry.drawMaterialMap).
+ * slot of the smallest tier out of view. TerrainSunMap takes its materials from here too (MapGeometry.drawMaterialMap).
  */
 export default class GroundAtlas {
   public readonly texture: RenderTexture;
@@ -80,10 +88,10 @@ export default class GroundAtlas {
   public flatDataChanged = false;
 
   /** layerMaterials: per ground layer, bottom first, the palette index of its gBuffer material. */
-  constructor(private renderer: Renderer, layerMaterials: number[]) {
+  constructor(private renderer: Renderer, layerMaterials: number[], private readonly tiers: AtlasTier[] = TIERS) {
     this.texture = new RenderTexture(renderer, ATLAS_SIZE, ATLAS_SIZE, { formats: ['r8uint'], depth: false, sampleCount: 1 });
     let y = 0;
-    this.free = TIERS.map(({ size, count }, tier) => {
+    this.free = this.tiers.map(({ size, count }, tier) => {
       const slots: AtlasSlot[] = [];
       const perRow = ATLAS_SIZE / size;
       for (let i = 0; i < count; i++) slots.push({ x: (i % perRow) * size, y: y + Math.floor(i / perRow) * size, size, tier });
@@ -92,7 +100,7 @@ export default class GroundAtlas {
       return slots.reverse();
     });
     if (y > ATLAS_SIZE) throw new Error('GroundAtlas: the tiers don\'t fit');
-    this.scratch = new RenderTexture(renderer, TIERS[0].size, TIERS[0].size, { formats: ['r8uint'], depth: false, sampleCount: 1 });
+    this.scratch = new RenderTexture(renderer, this.tiers[0].size, this.tiers[0].size, { formats: ['r8uint'], depth: false, sampleCount: 1 });
     this.bakeMaterials = layerMaterials.map((index) => {
       const m = new VertexFragmentShader(renderer, 'groundAtlasBake', shader);
       m.cullMode = 'none';
@@ -122,8 +130,8 @@ export default class GroundAtlas {
       present.add(tile.key);
       const { min, max } = tile;
       if (!frustum.boxInFrustum(min, max)) {
-        // out of view: a flat tile keeps its slot or gets one of 256, the others aren't asked for
-        if (flat) candidates.push({ key: tile.key, distance: Infinity, rect, tier: this.entries.get(tile.key)?.slot.tier ?? TIERS.length - 1, flat });
+        // out of view: a flat tile keeps its slot or gets one of the smallest tier, the others aren't asked for
+        if (flat) candidates.push({ key: tile.key, distance: Infinity, rect, tier: this.entries.get(tile.key)?.slot.tier ?? this.tiers.length - 1, flat });
         continue;
       }
       inView.add(tile.key);
@@ -148,9 +156,9 @@ export default class GroundAtlas {
       const sigma = Math.min(blur.slope * ndcY, blur.max);
       // the texels the tile needs across: a texel at most texelPixels pixels on screen (more under the blur)
       const texels = (rect[2] - rect[0]) * view.pixelsPerUnit / (d * Math.max(view.texelPixels, 1) * Math.max(1, sigma));
-      let tier = GroundAtlas.tierFor(texels, this.entries.get(tile.key)?.slot.tier);
+      let tier = this.tierFor(texels, this.entries.get(tile.key)?.slot.tier);
       // no slot fine enough: a flat tile takes the finest
-      if (flat && tier === TIERS.length) tier = 0;
+      if (flat && tier === this.tiers.length) tier = 0;
       candidates.push({ key: tile.key, distance: d, rect, tier, flat });
     }
     candidates.sort((a, b) => a.distance - b.distance);
@@ -168,7 +176,7 @@ export default class GroundAtlas {
     const bake: { key: string; entry: Entry }[] = [];
     for (const { key, rect, tier, flat } of candidates) {
       let entry = this.entries.get(key);
-      const current = entry?.slot.tier ?? TIERS.length;
+      const current = entry?.slot.tier ?? this.tiers.length;
       if (current !== tier) {
         // a smaller tier than it has: its slot goes back first (none: it keeps its layers). Then a slot of its tier, or
         // of a smaller one when that is full, but not of the one it has or a smaller one (it keeps that)
@@ -176,9 +184,9 @@ export default class GroundAtlas {
           this.release(key, entry);
           entry = undefined;
         }
-        let slot = this.takeSlot(tier, entry ? current : TIERS.length);
+        let slot = this.takeSlot(tier, entry ? current : this.tiers.length);
         // a flat tile that found none of its tier or smaller: any
-        if (!slot && flat && !entry) slot = this.takeSlot(0, TIERS.length);
+        if (!slot && flat && !entry) slot = this.takeSlot(0, this.tiers.length);
         if (slot) {
           if (entry) this.release(key, entry);
           entry = { slot, rect, version: 0, layers: -1, flat };
@@ -234,13 +242,13 @@ export default class GroundAtlas {
   }
 
   /**
-   * The tier of a tile that needs this many texels across: the smallest slot that has them, TIERS.length when none has.
+   * The tier of a tile that needs this many texels across: the smallest slot that has them, the number of tiers when none has.
    * current: the tier it has, kept while the texels are within TIER_HYSTERESIS of what it would be.
    */
-  private static tierFor(texels: number, current?: number): number {
+  private tierFor(texels: number, current?: number): number {
     const at = (x: number) => {
-      for (let tier = TIERS.length - 1; tier >= 0; tier--) if (TIERS[tier].size >= x) return tier;
-      return TIERS.length;
+      for (let tier = this.tiers.length - 1; tier >= 0; tier--) if (this.tiers[tier].size >= x) return tier;
+      return this.tiers.length;
     };
     const tier = at(texels);
     if (current === undefined || current === tier) return tier;
