@@ -25,13 +25,13 @@ export const TERRAIN_LOD_MAX = 2;
  * How far the ground mesh of a tile may be off its heights (m, at any grid point), per level of detail: the tolerance
  * of TerrainGrid.simplify. The buildings and the trees stand on the mesh of level 0 at every level.
  */
-export const TERRAIN_TOLERANCE_M = [.5, 2, 6];
+export const TERRAIN_TOLERANCE_M = [1, 4, 16];
 
 /**
  * The tolerance (m) of the vertices of the edges of a tile, at every level, see simplify: the neighbours of an edge get
  * the same vertices from it whatever their levels.
  */
-export const TERRAIN_EDGE_TOLERANCE_M = .5;
+export const TERRAIN_EDGE_TOLERANCE_M = 1;
 
 /** Floats per vertex of a GridMesh and of buildMesh. */
 export const GRID_VERTEX_FLOATS = 4;
