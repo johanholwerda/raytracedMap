@@ -53,6 +53,8 @@ export default class WaterReflectionHalfRes {
     });
     this.material.depthWriteEnabled = false;
     this.material.depthCompare = 'always';
+    // the rays that pass over all the buildings end before the traversal, see clearsCity of skyVisibilityTrace.wgsl
+    this.material.setConstant('CITY_HEIGHT_GRID', true);
     this.dummyCityBuffer = renderer.createBuffer(16, GPUBufferUsage.STORAGE, false, 'dummyCityBuffer');
     this.material.setBuffer('cityBuffer', this.dummyCityBuffer);
     this.target = this.createTarget(this.targetColors);

@@ -24,6 +24,16 @@ const CITY_GRID_START = 4096u;
 const CITY_CHANGE_START = 6146u;
 //no node: a ray that can't hit anything, see getCityStart
 const CITY_NONE = 0xFFFFFFFFu;
+//the heights of the buildings (see CityScene.writeHeights): after the changes (CHANGES_MAX of 2 vec4s), 4 per vec4, and
+//their cells along each side of a cell of the grid
+const CITY_HEIGHT_START = 6178u;
+const CITY_HEIGHT_CELLS = 64u;
+//the cells clearsCity steps through at most before it leaves the ray to the traversal
+const CITY_HEIGHT_STEPS = 128;
+//how far past the edge of a cell the march steps into the next one, in cells: less than the boxes count larger there
+const CITY_HEIGHT_PAST = 1e-4;
+//the rays that go up and pass over all the buildings end before the traversal (clearsCity)
+override CITY_HEIGHT_GRID : bool = false;
 
 //the nodes, records and edges (see CityTraceBlock) are in cityBuffer: array<vec4<f32>>, which the including shader
 //declares at a binding of its own (updateSkyVisibilityLightmap.wgsl, deferredShading.wgsl)
@@ -126,6 +136,83 @@ fn hitsRecord(ro: vec3<f32>, rd: vec3<f32>, record: u32) -> bool {
 	return hitsBuilding(ro, rd, r0);
 }
 
+//where the ray q0 + dq * t (in cells of size, invDq: 1 / dq) leaves the cell, t of the whole ray
+fn getCityHeightExit(q0: vec2<f32>, invDq: vec2<f32>, cell: vec2<f32>, size: f32) -> f32 {
+	let edge = (cell + select(vec2(0.), vec2(1.), invDq > vec2(0.))) * size;
+	let t = (edge - q0) * invDq;
+	return min(t.x, t.y);
+}
+
+//Whether the ray from ro along rd goes up over all the buildings: it rises, so in each cell of the heights (see
+//CityScene.writeHeights) it is lowest where it enters it, and where that is above the highest box of the cell it can't
+//hit one there. It steps through the cells under it until it is above the highest building of the city or leaves the
+//grid (no box is outside of it), a cell of the grid at a time where that is all below it. False where it may hit one
+//(it is below the top of a cell) or after CITY_HEIGHT_STEPS: the traversal decides. Most rays of the water
+//reflections hit nothing, and walked about 10 nodes of the BVHs to find that out
+fn clearsCity(ro: vec3<f32>, rd: vec3<f32>) -> bool {
+	let h0 = cityBuffer[CITY_GRID_START];
+	let h1 = cityBuffer[CITY_GRID_START + 1u];
+	let dims = bitcast<vec2<u32>>(h1.xy);
+	if(rd.y <= 0. || dims.x == 0u || bitcast<u32>(h1.w) == 0u){
+		return false;
+	}
+	//where the ray is above the highest building
+	let tTop = (h1.z - ro.y) / rd.y;
+	let k = f32(CITY_HEIGHT_CELLS);
+	let cells = vec2<f32>(dims) * k;
+	//in cells of the heights, and per length of the ray: an axis it doesn't move along as a tiny step, which keeps the
+	//signs and puts its edges far away
+	let q0 = (ro.xz - h0.xy) * h0.zw * k;
+	var dq = rd.xz * h0.zw * k;
+	dq = select(dq, select(vec2(-1e-10), vec2(1e-10), dq >= vec2(0.)), abs(dq) < vec2(1e-10));
+	let invDq = 1. / dq;
+	//the part of the ray over the grid
+	let ta = -q0 * invDq;
+	let tb = (cells - q0) * invDq;
+	let tNear = min(ta, tb);
+	let tFar = max(ta, tb);
+	var t = max(max(tNear.x, tNear.y), 0.);
+	let tEnd = min(min(tFar.x, tFar.y), tTop);
+	let past = CITY_HEIGHT_PAST / max(abs(dq.x), abs(dq.y));
+	let width = dims.x * CITY_HEIGHT_CELLS;
+	let count = width * dims.y * CITY_HEIGHT_CELLS;
+	//the level of the cells: 0 to 2 of 1, 4 and 16 cells of the heights, 3 a cell of the grid. Up after a cell the ray
+	//passes over, down where it doesn't, to 0, where it may hit a box
+	var level = 3u;
+	for(var i = 0; i < CITY_HEIGHT_STEPS; i++){
+		if(t >= tEnd){
+			return true;
+		}
+		let q = q0 + dq * t;
+		let y = ro.y + rd.y * t;
+		let cell = min(vec2<u32>(max(floor(q), vec2(0.))), vec2<u32>(cells) - 1u);
+		var top: f32;
+		var size: u32;
+		if(level == 3u){
+			let g = cell / CITY_HEIGHT_CELLS;
+			top = cityBuffer[CITY_GRID_START + 3u + (g.y * dims.x + g.x) * 2u].y;
+			size = CITY_HEIGHT_CELLS;
+		}else{
+			let shift = level * 2u;
+			size = 1u << shift;
+			let c = cell >> vec2(shift);
+			let offset = select(0u, count + select(0u, count >> 4u, level == 2u), level > 0u);
+			let index = offset + c.y * (width >> shift) + c.x;
+			top = cityBuffer[CITY_HEIGHT_START + (index >> 2u)][index & 3u];
+		}
+		if(top < y){
+			t = getCityHeightExit(q0, invDq, vec2<f32>(cell / size), f32(size)) + past;
+			level = min(level + 1u, 3u);
+			continue;
+		}
+		if(level == 0u){
+			return false;
+		}
+		level--;
+	}
+	return false;
+}
+
 //The node a ray from ro along rd starts at (invRd: getInverseDirection): the root of the top level BVH, or the root of
 //the BVH of 1 tile for a ray that can only hit its buildings, CITY_NONE where that is no tile. That is a ray that goes
 //up and is above the highest building of the city before it leaves the part of the cell of the grid (the map tile it
@@ -134,6 +221,9 @@ fn hitsRecord(ro: vec3<f32>, rd: vec3<f32>, record: u32) -> bool {
 //shading with a ray per water pixel .1 ms faster at 4K (1.31 to 1.23 ms). The trace pass of the lightmap, whose paths go
 //all ways over the hemisphere, took as long with it as without
 fn getCityStart(ro: vec3<f32>, rd: vec3<f32>, invRd: vec3<f32>) -> u32 {
+	if(CITY_HEIGHT_GRID && clearsCity(ro, rd)){
+		return CITY_NONE;
+	}
 	let h0 = cityBuffer[CITY_GRID_START];
 	let h1 = cityBuffer[CITY_GRID_START + 1u];
 	let size = vec2<i32>(bitcast<vec2<u32>>(h1.xy));

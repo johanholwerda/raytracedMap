@@ -22,6 +22,8 @@ type Tile = {
   offset: number;
   //the map tile it is of: a cell of the grid, see writeGrid
   rect?: TileRect;
+  //the boxes of its buildings and trees (the leaves of its BVH): min.x, min.z, max.x, max.z, top each, see writeHeights
+  leafBoxes?: Float32Array;
 };
 
 /*
@@ -33,6 +35,8 @@ buffer of vec4s:
  buildings of 1 tile starts at the root of its BVH instead of that of the top level BVH (getCityStart in
  skyVisibilityTrace.wgsl). With the 17 tiles of a view of Amsterdam 5 of the 13 nodes a water reflection ray visited
  were of the top level BVH, to end up in the tile the ray starts in
+-then the heights of the buildings (HEIGHT_VEC4S), see writeHeights: a ray that goes up and passes over them all hits
+ nothing, without a traversal (clearsCity in skyVisibilityTrace.wgsl)
 -then CHANGES_MAX changes: the boxes of the buildings of the tiles that came or went and the frame they did, 2 vec4s
  each: (min.xyz, frame), (max.xyz, reach). A texel that was last sampled before the frame has the lighting of before
  and is reset (see resetStaleTexel in updateSkyVisibilityLightmap.wgsl): its sky visibility within the reach around
@@ -57,6 +61,12 @@ export default class CityScene {
   private static readonly NONE = 0xFFFFFFFF;
   //the changes that updateSkyVisibilityLightmap.wgsl reads, from CITY_CHANGE_START of skyVisibilityTrace.wgsl
   private static readonly CHANGES_MAX = 16;
+  //the cells of the heights along each side of a cell of the grid (CITY_HEIGHT_CELLS of skyVisibilityTrace.wgsl), and
+  //their vec4s after the changes (CITY_HEIGHT_START), 4 heights each: a grid with more has no heights
+  private static readonly HEIGHT_CELLS = 64;
+  private static readonly HEIGHT_VEC4S = 512 * 1024;
+  //the height of a cell without a building, below every ray
+  private static readonly HEIGHT_NONE = -3e38;
   //how much larger the boxes of the tiles count in the grid, in cells: more than the rounding of a ray's start
   private static readonly GRID_MARGIN = 1e-4;
   //how far around a tile the sky visibility changes when it comes or goes, in times the height of its tallest
@@ -105,8 +115,12 @@ export default class CityScene {
     return this.gridStart + CityScene.GRID_VEC4S;
   }
 
-  private get heapStart(): number {
+  private get heightStart(): number {
     return this.changeStart + CityScene.CHANGES_MAX * 2;
+  }
+
+  private get heapStart(): number {
+    return this.heightStart + CityScene.HEIGHT_VEC4S;
   }
 
   /** Creates the buffer when it doesn't exist yet and uploads the tiles that were added before. */
@@ -360,6 +374,8 @@ export default class CityScene {
     const hf = new Float32Array(header), hu = new Uint32Array(header);
     hf[0] = originX; hf[1] = originZ; hf[2] = 1 / sizeX; hf[3] = 1 / sizeZ;
     hu[4] = dimX; hu[5] = dimZ; hf[6] = top;
+    // whether it has the heights, see writeHeights
+    hu[7] = dimX * dimZ * CityScene.HEIGHT_CELLS ** 2 * (1 + 1 / 16 + 1 / 256) <= CityScene.HEIGHT_VEC4S * 4 ? 1 : 0;
     this.renderer.device.queue.writeBuffer(this.buffer!, start, header);
     if (dimX * dimZ === 0) return;
 
@@ -385,7 +401,78 @@ export default class CityScene {
       f.set(CityScene.getAloneRect(cell.slice(1).map(tile => tile.block), x0, z0, x1, z1, grow), c * 8);
       u[c * 8 + 4] = cell.length > 0 ? cell[0].offset : CityScene.NONE;
     });
+    if (hu[7]) this.writeHeights(placed, originX, originZ, sizeX, sizeZ, dimX, dimZ, f);
     this.renderer.device.queue.writeBuffer(this.buffer!, start + header.byteLength, data);
+  }
+
+  /**
+   * The heights of the buildings over the grid (writeGrid), for the rays that pass over them all (clearsCity in
+   * skyVisibilityTrace.wgsl): HEIGHT_CELLS x HEIGHT_CELLS cells per cell of the grid, row by row along x over the whole
+   * grid, 4 per vec4, each the highest top (world y) of the boxes of the buildings and trees that reach into it,
+   * HEIGHT_NONE where none does. The boxes are the leaves of the BVHs of the tiles: a ray that enters none of them hits
+   * nothing. And the highest of each cell of the grid, into its second vec4 (cellData, at y), for the march to skip a
+   * cell of the grid at a time.
+   */
+  private writeHeights(placed: Tile[], originX: number, originZ: number, sizeX: number, sizeZ: number, dimX: number, dimZ: number,
+    cellData: Float32Array): void {
+    const k = CityScene.HEIGHT_CELLS;
+    const width = dimX * k, depth = dimZ * k;
+    const heights = new Float32Array(width * depth).fill(CityScene.HEIGHT_NONE);
+    const scaleX = k / sizeX, scaleZ = k / sizeZ;
+    // the boxes count this much larger, in cells: more than the march steps past the edge of a cell (CITY_HEIGHT_PAST)
+    const grow = 1e-3;
+    for (const tile of placed) {
+      const boxes = tile.leafBoxes ??= CityScene.getLeafBoxes(tile.block);
+      for (let b = 0; b < boxes.length; b += 5) {
+        const x0 = Math.max(Math.floor((boxes[b] - originX) * scaleX - grow), 0);
+        const z0 = Math.max(Math.floor((boxes[b + 1] - originZ) * scaleZ - grow), 0);
+        const x1 = Math.min(Math.floor((boxes[b + 2] - originX) * scaleX + grow), width - 1);
+        const z1 = Math.min(Math.floor((boxes[b + 3] - originZ) * scaleZ + grow), depth - 1);
+        const top = boxes[b + 4];
+        for (let z = z0; z <= z1; z++) {
+          for (let x = x0, i = z * width + x0; x <= x1; x++, i++) if (top > heights[i]) heights[i] = top;
+        }
+      }
+    }
+    for (let c = 0; c < dimX * dimZ; c++) {
+      const cx = (c % dimX) * k, cz = Math.floor(c / dimX) * k;
+      let top = CityScene.HEIGHT_NONE;
+      for (let z = cz; z < cz + k; z++) for (let x = cx, i = z * width + cx; x < cx + k; x++, i++) top = Math.max(top, heights[i]);
+      cellData[c * 8 + 5] = top;
+    }
+    // the levels of 4 and 16 cells after it, the highest of the 4 x 4 cells of the level below, see clearsCity
+    const levels = [heights];
+    for (let l = 1, w = width, d = depth; l <= 2; l++) {
+      const below = levels[l - 1];
+      const w1 = w / 4, d1 = d / 4;
+      const level = new Float32Array(w1 * d1).fill(CityScene.HEIGHT_NONE);
+      for (let z = 0; z < d; z++) for (let x = 0; x < w; x++) {
+        const i = (z >> 2) * w1 + (x >> 2);
+        if (below[z * w + x] > level[i]) level[i] = below[z * w + x];
+      }
+      levels.push(level);
+      w = w1; d = d1;
+    }
+    let offset = this.heightStart * 16;
+    for (const level of levels) {
+      this.renderer.device.queue.writeBuffer(this.buffer!, offset, level);
+      offset += level.byteLength;
+    }
+  }
+
+  /** The boxes of the leaves of the BVH of a block (its buildings and trees): min.x, min.z, max.x, max.z, top each. */
+  private static getLeafBoxes(block: CityTraceBlock): Float32Array {
+    const u = block.words;
+    const f = new Float32Array(u.buffer, u.byteOffset, block.nodeCount * 16);
+    const boxes: number[] = [];
+    for (let n = 0; n < block.nodeCount; n++) {
+      // the children A (n0.xyz to n1.xyz, child in n0.w) and B (n2.xyz to n3.xyz, child in n1.w)
+      for (const [o, w] of [[n * 16, n * 16 + 3], [n * 16 + 8, n * 16 + 7]]) {
+        if (u[w] < CITY_LEAF) continue;
+        boxes.push(f[o], f[o + 2], f[o + 4], f[o + 6], f[o + 5]);
+      }
+    }
+    return new Float32Array(boxes);
   }
 
   /**
