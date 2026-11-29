@@ -309,6 +309,11 @@ export default class MapGeometry {
     }, this.groundBuffer, layers);
   }
 
+  /** The tiles in the groundAtlas, by key (of the last prepareGBuffer). */
+  public get atlasTiles(): ReadonlyMap<string, unknown> {
+    return this.groundAtlas.entries;
+  }
+
   /** The tiles in the groundAtlas, and the ones baked into it in the last prepareGBuffer. */
   public get atlasStats(): { tiles: number; baked: number } {
     return { tiles: this.groundAtlas.entries.size, baked: this.groundAtlas.baked };

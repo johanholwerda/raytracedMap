@@ -382,7 +382,7 @@ export default class MapWorld {
     this.mapRenderer.updateFrustum();
     const cameraMoving = camera.changed;
     this.updateUrl(cameraMoving);
-    map.cullTrees(camera, this.renderer.canvas.height);
+    map.cullTrees(camera, this.renderer.canvas.height, this.mapRenderer.geometry.atlasTiles);
 
     const streamer = map.tileStreamer;
     const pivot = camera.pivot.position;

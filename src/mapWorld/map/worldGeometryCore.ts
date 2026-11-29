@@ -133,6 +133,11 @@ export type WorldBuildingResult = {
    */
   treeIndexStart: number;
   treeSize: number;
+  /**
+   * Per height of LOW_BUILDING_HEIGHTS, where the buildings lower than it start in the indices: they run to
+   * treeIndexStart, so a draw of the first lowIndexStarts[i] indices leaves them (and the trees) out.
+   */
+  lowIndexStarts: number[];
   /** The ray tracing data of the buildings, null without buildings. See CityScene. */
   trace: CityTraceBlock | null;
   buildings: BuildingInfo[];
@@ -694,6 +699,12 @@ class RibbonScratch {
 // Walls of 2 parts this close (in m) touch: the one facing the other is hidden, see findWallBottoms
 const WALL_TOUCH_M = .05;
 
+/**
+ * The heights (m over the ground) under which a building counts as low, see WorldBuildingResult.lowIndexStarts: the
+ * buildings under the last are in the order of their height, the ones from it up by their top (see buildBuildings).
+ */
+export const LOW_BUILDING_HEIGHTS = [10, 15, 20, 25, 30, 40];
+
 export function buildBuildings(
   vt: VectorTile,
   tile: TileCoord,
@@ -712,7 +723,8 @@ export function buildBuildings(
   // The footprints first, so the walls can be laid out in the lightmap atlas of the tile before the vertices are made.
   // id: the vertex .w, the feature id of a building or the palette entry of a tree (see worldTrees.ts). roof: false on
   // a trunk, which its crown covers
-  type Footprint = BuildingPolygon & { holes: number[]; id: number; roof: boolean };
+  // heightM: of the top over the ground, in meters (0 on a tree)
+  type Footprint = BuildingPolygon & { holes: number[]; id: number; roof: boolean; heightM: number };
   const footprints: Footprint[] = [];
 
   const layer = vt.layers['building'];
@@ -782,7 +794,7 @@ export function buildBuildings(
       const id = buildings.length <= MAX_FEATURE_ID ? buildings.length : NO_FEATURE_ID;
       footprints.push({
         coords, holes, ringStarts, ringEnds, base: ground + base * metersToNorm, top: ground + top * metersToNorm,
-        roofChart: getRoofChart(ground / metersToNorm + top), id, roof: true,
+        roofChart: getRoofChart(ground / metersToNorm + top), id, roof: true, heightM: top,
       });
 
       if (id !== NO_FEATURE_ID) {
@@ -804,8 +816,16 @@ export function buildBuildings(
 
   // The tallest first: seen from above they are in front, so the depth test drops the covered roofs and walls of the
   // lower parts after them before they are shaded (a tower is a stack of parts with roofs inside the parts over them)
-  // -1, 0 or 1, not the difference: a double returned from the function is a number on the heap, per comparison
-  footprints.sort((a, b) => (b.top > a.top ? 1 : b.top < a.top ? -1 : 0));
+  // -1, 0 or 1, not the difference: a double returned from the function is a number on the heap, per comparison. The
+  // low ones (under the last of LOW_BUILDING_HEIGHTS) after them by their height over the ground, so the ones under
+  // each of those heights are the last buildings (see WorldBuildingResult.lowIndexStarts)
+  const lowest = LOW_BUILDING_HEIGHTS[LOW_BUILDING_HEIGHTS.length - 1];
+  footprints.sort((a, b) => {
+    const lowA = a.heightM < lowest, lowB = b.heightM < lowest;
+    if (lowA !== lowB) return lowA ? 1 : -1;
+    const ka = lowA ? a.heightM : a.top, kb = lowB ? b.heightM : b.top;
+    return kb > ka ? 1 : kb < ka ? -1 : 0;
+  });
 
   // The trees: boxes like the buildings, in the same mesh and wall atlas, see worldTrees.ts. The ray tracing block has a
   // record of its own per tree (trunk and crown), see CityTraceBlock: the footprints from treeStart are not in it.
@@ -830,7 +850,7 @@ export function buildBuildings(
       footprints.push({
         coords: box.coords, holes: [], ringStarts: [0], ringEnds: [4], base: ground + box.base * metersToNorm,
         top: ground + box.top * metersToNorm, roofChart: getRoofChart(ground / metersToNorm + box.top),
-        id: TREE_MATERIAL_BASE_ID - box.material, roof: box.material !== 0,
+        id: TREE_MATERIAL_BASE_ID - box.material, roof: box.material !== 0, heightM: 0,
       });
     });
   }
@@ -876,9 +896,16 @@ export function buildBuildings(
   let walls = false;
   // where the triangles of the trees start, see WorldBuildingResult.treeIndexStart
   let treeIndexStart = -1;
+  // see WorldBuildingResult.lowIndexStarts: -1 until the first building under the height
+  const lowIndexStarts = LOW_BUILDING_HEIGHTS.map(() => -1);
 
   footprints.forEach((fp, fi) => {
     if (fi === treeStart) treeIndexStart = indices.length;
+    if (fi < treeStart) {
+      for (let h = 0; h < LOW_BUILDING_HEIGHTS.length; h++) {
+        if (lowIndexStarts[h] < 0 && fp.heightM < LOW_BUILDING_HEIGHTS[h]) lowIndexStarts[h] = indices.length;
+      }
+    }
     const { coords, holes, ringStarts, ringEnds, base: baseN, top: topN, roofChart, id, roof } = fp;
     const atlas = layout.edgeAtlas;
     // the index of the first point of the footprint in the arrays per point, and of its first atlas float
@@ -961,9 +988,10 @@ export function buildBuildings(
     { layout, pointStarts, edgeBottoms, treeFootprints: footprints.slice(treeStart), treeStart }, buildingFootprints.map((fp) => fp.id));
   const { interleaved, quantization } = interleaveVertices(verts, min, max);
   if (treeIndexStart < 0) treeIndexStart = indices.length;
+  for (let h = 0; h < lowIndexStarts.length; h++) if (lowIndexStarts[h] < 0) lowIndexStarts[h] = treeIndexStart;
   return {
     vertexCount: verts.count, quantization, interleaved,
-    indices: indices.finish(verts.count <= 65536), treeIndexStart, treeSize, trace, buildings, min, max,
+    indices: indices.finish(verts.count <= 65536), treeIndexStart, treeSize, lowIndexStarts, trace, buildings, min, max,
     atlasSize: walls ? atlasSize : null, wallTile: [layout.tileX, layout.tileY],
   };
 }

@@ -200,7 +200,7 @@ export default class WorldTileStreamer {
   // streamTiles left out tiles that want a coarser ground (see there): it runs again once the streamer is idle
   private coarserHeldBack = false;
   private loadedCityTiles: Map<string, {
-    mesh: Mesh | null; slot: number; wallTile: [number, number]; quantization: number[]; treeIndexStart: number; treeSize: number;
+    mesh: Mesh | null; slot: number; wallTile: [number, number]; quantization: number[]; treeIndexStart: number; treeSize: number; lowIndexStarts: number[];
   }> = new Map();
   // the tiles the workers are at, with the job of the pool (see loadTile)
   private inFlight: Map<string, { terrain: boolean; city: boolean; job: number; entry: QueuedTile }> = new Map();
@@ -235,6 +235,9 @@ export default class WorldTileStreamer {
   // per mesh where its trees start in the indices and their size, see WorldBuildingResult.treeIndexStart
   private cityMeshTreeStarts: number[] = [];
   private cityMeshTreeSizes: number[] = [];
+  // per mesh its tile key and where its low buildings start, see WorldBuildingResult.lowIndexStarts
+  private cityMeshKeys: string[] = [];
+  private cityMeshLowStarts: number[][] = [];
   // the meshes whose trees cullTrees left out
   public culledTreeMeshes = 0;
   // The mesh data of the last finalized city tile with walls: the wallAtlas drawMode, see WallAtlasView, which makes a
@@ -987,6 +990,7 @@ export default class WorldTileStreamer {
       this.slotBuildings[slot] = result.buildings;
       this.loadedCityTiles.set(key, {
         mesh, slot, wallTile: result.wallTile, quantization: result.quantization, treeIndexStart: result.treeIndexStart, treeSize: result.treeSize,
+        lowIndexStarts: result.lowIndexStarts ?? [],
       });
       this.cityScene?.addTile(key, result.trace, this.tileRect(result.wallTile[0], result.wallTile[1]));
       // A tile ahead of the view whose buildings change nothing in it: the image goes on converging (the lightmap resets
@@ -1021,7 +1025,9 @@ export default class WorldTileStreamer {
     this.cityMeshIndexCounts.length = 0;
     this.cityMeshTreeStarts.length = 0;
     this.cityMeshTreeSizes.length = 0;
-    for (const tile of this.loadedCityTiles.values()) {
+    this.cityMeshKeys.length = 0;
+    this.cityMeshLowStarts.length = 0;
+    for (const [key, tile] of this.loadedCityTiles) {
       if (!tile.mesh) continue;
       this.cityMeshes.push(tile.mesh);
       this.cityMeshSlots.push(tile.slot);
@@ -1030,6 +1036,8 @@ export default class WorldTileStreamer {
       this.cityMeshIndexCounts.push(tile.mesh.indexCount);
       this.cityMeshTreeStarts.push(tile.treeIndexStart);
       this.cityMeshTreeSizes.push(tile.treeSize);
+      this.cityMeshKeys.push(key);
+      this.cityMeshLowStarts.push(tile.lowIndexStarts);
     }
   }
 
@@ -1037,9 +1045,10 @@ export default class WorldTileStreamer {
    * Leaves out the trees of the meshes where the largest of them is under minPixels on the screen at the nearest point
    * of the mesh bounds (the trees are the last indices of a mesh, see WorldBuildingResult.treeIndexStart): sets
    * cityMeshIndexCounts. eye: the camera position, pixelsPerRadian: the screen height over the vertical field of view
-   * (its tangent). minPixels 0: all trees.
+   * (its tangent). minPixels 0: all trees. flat: the tiles (by key) whose buildings under LOW_BUILDING_HEIGHTS[flat.height]
+   * are left out too (and their trees), see WorldBuildingResult.lowIndexStarts
    */
-  public cullTrees(eye: Vector3, pixelsPerRadian: number, minPixels: number): void {
+  public cullTrees(eye: Vector3, pixelsPerRadian: number, minPixels: number, flat?: { tiles: ReadonlyMap<string, unknown>; height: number }): void {
     let culled = 0;
     for (let i = 0; i < this.cityMeshes.length; i++) {
       const mesh = this.cityMeshes[i];
@@ -1056,6 +1065,8 @@ export default class WorldTileStreamer {
           culled++;
         }
       }
+      const low = flat && flat.height >= 0 && flat.tiles.has(this.cityMeshKeys[i]) ? this.cityMeshLowStarts[i][flat.height] : undefined;
+      if (low !== undefined) count = Math.min(count, low);
       this.cityMeshIndexCounts[i] = count;
     }
     this.culledTreeMeshes = culled;
