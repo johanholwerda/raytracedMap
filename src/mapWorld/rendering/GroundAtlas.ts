@@ -13,10 +13,10 @@ import type { TileRect } from './TerrainLayerBuffer';
 /** A slot of the atlas: its corner and size in texels. */
 export type AtlasSlot = { readonly x: number; readonly y: number; readonly size: number; readonly tier: number };
 
-// the size of the atlas, and its slots per tier, largest first: 8 of 1024 (2 rows), 8 of 512 (1 row) and 96 of 256 (6
-// rows of 16)
+// the size of the atlas, and its slots per tier, largest first: 8 of 1024 (2 rows), 16 of 512 (2 rows) and 64 of 256 (4
+// rows of 16). A tile that finds its tier full takes a smaller slot, so the 512s are the ones not to run short of
 const ATLAS_SIZE = 4096;
-const TIERS = [{ size: 1024, count: 8 }, { size: 512, count: 8 }, { size: 256, count: 96 }];
+const TIERS = [{ size: 1024, count: 8 }, { size: 512, count: 16 }, { size: 256, count: 64 }];
 // a tile keeps its tier until the texels it needs are this part past those of the tier: no bakes when it moves to and
 // fro over the threshold
 const TIER_HYSTERESIS = .15;
