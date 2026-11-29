@@ -60,12 +60,10 @@ export default class MapGeometry {
   public readonly meshBounds: Map<Mesh, AABox> = new Map();
   public stats: DrawStats = { meshCount: 0, vertexCount: 0, culledCount: 0 };
   /**
-   * The layers of the tiles from this distance (in tile sizes, see GroundAtlas.update) on are baked into the
-   * groundAtlas, the gBuffer draws only their ground. 0: none. 4K on an RTX 3080, dist=1700 pitch=1.2, the gBuffer pass:
-   * Amsterdam 0.309 ms without, 0.275 at 1, 0.261 at .5 (37 tiles in it at 1); San Francisco 0.193, 0.186, 0.174. Baking
-   * all 37 again (a layer switched) took 0.18 ms of GPU, 0.4 ms of CPU
+   * The layers of the tiles whose texels in the groundAtlas are at most this many pixels on screen (times the tilt-shift
+   * blur where it is more than a pixel, see AtlasView) are baked into it, the gBuffer draws only their ground. 0: none
    */
-  public atlasDistance = 1;
+  public atlasTexelPixels = 1;
   private readonly groundAtlas: GroundAtlas;
   // the ground of the tiles in the groundAtlas
   private groundAtlasMaterial: VertexFragmentShader;
@@ -302,9 +300,13 @@ export default class MapGeometry {
    * Before the gBuffer pass (drawGBuffer, drawTriangles): the far tiles into the groundAtlas, see atlasDistance. In passes
    * of its own. Returns whether what the gBuffer draws changed.
    */
-  public prepareGBuffer(camera: MapCamera): boolean {
+  // blur: of the tilt-shift, see AtlasView. height: of the gBuffer, in pixels
+  public prepareGBuffer(camera: MapCamera, blur: { slope: number; max: number }, height: number): boolean {
     const layers = this.layers.map(layer => ({ enabled: layer.enabled.value, buffer: layer.buffer }));
-    return this.groundAtlas.update(camera.worldPosition, this.frustum, this.groundBuffer, layers, this.elevation ? this.atlasDistance : 0);
+    return this.groundAtlas.update({
+      eye: camera.worldPosition, frustum: this.frustum, viewProjection: camera.viewProjection,
+      pixelsPerUnit: height / (2 * Math.tan(camera.projection.FOV / 2)), texelPixels: this.elevation ? this.atlasTexelPixels : 0, blur,
+    }, this.groundBuffer, layers);
   }
 
   /** The tiles in the groundAtlas, and the ones baked into it in the last prepareGBuffer. */
