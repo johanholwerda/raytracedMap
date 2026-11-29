@@ -23,9 +23,25 @@ export const TERRAIN_LOD_MAX = 2;
 
 /**
  * How far the ground mesh of a tile may be off its heights (m, at any grid point), per level of detail: the tolerance
- * of TerrainGrid.simplify. The buildings and the trees stand on the mesh of level 0 at every level.
+ * of TerrainGrid.simplify. The buildings and the trees stand on the mesh of level 0 at every level. Over the heights
+ * at most TERRAIN_ABOVE_M.
  */
 export const TERRAIN_TOLERANCE_M = [1, 4, 16];
+
+/**
+ * How far the ground mesh may be over its heights (m) at every level: simplify's above. The buildings stand on the mesh
+ * of level 0, their bases its error (2 m) under the lowest ground of their footprints: a coarser mesh that bridged a dip
+ * (by a stream, 4 m over at level 1, 16 at level 2) buried the houses in it (4 to 6 m in the suburbs of Moscow), their
+ * skylight showing round them, until the tile came back at level 0. Counted on 5 x 5 tiles at level 1, the buildings
+ * whose roof some ground over their footprint is over, and the indices of the layers: Moscow 656 to 273 (level 0: 217)
+ * of 10k, 0.40M to 0.45M (level 0: 0.66M); San Francisco 9790 to 6926 (7125) of 135k, 1.77M to 2.02M (2.73M); Zurich
+ * 3786 to 2467 (2385) of 44k, 1.99M to 2.21M (2.98M). At level 2 (16 m) 825, 20279 and 6284 to about as many as at
+ * level 1, for 1.4 (Moscow), 1.75 (Zurich) and 2.1 (San Francisco) times the ground triangles (its layers are flat,
+ * see GroundAtlas): 8.6k, 16.8k and 27.4k. 1.5 m: Moscow 227, 7 to 9% more indices than 2 m. Caps per grid point
+ * from the roofs of the buildings over it cost about as much (low buildings: sheds), and up to 7 ms more a tile in San
+ * Francisco to read them.
+ */
+export const TERRAIN_ABOVE_M = 2;
 
 /**
  * The tolerance (m) of the vertices of the edges of a tile, at every level, see simplify: the neighbours of an edge get
@@ -200,14 +216,23 @@ export default class TerrainGrid {
    * the line of the edge between the vertices around it, which the neighbour has too. So both tiles have the same edge,
    * with T-junctions where one has a point the other hasn't (see buildMesh for their pixels). The mesh is within
    * tolerance + edgeTolerance of the heights (error).
+   *
+   * above: how far the mesh may be over the heights (world units, see TERRAIN_ABOVE_M), under them tolerance. The errors
+   * are in tolerances: a grid point under the plane of a triangle counts tolerance / above times its distance.
    */
-  public simplify(tolerance: number, edgeTolerance: number): void {
+  public simplify(tolerance: number, edgeTolerance: number, above = tolerance): void {
     const n = this.cells, side = n + 1, h = this.heights;
+    const overScale = tolerance / Math.min(above, tolerance);
     const errors = new Float32Array(side * side);
     forEachNode(n, (ax, ay, bx, by, cx, cy, parent) => {
       const mx = (ax + bx) >> 1, my = (ay + by) >> 1, m = my * side + mx;
       // the finest triangles that split: their points are a, b, c and the middle
-      let e = parent ? this.triangleError(ax, ay, bx, by, cx, cy) : Math.abs(h[m] - (h[ay * side + ax] + h[by * side + bx]) * .5);
+      let e: number;
+      if (parent) e = this.triangleError(ax, ay, bx, by, cx, cy, overScale);
+      else {
+        const d = h[m] - (h[ay * side + ax] + h[by * side + bx]) * .5;
+        e = d >= 0 ? d : -d * overScale;
+      }
       if (parent) e = Math.max(e, errors[((ay + cy) >> 1) * side + ((ax + cx) >> 1)], errors[((by + cy) >> 1) * side + ((bx + cx) >> 1)]);
       if (e > errors[m]) errors[m] = e;
     });
@@ -264,8 +289,11 @@ export default class TerrainGrid {
     }
   }
 
-  /** The farthest grid point of the triangle (a, b, c) (grid coordinates, its edges in it) from its plane. */
-  private triangleError(ax: number, ay: number, bx: number, by: number, cx: number, cy: number): number {
+  /**
+   * The farthest grid point of the triangle (a, b, c) (grid coordinates, its edges in it) from its plane, the distance of
+   * a point under the plane times overScale (see simplify).
+   */
+  private triangleError(ax: number, ay: number, bx: number, by: number, cx: number, cy: number, overScale: number): number {
     const side = this.cells + 1, h = this.heights;
     const ha = h[ay * side + ax], dhb = h[by * side + bx] - ha, dhc = h[cy * side + cx] - ha;
     const e1x = bx - ax, e1y = by - ay, e2x = cx - ax, e2y = cy - ay;
@@ -278,7 +306,8 @@ export default class TerrainGrid {
         // the sign of det (or are 0)
         const wb = (x - ax) * e2y - e2x * (y - ay), wc = e1x * (y - ay) - (x - ax) * e1y;
         if (det > 0 ? wb < 0 || wc < 0 || wb + wc > det : wb > 0 || wc > 0 || wb + wc < det) continue;
-        const e = Math.abs(h[y * side + x] - ha - (wb * dhb + wc * dhc) * inv);
+        const d = h[y * side + x] - ha - (wb * dhb + wc * dhc) * inv;
+        const e = d >= 0 ? d : -d * overScale;
         if (e > err) err = e;
       }
     }

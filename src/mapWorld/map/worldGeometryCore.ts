@@ -11,7 +11,8 @@ import type { BuildingPolygon, CityTraceBlock } from '../city/cityLayout';
 import { buildTrees, TREE_MATERIAL_BASE_ID } from './worldTrees';
 import { findWallBottoms } from '../city/hiddenWalls';
 import TerrainGrid, {
-  GRID_VERTEX_FLOATS, GridMesh, insideRing, TERRAIN_EDGE_TOLERANCE_M, TERRAIN_LOD_MAX, TERRAIN_TOLERANCE_M,
+  GRID_VERTEX_FLOATS, GridMesh, insideRing, TERRAIN_ABOVE_M, TERRAIN_EDGE_TOLERANCE_M, TERRAIN_LOD_MAX,
+  TERRAIN_TOLERANCE_M,
 } from './terrainGrid';
 import { flattenSea } from './seaMask';
 
@@ -569,7 +570,11 @@ export function createTerrainGrid(tile: TileCoord, proj: MapProjection, heightsM
   for (let k = 0; k < heights.length; k++) heights[k] = heightsM[k] * proj.metersToNorm;
   const grid = new TerrainGrid(x0, y0, x1, y1, heights);
   if (flags) grid.setFlags(flags);
-  else grid.simplify(TERRAIN_TOLERANCE_M[level] * proj.metersToNorm, TERRAIN_EDGE_TOLERANCE_M * proj.metersToNorm);
+  else {
+    // never far over the heights: the buildings and the trees stand on level 0
+    const m = proj.metersToNorm;
+    grid.simplify(TERRAIN_TOLERANCE_M[level] * m, TERRAIN_EDGE_TOLERANCE_M * m, TERRAIN_ABOVE_M * m);
+  }
   return grid;
 }
 
