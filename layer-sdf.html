@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8"/>
+    <meta name="viewport" content="width=device-width"/>
+    <title>Layer SDF prototype</title>
+    <style>
+        html, body { margin: 0; height: 100%; background: #222; color: #eee; font: 12px/1.4 system-ui, sans-serif; overflow: hidden; }
+        #canvas { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+        #panel { position: absolute; top: 8px; left: 8px; background: rgba(20, 20, 20, .85); padding: 8px 10px; border-radius: 6px; max-width: 460px; }
+        #panel label { margin-right: 10px; white-space: nowrap; }
+        #panel .row { margin: 3px 0; }
+        #panel button { font: inherit; }
+        #info { white-space: pre-wrap; color: #bdf; margin-top: 4px; }
+        #help { color: #999; margin-top: 4px; }
+    </style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="panel">
+    <div class="row"><b>Layer SDF prototype</b> <span id="status"></span></div>
+    <div class="row">
+        <label>left <select id="left">
+            <option value="geometry" selected>geometry (now)</option>
+            <option value="exact">exact SDF</option>
+            <option value="texture">texture SDF</option>
+        </select></label>
+        <label>right <select id="right">
+            <option value="geometry">geometry (now)</option>
+            <option value="exact">exact SDF</option>
+            <option value="texture" selected>texture SDF</option>
+        </select></label>
+    </div>
+    <div class="row">
+        <label>texture <select id="res">
+            <option>512</option>
+            <option selected>1024</option>
+            <option>2048</option>
+            <option>4096</option>
+        </select></label>
+        <label>bits <select id="bits">
+            <option selected>8</option>
+            <option>4</option>
+        </select></label>
+        <label>spread <input id="spread" type="number" value="4" min="0.5" max="16" step="0.5" style="width: 46px"/> texels</label>
+    </div>
+    <div class="row">
+        <label>view <select id="mode">
+            <option value="split" selected>split</option>
+            <option value="left">left</option>
+            <option value="right">right</option>
+            <option value="diff">diff</option>
+        </select></label>
+        <label><input id="grid" type="checkbox" checked/> texel grid</label>
+    </div>
+    <div class="row">
+        zoom <button id="closest">closest (90 m)</button> <button id="m300">300 m</button> <button id="m1000">1 km</button>
+        <button id="tile">whole tile</button> <button id="dam">Dam</button>
+    </div>
+    <div id="info"></div>
+    <div id="help">drag: pan, wheel: zoom, drag the white line: split. keys 1-4: split / left / right / diff, space: flip</div>
+</div>
+<script type="module" src="/src/prototypes/layerSdf/main.ts"></script>
+</body>
+</html>

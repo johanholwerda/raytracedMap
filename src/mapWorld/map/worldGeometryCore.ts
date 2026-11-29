@@ -206,7 +206,7 @@ function str(v: unknown): string {
   return v === undefined || v === null ? '' : String(v);
 }
 
-function classifyFill(layer: string, p: Props): FillClass | null {
+export function classifyFill(layer: string, p: Props): FillClass | null {
   const cls = str(p.class);
   if (p.brunnel === 'tunnel') return null;
   switch (layer) {
@@ -239,7 +239,7 @@ function classifyFill(layer: string, p: Props): FillClass | null {
   }
 }
 
-function classifyLine(layer: string, p: Props): LineClass | null {
+export function classifyLine(layer: string, p: Props): LineClass | null {
   const cls = str(p.class);
   if (p.brunnel === 'tunnel') return null;
   switch (layer) {
@@ -261,8 +261,8 @@ function classifyLine(layer: string, p: Props): LineClass | null {
   }
 }
 
-const FILL_LAYERS = ['water', 'landcover', 'landuse', 'park', 'transportation', 'aeroway'];
-const LINE_LAYERS = ['waterway', 'transportation', 'aeroway'];
+export const FILL_LAYERS = ['water', 'landcover', 'landuse', 'park', 'transportation', 'aeroway'];
+export const LINE_LAYERS = ['waterway', 'transportation', 'aeroway'];
 
 // --- tile build ----------------------------------------------------------------
 
