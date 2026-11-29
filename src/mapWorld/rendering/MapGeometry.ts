@@ -304,7 +304,7 @@ export default class MapGeometry {
    */
   public prepareGBuffer(camera: MapCamera): boolean {
     const layers = this.layers.map(layer => ({ enabled: layer.enabled.value, buffer: layer.buffer }));
-    return this.groundAtlas.update(camera.worldPosition, this.groundBuffer, layers, this.elevation ? this.atlasDistance : 0);
+    return this.groundAtlas.update(camera.worldPosition, this.frustum, this.groundBuffer, layers, this.elevation ? this.atlasDistance : 0);
   }
 
   /** The tiles in the groundAtlas, and the ones baked into it in the last prepareGBuffer. */

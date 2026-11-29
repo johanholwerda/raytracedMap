@@ -3,6 +3,7 @@ import RenderTexture from 'webGPU-framework/renderer/texture/RenderTexture';
 import VertexFragmentShader from 'webGPU-framework/renderer/material/VertexFragmentShader';
 import Vector3 from 'webGPU-framework/renderer/math/Vector3';
 import Vector4 from 'webGPU-framework/renderer/math/Vector4';
+import type Frustum from 'webGPU-framework/utils/camera/Frustum';
 import shader from './shaders/groundAtlasBake.wgsl?raw';
 import type TerrainLayerBuffer from './TerrainLayerBuffer';
 import type { TileRect } from './TerrainLayerBuffer';
@@ -68,11 +69,12 @@ export default class GroundAtlas {
   }
 
   /**
-   * The tiles of ground (with their rects) that are distance tile sizes or more from eye, nearest first, into the slots,
-   * and the ones that need it baked. layers: per layer (bottom first), whether it is on, and its buffer. distance 0: none.
-   * Returns whether the atlas or its tiles changed.
+   * The tiles of ground (with their rects) in the frustum that are distance tile sizes or more from eye, nearest first,
+   * into the slots, and the ones that need it baked: a tile out of view needs none, it is baked when it comes into view.
+   * layers: per layer (bottom first), whether it is on, and its buffer. distance 0: none. Returns whether the atlas or
+   * its tiles changed.
    */
-  public update(eye: Vector3, ground: TerrainLayerBuffer, layers: { enabled: boolean; buffer: TerrainLayerBuffer }[], distance: number): boolean {
+  public update(eye: Vector3, frustum: Frustum, ground: TerrainLayerBuffer, layers: { enabled: boolean; buffer: TerrainLayerBuffer }[], distance: number): boolean {
     const candidates = this.candidates;
     candidates.length = 0;
     if (distance > 0) {
@@ -80,6 +82,7 @@ export default class GroundAtlas {
         const rect = tile.rect;
         if (!rect) continue;
         const { min, max } = tile;
+        if (!frustum.boxInFrustum(min, max)) continue;
         const dx = Math.max(min.x - eye.x, 0, eye.x - max.x);
         const dy = Math.max(min.y - eye.y, 0, eye.y - max.y);
         const dz = Math.max(min.z - eye.z, 0, eye.z - max.z);
