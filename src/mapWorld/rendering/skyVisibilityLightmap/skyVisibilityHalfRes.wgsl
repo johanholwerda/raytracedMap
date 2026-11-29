@@ -101,7 +101,7 @@ fn fs_main(input : VertexOutput) -> @location(0) vec2<u32> {
   let world = depthToPosition(d, uv * 2. - 1.);
   let n = getGBufferNormal(g);
   let surface = getGBufferSurface(g, world, uniforms.atlasStep);
-  let levelF = getLevel(world, n);
+  let levelF = getSurfaceLevel(surface.id, world, n);
 #ifdef HALF_RES_BILINEAR
   let sun = LIGHTMAP_SUN;
 #else

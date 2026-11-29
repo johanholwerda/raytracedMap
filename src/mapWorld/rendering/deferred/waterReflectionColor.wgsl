@@ -39,14 +39,14 @@ fn unpackReflectionColor(bits : u32) -> vec3<f32> {
   return vec3(rg, unpack2x16float(((bits >> 22u) & 0x3FFu) << 5u).x);
 }
 
-// The level of the lightmap texels of a hit at p (normal n): the one the pixels of the screen claim for p (getLevel, from
+// The level of the lightmap texels of a hit at p (normal n): the one the pixels of the screen claim for p (getSurfaceLevel, from
 // the camera to p), not one for the way through the mirror. A face in the mirror is mostly one the screen shows too, and
 // the lightmap only has the texels the screen claims: at the level of its pixels and ancestorLevels above it. A level
 // for the mirrored way (longer, at another angle to the face) was levels finer or coarser than those, which read no
 // texels, or the coarser ancestors around them, an average of other points. reflectionLevelBias levels coarser (within
 // the ancestors): smoother, the ripples blur the mirror anyway
-fn getReflectionLevel(p : vec3<f32>, n : vec3<f32>) -> f32 {
-  return min(getLevel(p, n) + uniforms.reflectionLevelBias, f32(LEVEL_MAX));
+fn getReflectionLevel(surfaceId : u32, p : vec3<f32>, n : vec3<f32>) -> f32 {
+  return min(getSurfaceLevel(surfaceId, p, n) + uniforms.reflectionLevelBias, f32(LEVEL_MAX));
 }
 
 // The part of a hit at p the fog leaves in the mirror of the water point ro: by the way between them across the ground,
@@ -80,7 +80,7 @@ fn getReflectionLightmap(s : CityHitSurface, p : vec3<f32>, n : vec3<f32>, sun :
     return vec4(0.);
   }
   // a face away from the sun gets none of it: no sun lookup, as the shading's
-  return getLightmapChannels(s.surface, getReflectionLevel(p, n), sun && dot(n, uniforms.lightDirection) > 0.);
+  return getLightmapChannels(s.surface, getReflectionLevel(s.surface.id, p, n), sun && dot(n, uniforms.lightDirection) > 0.);
 }
 
 // The linear color of what the mirror ray from the water point ro along rd hit (getOcclusionHit): lit by the lightmap at

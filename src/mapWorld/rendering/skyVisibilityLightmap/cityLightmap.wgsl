@@ -65,6 +65,16 @@ fn getLevel(p: vec3<f32>, n: vec3<f32>) -> f32 {
 	return clamp(log2(size / uniforms.texelSizeMin) + angleLevels, 0., f32(LEVEL_MAX));
 }
 
+//getLevel of a surface: the ground with an up normal instead of its own. Its smooth normal changes when its mesh is
+//tessellated again (another level of detail, see TerrainGrid.simplify), and with it a pixel could tip to another
+//level, whose tiles weren't there yet and start over; up, the level doesn't depend on the mesh. And a slope seen from
+//the side takes coarser levels, fewer tiles. The cost: a slope facing the camera gets texels larger on the screen than
+//texelsPerPixel aims at (its xz squares lie on the slope, about sqrt(|n.v| / (n.y |up.v|)) times), visible only on
+//steep ones
+fn getSurfaceLevel(surfaceId: u32, p: vec3<f32>, n: vec3<f32>) -> f32 {
+	return getLevel(p, select(n, vec3(0., 1., 0.), surfaceId == SURFACE_GROUND));
+}
+
 fn getTexelSize(level: u32) -> f32 {
 	return uniforms.texelSizeMin * f32(1u << level);
 }
