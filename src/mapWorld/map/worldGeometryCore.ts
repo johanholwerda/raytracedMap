@@ -134,12 +134,17 @@ export type WorldBuildingResult = {
   treeIndexStart: number;
   treeSize: number;
   /**
-   * Per height of LOW_BUILDING_HEIGHTS, where the buildings lower than it start in the indices: they run to
-   * treeIndexStart, so a draw of the first lowIndexStarts[i] indices leaves them (and the trees) out.
+   * Where the buildings lower than FLAT_BUILDING_HEIGHT start in the indices: they run to treeIndexStart, so a draw of
+   * the first lowIndexStart indices leaves them (and the trees) out.
    */
-  lowIndexStarts: number[];
+  lowIndexStart: number;
   /** The ray tracing data of the buildings, null without buildings. See CityScene. */
   trace: CityTraceBlock | null;
+  /**
+   * The same without the buildings lower than FLAT_BUILDING_HEIGHT (the trees are in it): for a tile whose low buildings
+   * are flat (their roofs in the ground atlas), see WorldTileStreamer.flatFromLevel. trace itself when there are none.
+   */
+  tallTrace: CityTraceBlock | null;
   buildings: BuildingInfo[];
   min: [number, number, number];
   max: [number, number, number];
@@ -700,10 +705,12 @@ class RibbonScratch {
 const WALL_TOUCH_M = .05;
 
 /**
- * The heights (m over the ground) under which a building counts as low, see WorldBuildingResult.lowIndexStarts: the
- * buildings under the last are in the order of their height, the ones from it up by their top (see buildBuildings).
+ * The height (m over the ground) under which a building counts as low: far away its roof goes into the ground atlas and
+ * it leaves the ray tracing, see WorldBuildingResult.lowIndexStart. Amsterdam at 1.7 km, the low ones left out of the
+ * gBuffer: 4K 0.365 -> 0.303 ms, Galaxy S23 1.46 -> 0.875 ms at 20 m, and little more above it (most buildings there
+ * are 10 to 20 m; at 10 m 0.319 and 1.19, at 15 m 0.310 and 1.06)
  */
-export const LOW_BUILDING_HEIGHTS = [10, 15, 20, 25, 30, 40];
+export const FLAT_BUILDING_HEIGHT = 20;
 
 export function buildBuildings(
   vt: VectorTile,
@@ -817,14 +824,11 @@ export function buildBuildings(
   // The tallest first: seen from above they are in front, so the depth test drops the covered roofs and walls of the
   // lower parts after them before they are shaded (a tower is a stack of parts with roofs inside the parts over them)
   // -1, 0 or 1, not the difference: a double returned from the function is a number on the heap, per comparison. The
-  // low ones (under the last of LOW_BUILDING_HEIGHTS) after them by their height over the ground, so the ones under
-  // each of those heights are the last buildings (see WorldBuildingResult.lowIndexStarts)
-  const lowest = LOW_BUILDING_HEIGHTS[LOW_BUILDING_HEIGHTS.length - 1];
+  // low ones (under FLAT_BUILDING_HEIGHT) after all the others: the last buildings, see WorldBuildingResult.lowIndexStart
   footprints.sort((a, b) => {
-    const lowA = a.heightM < lowest, lowB = b.heightM < lowest;
+    const lowA = a.heightM < FLAT_BUILDING_HEIGHT, lowB = b.heightM < FLAT_BUILDING_HEIGHT;
     if (lowA !== lowB) return lowA ? 1 : -1;
-    const ka = lowA ? a.heightM : a.top, kb = lowB ? b.heightM : b.top;
-    return kb > ka ? 1 : kb < ka ? -1 : 0;
+    return b.top > a.top ? 1 : b.top < a.top ? -1 : 0;
   });
 
   // The trees: boxes like the buildings, in the same mesh and wall atlas, see worldTrees.ts. The ray tracing block has a
@@ -896,16 +900,12 @@ export function buildBuildings(
   let walls = false;
   // where the triangles of the trees start, see WorldBuildingResult.treeIndexStart
   let treeIndexStart = -1;
-  // see WorldBuildingResult.lowIndexStarts: -1 until the first building under the height
-  const lowIndexStarts = LOW_BUILDING_HEIGHTS.map(() => -1);
+  // see WorldBuildingResult.lowIndexStart: -1 until the first low building
+  let lowIndexStart = -1;
 
   footprints.forEach((fp, fi) => {
     if (fi === treeStart) treeIndexStart = indices.length;
-    if (fi < treeStart) {
-      for (let h = 0; h < LOW_BUILDING_HEIGHTS.length; h++) {
-        if (lowIndexStarts[h] < 0 && fp.heightM < LOW_BUILDING_HEIGHTS[h]) lowIndexStarts[h] = indices.length;
-      }
-    }
+    if (fi < treeStart && lowIndexStart < 0 && fp.heightM < FLAT_BUILDING_HEIGHT) lowIndexStart = indices.length;
     const { coords, holes, ringStarts, ringEnds, base: baseN, top: topN, roofChart, id, roof } = fp;
     const atlas = layout.edgeAtlas;
     // the index of the first point of the footprint in the arrays per point, and of its first atlas float
@@ -984,14 +984,20 @@ export function buildBuildings(
   // The ground plane of the ray tracing is the ground quad (y 0), the layers lie a few cm over it (see LAYER_GAP). On
   // the terrain the bases are on the ground already
   const buildingFootprints = footprints.slice(0, treeStart);
-  const trace = buildTraceBlock(buildingFootprints, traceTrees, terrain ? null : 0,
-    { layout, pointStarts, edgeBottoms, treeFootprints: footprints.slice(treeStart), treeStart }, buildingFootprints.map((fp) => fp.id));
+  const traceAtlas = { layout, pointStarts, edgeBottoms, treeFootprints: footprints.slice(treeStart), treeStart };
+  const trace = buildTraceBlock(buildingFootprints, traceTrees, terrain ? null : 0, traceAtlas, buildingFootprints.map((fp) => fp.id));
+  // the tall ones are the first footprints: the arrays per point and the trees of traceAtlas hold for them as they are
+  let tallCount = buildingFootprints.findIndex((fp) => fp.heightM < FLAT_BUILDING_HEIGHT);
+  if (tallCount < 0) tallCount = buildingFootprints.length;
+  const tall = buildingFootprints.slice(0, tallCount);
+  const tallTrace = tallCount === buildingFootprints.length ? trace
+    : buildTraceBlock(tall, traceTrees, terrain ? null : 0, traceAtlas, tall.map((fp) => fp.id));
   const { interleaved, quantization } = interleaveVertices(verts, min, max);
   if (treeIndexStart < 0) treeIndexStart = indices.length;
-  for (let h = 0; h < lowIndexStarts.length; h++) if (lowIndexStarts[h] < 0) lowIndexStarts[h] = treeIndexStart;
+  if (lowIndexStart < 0) lowIndexStart = treeIndexStart;
   return {
     vertexCount: verts.count, quantization, interleaved,
-    indices: indices.finish(verts.count <= 65536), treeIndexStart, treeSize, lowIndexStarts, trace, buildings, min, max,
+    indices: indices.finish(verts.count <= 65536), treeIndexStart, treeSize, lowIndexStart, trace, tallTrace, buildings, min, max,
     atlasSize: walls ? atlasSize : null, wallTile: [layout.tileX, layout.tileY],
   };
 }

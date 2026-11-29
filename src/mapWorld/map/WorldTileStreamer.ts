@@ -17,6 +17,7 @@ import type { LatLngBounds, TileCoord } from './geo';
 import type { BuildingInfo } from './worldGeometryCore';
 import type { LayerRuntime } from '../rendering/layerDefs';
 import type { WorldBuildingResult, WorldTileResult } from './worldGeometryCore';
+import type { CityTraceBlock } from '../city/cityLayout';
 import type { WallAtlasMeshData } from '../debug/WallAtlasView';
 import OpenFreeMapTileService from './OpenFreeMapTileService';
 import WorldWorkerPool from './WorldWorkerPool';
@@ -200,7 +201,9 @@ export default class WorldTileStreamer {
   // streamTiles left out tiles that want a coarser ground (see there): it runs again once the streamer is idle
   private coarserHeldBack = false;
   private loadedCityTiles: Map<string, {
-    mesh: Mesh | null; slot: number; wallTile: [number, number]; quantization: number[]; treeIndexStart: number; treeSize: number; lowIndexStarts: number[];
+    mesh: Mesh | null; slot: number; wallTile: [number, number]; quantization: number[]; treeIndexStart: number; treeSize: number;
+    // see WorldBuildingResult.lowIndexStart, trace and tallTrace. flat: tallTrace is the one in the CityScene, see flatFromLevel
+    lowIndexStart: number; trace: CityTraceBlock | null; tallTrace: CityTraceBlock | null; rect: TileRect; flat: boolean;
   }> = new Map();
   // the tiles the workers are at, with the job of the pool (see loadTile)
   private inFlight: Map<string, { terrain: boolean; city: boolean; job: number; entry: QueuedTile }> = new Map();
@@ -235,9 +238,14 @@ export default class WorldTileStreamer {
   // per mesh where its trees start in the indices and their size, see WorldBuildingResult.treeIndexStart
   public cityMeshTreeStarts: number[] = [];
   private cityMeshTreeSizes: number[] = [];
-  // per mesh its tile key and where its low buildings start, see WorldBuildingResult.lowIndexStarts
+  // per mesh its tile key, and where its flat buildings start: its low ones (WorldBuildingResult.lowIndexStart) when the
+  // tile is flat (see flatFromLevel), else its trees (none)
   public cityMeshKeys: string[] = [];
-  public cityMeshLowStarts: number[][] = [];
+  public cityMeshFlatStarts: number[] = [];
+  // the city tiles at this level of the ground (see terrainLevel) and up are flat: their low buildings out of the ray
+  // tracing (tallTrace in the CityScene), their roofs in the ground atlas (MapGeometry). Infinity: none. A stable rule,
+  // not the atlas's per frame one: a change of the CityScene resets the lightmap around the tile
+  public flatFromLevel = Infinity;
   // the meshes whose trees cullTrees left out
   public culledTreeMeshes = 0;
   // The mesh data of the last finalized city tile with walls: the wallAtlas drawMode, see WallAtlasView, which makes a
@@ -500,10 +508,37 @@ export default class WorldTileStreamer {
     return buildings ? buildings[featureId] ?? null : null;
   }
 
+  // whether a city tile is flat by the level of its ground, see flatFromLevel
+  private isFlat(key: string): boolean {
+    return (this.terrainLevels.get(key) ?? 0) >= this.flatFromLevel;
+  }
+
+  /**
+   * The city tiles whose ground level crossed flatFromLevel (or that param) switch their block in the CityScene (which
+   * resets the lightmap around them) and their flat range (cityMeshFlatStarts). The image starts over, the shadow
+   * cascades are drawn again.
+   */
+  private updateFlatTiles(): void {
+    let changed = false;
+    for (const [key, tile] of this.loadedCityTiles) {
+      const flat = this.isFlat(key);
+      if (flat === tile.flat) continue;
+      tile.flat = flat;
+      // without low buildings the 2 are the same and so is the range: nothing changes
+      if (tile.tallTrace === tile.trace) continue;
+      this.cityScene?.addTile(key, flat ? tile.tallTrace : tile.trace, tile.rect);
+      changed = true;
+    }
+    if (!changed) return;
+    this.cityTilesChanged = true;
+    this.rebuildCityMeshes();
+  }
+
   // --- per frame ---------------------------------------------------------------
 
   public update(_dt: number): void {
     if (this.timings) this.frameStart = jobClock();
+    this.updateFlatTiles();
     const pivotPos = this.camera.pivot.position;
     const euler = this.camera.euler;
     const moveDist = Vector3.distance(pivotPos, this.lastStreamPos);
@@ -988,11 +1023,13 @@ export default class WorldTileStreamer {
       }
       const slot = this.freeSlots.length > 0 ? this.freeSlots.pop()! : this.nextSlot++;
       this.slotBuildings[slot] = result.buildings;
+      const rect = this.tileRect(result.wallTile[0], result.wallTile[1]);
+      const flat = this.isFlat(key);
       this.loadedCityTiles.set(key, {
         mesh, slot, wallTile: result.wallTile, quantization: result.quantization, treeIndexStart: result.treeIndexStart, treeSize: result.treeSize,
-        lowIndexStarts: result.lowIndexStarts ?? [],
+        lowIndexStart: result.lowIndexStart, trace: result.trace, tallTrace: result.tallTrace, rect, flat,
       });
-      this.cityScene?.addTile(key, result.trace, this.tileRect(result.wallTile[0], result.wallTile[1]));
+      this.cityScene?.addTile(key, flat ? result.tallTrace : result.trace, rect);
       // A tile ahead of the view whose buildings change nothing in it: the image goes on converging (the lightmap resets
       // the texels around it when it updates next, see CityScene). Else the accumulation of the image starts over
       if (!margin || this.reachesView(result.min, result.max)) this.cityTilesChanged = true;
@@ -1026,7 +1063,7 @@ export default class WorldTileStreamer {
     this.cityMeshTreeStarts.length = 0;
     this.cityMeshTreeSizes.length = 0;
     this.cityMeshKeys.length = 0;
-    this.cityMeshLowStarts.length = 0;
+    this.cityMeshFlatStarts.length = 0;
     for (const [key, tile] of this.loadedCityTiles) {
       if (!tile.mesh) continue;
       this.cityMeshes.push(tile.mesh);
@@ -1037,7 +1074,7 @@ export default class WorldTileStreamer {
       this.cityMeshTreeStarts.push(tile.treeIndexStart);
       this.cityMeshTreeSizes.push(tile.treeSize);
       this.cityMeshKeys.push(key);
-      this.cityMeshLowStarts.push(tile.lowIndexStarts);
+      this.cityMeshFlatStarts.push(tile.flat ? tile.lowIndexStart : tile.treeIndexStart);
     }
   }
 

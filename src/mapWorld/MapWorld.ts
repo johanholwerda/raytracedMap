@@ -392,7 +392,7 @@ export default class MapWorld {
       cityTilesChanged: streamer.consumeCityTilesChanged(),
       groundChanged: streamer.consumeGroundChanged(),
       city: map.visibleCity,
-      shadowCasters: { meshes: streamer.cityMeshes, quantization: streamer.cityMeshQuantization },
+      shadowCasters: { meshes: streamer.cityMeshes, quantization: streamer.cityMeshQuantization, flatStarts: streamer.cityMeshFlatStarts, treeStarts: streamer.cityMeshTreeStarts },
       lastCityTile: streamer.lastCityTile,
       selectedID: this.picker.selectedID,
       shadowsAhead: this.cameraRig.shadowsAhead(),

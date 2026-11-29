@@ -2,7 +2,6 @@ import type Renderer from 'webGPU-framework/renderer/render/Renderer';
 import type WebGPUPreLoader from 'webGPU-framework/renderer/core/WebGPUPreLoader';
 import type Matrix4x4 from 'webGPU-framework/renderer/math/Matrix4x4';
 import Vector3 from 'webGPU-framework/renderer/math/Vector3';
-import type Mesh from 'webGPU-framework/renderer/mesh/Mesh';
 import RenderTexture from 'webGPU-framework/renderer/texture/RenderTexture';
 import type MapCamera from 'webGPU-framework/utils/camera/MapCamera';
 import type ParamBool from 'webGPU-framework/utils/params/ParamBool';
@@ -32,7 +31,7 @@ import TAA from './taa/TAA';
 import TiltShift from './tiltShift/TiltShift';
 import SkyVisibilityLightmap, { LightmapView } from './skyVisibilityLightmap/SkyVisibilityLightmap';
 import type { LightmapBlur } from './skyVisibilityLightmap/SkyVisibilityLightmap';
-import SunShadows from './sun/SunShadows';
+import SunShadows, { type ShadowCasters } from './sun/SunShadows';
 import MapSky from './sky/MapSky';
 import type { ShadowMapAhead } from './sun/ShadowMap';
 
@@ -54,7 +53,7 @@ export type MapFrame = {
   // the building meshes to draw, null while the buildings are hidden
   city: CityMeshes | null;
   // the building meshes that cast shadows into the shadow map (also while hidden)
-  shadowCasters: { meshes: Mesh[]; quantization: number[] };
+  shadowCasters: ShadowCasters;
   // for the wallAtlas drawMode
   lastCityTile: WorldTileStreamer['lastCityTile'];
   // the building the picker selected, -1 without

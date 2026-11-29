@@ -36,7 +36,7 @@ export type AtlasView = {
 
 /**
  * The low buildings of a tile, baked into its slot as their roofs: the indices from first (count of them) of its city
- * mesh, see WorldBuildingResult.lowIndexStarts. quantization and index: the decoding of the mesh, see setMeshQuantization.
+ * mesh, see CityMeshes.flatStarts. quantization and index: the decoding of the mesh, see setMeshQuantization.
  */
 export type AtlasRoofs = { mesh: Mesh; quantization: number[]; index: number; first: number; count: number };
 

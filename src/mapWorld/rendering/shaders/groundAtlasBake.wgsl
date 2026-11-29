@@ -1,7 +1,7 @@
 // A far tile's ground layers for its slot of GroundAtlas (r8uint, see GroundAtlas.ts), from above: the tile's rect in
 // world xz fills the viewport (the slot's size), the layers are drawn bottom first and the last one wins, no depth.
 // They are draped on the ground, the height doesn't matter from above.
-// QUANTIZED: the low buildings of the tile's city mesh after the layers (see WorldBuildingResult.lowIndexStarts), their
+// QUANTIZED: the low buildings of the tile's city mesh after the layers (see CityMeshes.flatStarts), their
 // roofs: a wall is a line from above and has no texels.
 // Out: uniforms.material, the palette index of the layer (or the buildings) + 1 (the target is cleared to 0, the ground
 // without a layer).

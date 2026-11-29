@@ -40,11 +40,11 @@ const SNOW_MATERIAL_LAYER = 'glacier';
 // tiles: per mesh the map tile of its wall atlas, x and y after each other (the uniform wallTile of the gBuffer).
 // quantization: per mesh the decoding of its unorm16 vertices, see setMeshQuantization
 // indexCounts: per mesh the indices to draw, without its trees when they are too small, see WorldTileStreamer.cullTrees.
-// keys: per mesh its tile. lowStarts and treeStarts: per mesh where its low buildings (see MapManager.flatBuildings) and
-// its trees start in the indices, the low ones run to the trees, see WorldBuildingResult.lowIndexStarts
+// keys: per mesh its tile. flatStarts and treeStarts: per mesh where its flat buildings (its low ones when the tile is
+// flat, see WorldTileStreamer.flatFromLevel) and its trees start in the indices, the flat ones run to the trees
 export type CityMeshes = {
   meshes: Mesh[]; slots: number[]; tiles: number[]; quantization: number[]; indexCounts: number[];
-  keys: string[]; lowStarts: number[]; treeStarts: number[];
+  keys: string[]; flatStarts: number[]; treeStarts: number[];
 };
 
 export type DrawStats = { meshCount: number; vertexCount: number; culledCount: number };
@@ -310,7 +310,7 @@ export default class MapGeometry {
 
   /**
    * Before the gBuffer pass (drawGBuffer, drawTriangles): the far tiles into the groundAtlas, see atlasDistance. In passes
-   * of its own, with the roofs of their low buildings (CityMeshes.lowStarts). Returns whether what the gBuffer draws changed.
+   * of its own, with the roofs of their flat buildings (CityMeshes.flatStarts). Returns whether what the gBuffer draws changed.
    */
   // blur: of the tilt-shift, see AtlasView. height: of the gBuffer, in pixels. city: null while the buildings are hidden
   public prepareGBuffer(camera: MapCamera, blur: { slope: number; max: number }, height: number, city: CityMeshes | null): boolean {
@@ -321,7 +321,7 @@ export default class MapGeometry {
     const roofs = (key: string): AtlasRoofs | null => {
       const i = meshOf.get(key);
       if (i === undefined || !city) return null;
-      const first = city.lowStarts[i];
+      const first = city.flatStarts[i];
       return { mesh: city.meshes[i], quantization: city.quantization, index: i, first, count: city.treeStarts[i] - first };
     };
     return this.groundAtlas.update({

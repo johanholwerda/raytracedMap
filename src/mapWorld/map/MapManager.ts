@@ -3,6 +3,7 @@ import type Vector3 from 'webGPU-framework/renderer/math/Vector3';
 import type MapCamera from 'webGPU-framework/utils/camera/MapCamera';
 import type ParamBool from 'webGPU-framework/utils/params/ParamBool';
 import type ParamFloat from 'webGPU-framework/utils/params/ParamFloat';
+import type ParamInt from 'webGPU-framework/utils/params/ParamInt';
 import type ParamGroup from 'webGPU-framework/utils/params/ParamGroup';
 import { type LatLngBounds, DEFAULT_BOUNDS } from './geo';
 import MapProjection from './MapProjection';
@@ -16,7 +17,7 @@ import WorldTileStreamer, { PreviewCamera } from './WorldTileStreamer';
 import ElevationClient from './ElevationClient';
 import TerrainHeightField from './TerrainHeightField';
 import type { CityMeshes } from '../rendering/MapGeometry';
-import { LOW_BUILDING_HEIGHTS } from './worldGeometryCore';
+import { TERRAIN_LOD_MAX } from './terrainGrid';
 import { CAMERA_FOV, CAMERA_NEAR, startCameraView } from '../camera/MapCameraRig';
 import { parseUrlCamera, type UrlCamera } from '../MapUrlSync';
 
@@ -70,12 +71,10 @@ export default class MapManager {
   // the gBuffer 0.60 -> 0.36 ms per frame (no trees: 0.22), the image differs 0.2 / 255 on average, at the horizon:
   // their shadows and the sky visibility of the lightmap keep them
   private treeCullPixels!: ParamFloat;
-  // the buildings lower than this many meters are flat in the tiles whose ground is in the ground atlas: their roofs
-  // baked into it, left out of the gBuffer. The largest of LOW_BUILDING_HEIGHTS up to it, 0 = none. See
-  // CityMeshes.lowStarts. Amsterdam at 1.7 km, leaving them out: mapGBuffer 4K 0.365 -> 0.303 ms, Galaxy S23 1.46 ->
-  // 0.875 at 20 m, little more above it (most buildings there are 10 to 20 m)
-  private flatBuildings!: ParamFloat;
-  private readonly lowStarts: number[] = [];
+  // the city tiles at this level of the ground (WorldTileStreamer.terrainLevel) and up are flat: their buildings under
+  // FLAT_BUILDING_HEIGHT out of the ray tracing and, where the ground atlas has the tile, their roofs in it instead of in
+  // the gBuffer. TERRAIN_LOD_MAX + 1: none. See WorldTileStreamer.flatFromLevel
+  private flatBuildings!: ParamInt;
 
   constructor(private hooks: MapManagerHooks) {}
 
@@ -180,7 +179,9 @@ export default class MapManager {
     } });
     this.tileStreamer.setTreesEnabled(trees.value);
     this.treeCullPixels = layersGroup.addParamFloat('treeCullPixels', 3, 0, 8, { callback: () => this.hooks.onRedraw() });
-    this.flatBuildings = layersGroup.addParamFloat('flatBuildings', 20, 0, 40, { callback: () => this.hooks.onRedraw() });
+    const flat = () => this.tileStreamer.flatFromLevel = this.flatBuildings.value > TERRAIN_LOD_MAX ? Infinity : this.flatBuildings.value;
+    this.flatBuildings = layersGroup.addParamInt('flatBuildings', 1, 0, TERRAIN_LOD_MAX + 1, { callback: () => { flat(); this.hooks.onRedraw(); } });
+    flat();
     // the heights of the ground (ElevationService), off: the flat ground at 0. The tiles load again
     this.elevationParam = layersGroup.addParamBool('elevation', true, { callback: () => this.hooks.onElevationChanged() });
   }
@@ -199,15 +200,9 @@ export default class MapManager {
   public get visibleCity(): CityMeshes | null {
     if (!this.buildingsEnabled) return null;
     const s = this.tileStreamer;
-    // see flatBuildings: the low buildings from the start of the ones under that height (none: from the trees on)
-    let height = -1;
-    LOW_BUILDING_HEIGHTS.forEach((h, i) => { if (h <= (this.flatBuildings?.value ?? 0)) height = i; });
-    const lowStarts = this.lowStarts;
-    lowStarts.length = s.cityMeshes.length;
-    for (let i = 0; i < lowStarts.length; i++) lowStarts[i] = s.cityMeshLowStarts[i][height] ?? s.cityMeshTreeStarts[i];
     return {
       meshes: s.cityMeshes, slots: s.cityMeshSlots, tiles: s.cityMeshTiles, quantization: s.cityMeshQuantization, indexCounts: s.cityMeshIndexCounts,
-      keys: s.cityMeshKeys, lowStarts, treeStarts: s.cityMeshTreeStarts,
+      keys: s.cityMeshKeys, flatStarts: s.cityMeshFlatStarts, treeStarts: s.cityMeshTreeStarts,
     };
   }
 

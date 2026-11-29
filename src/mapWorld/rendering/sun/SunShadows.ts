@@ -17,6 +17,12 @@ import TerrainLayerBuffer from '../TerrainLayerBuffer';
 import TerrainSunMap, { TerrainMaterials } from './TerrainSunMap';
 
 /**
+ * The building meshes that cast the shadows of the shadow map, the decoding of their vertices (see setMeshQuantization),
+ * and per mesh where its flat buildings and its trees start (see CityMeshes.flatStarts): the flat ones are left out.
+ */
+export type ShadowCasters = { meshes: Mesh[]; quantization: number[]; flatStarts: number[]; treeStarts: number[] };
+
+/**
  * The sun: its direction (sunAngleX/Y params) and its cascaded VSM shadow map, with the buildings, the trees and the
  * ground (with elevation) as the casters. The shadowMode param picks where the sun shadows come from (see ShadowMode):
  * this shadow map, or rays against the city of the lightmap (CityScene), per pixel or per lightmap texel, see
@@ -128,9 +134,9 @@ export default class SunShadows {
    * Renders the cascades that need it, returns whether they settled. With ahead the cascades go in front of the camera
    * instead of around its pivot, see ShadowMap.update.
    */
-  // casters: the building meshes and the decoding of their vertices, see setMeshQuantization. ground: the ground meshes,
+  // casters: see ShadowCasters. ground: the ground meshes,
   // null without elevation (the flat ground at 0 is what an empty texel means already)
-  public update(camera: MapCamera, castersChanged: boolean, casters: { meshes: Mesh[]; quantization: number[] }, ground: TerrainLayerBuffer | null,
+  public update(camera: MapCamera, castersChanged: boolean, casters: ShadowCasters, ground: TerrainLayerBuffer | null,
     ahead: ShadowMapAhead | null = null): boolean {
     return this.shadowMap.update(
       this.lightDir,
@@ -141,7 +147,14 @@ export default class SunShadows {
         this.depthMaterial.setMatrix('viewProjection', cam.viewProjection);
         casters.meshes.forEach((mesh, i) => {
           setMeshQuantization(this.depthMaterial, casters.quantization, i);
-          this.renderer.draw(mesh, this.depthMaterial);
+          const flat = casters.flatStarts[i], trees = casters.treeStarts[i];
+          if (flat >= trees) {
+            this.renderer.draw(mesh, this.depthMaterial);
+            return;
+          }
+          // without its flat buildings: their roofs are on the ground, inside them
+          this.renderer.draw(mesh, this.depthMaterial, { indexCount: flat });
+          if (mesh.indexCount > trees) this.renderer.draw(mesh, this.depthMaterial, { firstIndex: trees, indexCount: mesh.indexCount - trees });
         });
         if (ground) {
           this.terrainDepthMaterial.setMatrix('viewProjection', cam.viewProjection);

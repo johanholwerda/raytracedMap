@@ -101,7 +101,9 @@ function build(msg: WorldBuildMessage, port: MessagePort): void {
     if (result.buildings) {
       const b = result.buildings;
       transfers.push(b.interleaved, b.indices.buffer);
-      if (result.buildings.trace) transfers.push(result.buildings.trace.words.buffer, result.buildings.trace.ids.buffer);
+      if (b.trace) transfers.push(b.trace.words.buffer, b.trace.ids.buffer);
+      // the same block when the tile has no low buildings: a buffer can only be in the list once
+      if (b.tallTrace && b.tallTrace !== b.trace) transfers.push(b.tallTrace.words.buffer, b.tallTrace.ids.buffer);
     }
     if (heights) transfers.push(heights.buffer);
     times.buildEnd = jobClock();
