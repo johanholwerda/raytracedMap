@@ -328,11 +328,11 @@ export default class MapWorld {
     this.renderer.canvasManager.pixelRatioMax = settings.pixelRatioMax;
   }
 
-  /** The timeOfDaySettings of the timeOfDay param into the sun angle and the sky, sun and background color params (which the GUI follows). */
+  /** The timeOfDaySettings of the timeOfDay param into the sun angle, exposure and haze params (which the GUI follows). */
   private applyTimeOfDay(): void {
     const settings = timeOfDaySettings[this.timeOfDay.value as TimeOfDay];
     this.applySunAngles();
-    this.mapRenderer.setSkyColors(settings);
+    this.mapRenderer.setTimeOfDay(settings);
   }
 
   /** The sun angles of the timeOfDay param at the latitude of the projection center, see timeOfDaySunAngles. */

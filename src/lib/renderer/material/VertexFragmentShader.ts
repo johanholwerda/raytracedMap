@@ -75,6 +75,8 @@ export default class VertexFragmentShader extends ShaderBase {
   private _stencilReadMask: GPUStencilValue = 0xFF;
   private _stencilWriteMask: GPUStencilValue = 0xFF;
   private _colorWriteFlags: GPUColorWriteFlags = GPUColorWrite.ALL;
+  //per color target, see setTargetWriteMask
+  private targetWriteMasks: (GPUColorWriteFlags | null)[] = [];
 
   public constructor(
     renderer: Renderer,
@@ -242,6 +244,14 @@ export default class VertexFragmentShader extends ShaderBase {
     }
   }
 
+  //the write mask of 1 color target, in place of that of setColorWriteMask. 0: the target keeps what it has, the output of
+  //the shader for it is dropped (no bandwidth). null: back to setColorWriteMask
+  public setTargetWriteMask(target: number, value: GPUColorWriteFlags | null) {
+    if ((this.targetWriteMasks[target] ?? null) === value) return;
+    this.targetWriteMasks[target] = value;
+    this.markDirty();
+  }
+
   //the blend setters take the index of the color target, with multiple render targets every target blends on its own
   public setDefaultBlending(target: number = 0) {
     if (!this.blendStates[target]) return;
@@ -310,7 +320,7 @@ export default class VertexFragmentShader extends ShaderBase {
     const targets: GPUColorTargetState[] = [];
     const formats = renderTarget.formats;
     for (let i = 0; i < formats.length; i++) {
-      const target: GPUColorTargetState = {format: formats[i], writeMask: this._colorWriteFlags};
+      const target: GPUColorTargetState = {format: formats[i], writeMask: this.targetWriteMasks[i] ?? this._colorWriteFlags};
       const blend = this.blendStates[i];
       if (blend) target.blend = blend;
       targets.push(target);
@@ -412,7 +422,7 @@ export default class VertexFragmentShader extends ShaderBase {
       this._topology, this._stripIndexFormat, this._cullMode, this._alphaToCoverageEnabled,
       this._depthWriteEnabled, this._depthCompare, this._depthBias,
       this._stencilCompare, this._stencilFailOp, this._stencilDepthFailOp, this._stencilPassOp, this._stencilReadMask, this._stencilWriteMask,
-      this._colorWriteFlags, JSON.stringify(this.blendStates),
+      this._colorWriteFlags, JSON.stringify(this.targetWriteMasks), JSON.stringify(this.blendStates),
       this.constants.key,
     ].join('_');
   }

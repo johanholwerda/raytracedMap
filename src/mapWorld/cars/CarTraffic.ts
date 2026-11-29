@@ -20,6 +20,8 @@ import RoadGraph, { RoadEdge } from './RoadGraph';
 import { GROUND_TOP_Y, LAYER_GAP } from '../map/worldGeometryCore';
 import skyVisibilityTrace from '../rendering/skyVisibilityLightmap/skyVisibilityTrace.wgsl?raw';
 import terrainSun from '../rendering/sun/terrainSun.wgsl?raw';
+import toneMap from 'webGPU-framework/shaders/toneMap.wgsl?raw';
+import skyAtmosphere from '../rendering/sky/skyAtmosphere.wgsl?raw';
 import CityScene from '../city/CityScene';
 import type TerrainHeightField from '../map/TerrainHeightField';
 import carsShader from './cars.wgsl?raw';
@@ -192,8 +194,9 @@ export default class CarTraffic implements RoadTileSink {
   private createMaterials(suffix: string, perPixel: boolean): CarMaterials {
     const create = (name: string, shadow: boolean) => new VertexFragmentShader(this.renderer, name + suffix, carsShader, {
       // getGBufferDistance (mapGBufferPacking.wgsl is one of them); per car the lightmap lookup is in lightingShader
-      // terrainSun.wgsl: the hills in the way of the sun, which the rays don't trace
-      includes: perPixel ? [...SkyVisibilityLightmap.resolveIncludes, skyVisibilityTrace, terrainSun] : [...SkyVisibilityLightmap.resolveIncludes, terrainSun],
+      // terrainSun.wgsl: the hills in the way of the sun, which the rays don't trace. skyAtmosphere.wgsl: the light of
+      // the sky and the color the fog ends on
+      includes: [...SkyVisibilityLightmap.resolveIncludes, ...(perPixel ? [skyVisibilityTrace] : []), terrainSun, toneMap, skyAtmosphere],
       defines: { SHADOW: shadow, PER_PIXEL: perPixel, ...(perPixel ? CityScene.traceDefines : {}) },
       // drawn every frame: the cars are missing for the frames that the pipeline compiles in, instead of stalling them
       asyncPipeline: true,

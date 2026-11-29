@@ -26,6 +26,7 @@ import CityScene, { type TileRect } from '../city/CityScene';
 import type TerrainLayerBuffer from '../rendering/TerrainLayerBuffer';
 import { jobClock } from './jobTimes';
 import type { JobTimes } from './jobTimes';
+import { TERRAIN_LOD_MAX } from './terrainGrid';
 
 /** What the streamer needs to request tiles and have them built: nothing of the GPU, see WorldTileStreamer.prefetch. */
 export type WorldTileStreamerConfig = {
@@ -79,7 +80,10 @@ export interface RoadTileSink {
 }
 
 /** margin: asked for ahead of the view, not in it (see PREFETCH_MARGIN): not a tile the view waits for. */
-type QueuedTile = { tile: TileCoord; key: string; terrain: boolean; city: boolean; margin: boolean; timing?: TileTiming };
+// terrainLevel: of the ground, see WorldTileStreamer.terrainLevel. relevel: the tile has its ground, at another level
+type QueuedTile = {
+  tile: TileCoord; key: string; terrain: boolean; city: boolean; margin: boolean; terrainLevel: number; relevel: boolean; timing?: TileTiming;
+};
 
 /**
  * The way of a tile from wanted to drawn, see WorldTileStreamer.timings. All times in ms since the epoch (jobClock), 0:
@@ -153,6 +157,19 @@ export default class WorldTileStreamer {
    * and 42, in the drag 53, 135 and 149.
    */
   public static PREFETCH_MARGIN = 1.5;
+  /**
+   * The level of detail of the ground of a tile, see terrainLevel: from this distance from the eye (in tile sizes, the
+   * terrainLod param) on at level 1, from TERRAIN_LOD_STEP times it on at level 2 (TERRAIN_LOD_MAX of terrainGrid.ts).
+   * At 1 (4K, RTX 3080): the view over the IJ in Amsterdam (44 tiles: 8 at level 0, 12 at 1, 24 at 2) had 6.0M indices
+   * of layers instead of 9.6M, its gBuffer pass took 0.41 ms instead of 0.48 ms, the image the same within its noise;
+   * San Francisco downtown 2.4M instead of 3.8M, 0.33 ms instead of 0.37 ms. A view close to the ground has the tiles in
+   * it at level 0.
+   */
+  private static readonly TERRAIN_LOD_DISTANCE = 1;
+  private static readonly TERRAIN_LOD_STEP = 2.5;
+  // a tile keeps its level until its distance is this part past the threshold: the camera moving to and fro over it
+  // doesn't build it again and again
+  private static readonly TERRAIN_LOD_HYSTERESIS = .15;
   // Tallest buildings we expect, used for the tile-vs-frustum test.
   private static readonly MAX_BUILDING_HEIGHT_M = 400;
   // The range of the ground (m, relative to the projection center's) of the tile-vs-frustum test while its elevation tile
@@ -177,6 +194,11 @@ export default class WorldTileStreamer {
 
   // --- tile state ---
   private loadedTerrainTiles: Set<string> = new Set();
+  // the level of detail of the ground of the loaded tiles (see terrainLevel), and the one each tile in view wants
+  private terrainLevels: Map<string, number> = new Map();
+  private terrainWanted: Map<string, number> = new Map();
+  // streamTiles left out tiles that want a coarser ground (see there): it runs again once the streamer is idle
+  private coarserHeldBack = false;
   private loadedCityTiles: Map<string, {
     mesh: Mesh | null; slot: number; wallTile: [number, number]; quantization: number[]; treeIndexStart: number; treeSize: number;
   }> = new Map();
@@ -259,6 +281,8 @@ export default class WorldTileStreamer {
 
   private radiusScaleParam!: ParamFloat;
   private loadOnlyInFrustum!: ParamBool;
+  // see TERRAIN_LOD_DISTANCE, 0: the ground of every tile at its finest
+  private terrainLod: ParamFloat | null = null;
   // How far from the camera the ground loads, in world units: the tiles that reach into the circle around the camera
   // (xz). The buildings load as far as the load distance, but not beyond it. See setViewDistanceMax
   private viewDistanceMax = 8;
@@ -303,6 +327,28 @@ export default class WorldTileStreamer {
     // as far as viewDistanceMax, see setViewDistanceMax
     this.radiusScaleParam = pg.addParamFloat('load distance', WorldTileStreamer.LOAD_DISTANCE, 0.1, 8, params);
     this.loadOnlyInFrustum = pg.addParamBool('loadOnlyInFrustum', true, params);
+    this.terrainLod = pg.addParamFloat('terrainLod', WorldTileStreamer.TERRAIN_LOD_DISTANCE, 0, 4, params);
+  }
+
+  /**
+   * The level of detail of the ground of a tile (TERRAIN_LOD_MAX of terrainGrid.ts), by the distance of the eye to it in
+   * tile sizes: distance in xz to its nearest point, height of the eye over the pivot (which is on the ground). See
+   * TERRAIN_LOD_DISTANCE. current: the level the tile has, kept while the distance is within TERRAIN_LOD_HYSTERESIS of
+   * the threshold. 0 on the flat ground (no grid) and with the terrainLod param at 0.
+   */
+  private terrainLevel(distance: number, height: number, tileSize: number, current?: number): number {
+    const start = this.terrainLod?.value ?? WorldTileStreamer.TERRAIN_LOD_DISTANCE;
+    if (!this.elevation || start <= 0) return 0;
+    const d = Math.hypot(distance, height) / tileSize;
+    const levelAt = (x: number) => {
+      let level = 0;
+      while (level < TERRAIN_LOD_MAX && x > start * WorldTileStreamer.TERRAIN_LOD_STEP ** level) level++;
+      return level;
+    };
+    const level = levelAt(d);
+    if (current === undefined || current === level) return level;
+    const h = WorldTileStreamer.TERRAIN_LOD_HYSTERESIS;
+    return current >= levelAt(d * (1 - h)) && current <= levelAt(d * (1 + h)) ? current : level;
   }
 
   // --- control -----------------------------------------------------------------
@@ -391,6 +437,7 @@ export default class WorldTileStreamer {
     this.heightField?.clear();
     this.roads?.clear();
     this.loadedTerrainTiles.clear();
+    this.terrainLevels.clear();
     this.dropStale();
   }
 
@@ -473,7 +520,11 @@ export default class WorldTileStreamer {
     this.pumpFetchQueue();
     this.applyTileResults();
     this.finalizeCityMeshes();
-    if (this.isIdle()) this.filling = false;
+    if (this.isIdle()) {
+      this.filling = false;
+      // the coarser grounds streamTiles held back for the tiles that were missing
+      if (this.coarserHeldBack) this.needsRestream = true;
+    }
   }
 
   /**
@@ -628,6 +679,7 @@ export default class WorldTileStreamer {
     const tileSize = this.projection.tileSizeMeters(zoom) / this.projection.metersPerUnit;
     const viewDistance = this.viewDistanceMax;
     const eyeOffset = Math.hypot(eye.x - pivot.x, eye.z - pivot.z);
+    const eyeHeight = Math.abs(eye.y - pivot.y);
     const terrainRadius = Math.ceil((viewDistance + eyeOffset) / tileSize) + 1;
     const keep = WorldTileStreamer.KEEP_MARGIN_TILES;
     const keepDistance = viewDistance + keep * tileSize;
@@ -638,7 +690,9 @@ export default class WorldTileStreamer {
 
     this.terrainDesired.clear();
     this.cityDesired.clear();
-    const candidates: (QueuedTile & { visible: number; distSq: number })[] = [];
+    // rank: 0 missing, 1 a finer ground for a tile, 2 a coarser one
+    const candidates: (QueuedTile & { visible: number; rank: number; distSq: number })[] = [];
+    this.terrainWanted.clear();
 
     for (let dx = -outer; dx <= outer; dx++) {
       for (let dy = -outer; dy <= outer; dy++) {
@@ -654,13 +708,20 @@ export default class WorldTileStreamer {
         if (terrainOn && kept) this.terrainDesired.add(key);
         if (cityOn && ring <= cityRadius + keep && kept) this.cityDesired.add(key);
 
-        const needTerrain = terrainOn && inView && !this.loadedTerrainTiles.has(key);
+        // the ground at the level of detail its distance wants (see terrainLevel): missing, or built again at it
+        const loadedLevel = this.terrainLevels.get(key);
+        const terrainLevel = terrainOn && inView ? this.terrainLevel(distance, eyeHeight, tileSize, loadedLevel) : 0;
+        if (terrainOn && inView) this.terrainWanted.set(key, terrainLevel);
+        const missingTerrain = terrainOn && inView && !this.loadedTerrainTiles.has(key);
+        const relevel = loadedLevel !== undefined && terrainOn && inView && loadedLevel !== terrainLevel;
+        const needTerrain = missingTerrain || relevel;
         const needCity = cityOn && ring <= cityRadius && inView && !this.loadedCityTiles.has(key) && !this.cityReadyQueued(key);
         if (!needTerrain && !needCity) continue;
         const request = this.inFlight.get(key);
         if (request || this.resultQueue.has(key)) {
-          // asked for ahead of the view, and in it now: the view waits for it
-          if (request?.entry.margin && this.tileVisible(tile, bounds, request.city ? WorldTileStreamer.MAX_BUILDING_HEIGHT_M : 1)) {
+          // asked for ahead of the view, and in it now: the view waits for it. Not for another level of a ground it has
+          if (request?.entry.margin && !request.entry.relevel &&
+            this.tileVisible(tile, bounds, request.city ? WorldTileStreamer.MAX_BUILDING_HEIGHT_M : 1)) {
             request.entry.margin = false;
             this.pool.prioritize(request.job);
             if (request.entry.timing) request.entry.timing.visible = jobClock();
@@ -674,7 +735,23 @@ export default class WorldTileStreamer {
         const height = needCity ? WorldTileStreamer.MAX_BUILDING_HEIGHT_M : 1;
         const visible = this.tileVisible(tile, bounds, height) ? 0 : prefetch && this.tileVisible(tile, bounds, height, this.wideFrustum) ? 1 : 2;
         if (frustumOnly && visible === 2) continue;
-        candidates.push({ tile, key, terrain: needTerrain, city: needCity, margin: visible > 0, visible, distSq: dx * dx + dy * dy });
+        // only another level of the ground it has: the view isn't missing anything, so it goes after the tiles that are
+        // (as margin: fetched at a low priority, and the view counts as complete without it)
+        const onlyRelevel = relevel && !needCity;
+        const rank = !onlyRelevel ? 0 : terrainLevel < loadedLevel! ? 1 : 2;
+        candidates.push({
+          tile, key, terrain: needTerrain, city: needCity, margin: visible > 0 || onlyRelevel, terrainLevel, relevel: onlyRelevel,
+          visible, rank, distSq: dx * dx + dy * dy,
+        });
+      }
+    }
+    // A coarser ground only saves GPU time: not while tiles are missing or need a finer one, which compete for the workers
+    this.coarserHeldBack = false;
+    if (candidates.some((c) => c.rank < 2)) {
+      for (let i = candidates.length - 1; i >= 0; i--) {
+        if (candidates[i].rank !== 2) continue;
+        candidates.splice(i, 1);
+        this.coarserHeldBack = true;
       }
     }
 
@@ -688,6 +765,7 @@ export default class WorldTileStreamer {
       for (const key of terrainRemove) {
         this.heightField?.removeTile(key);
         this.loadedTerrainTiles.delete(key);
+        this.terrainLevels.delete(key);
         this.roads?.removeTile(key);
       }
     }
@@ -704,10 +782,11 @@ export default class WorldTileStreamer {
       this.inFlight.delete(key);
     }
 
-    // Visible first, then nearest first. Replaces the old queue so tiles the
-    // camera moved away from are never fetched.
-    candidates.sort((a, b) => (a.visible !== b.visible ? a.visible - b.visible : a.distSq - b.distSq));
-    this.fetchQueue = candidates.map(({ tile, key, terrain, city, margin }) => ({ tile, key, terrain, city, margin }));
+    // Missing in view first, then a finer ground, then missing in the margin around the view, then a coarser ground. Each
+    // nearest first. Replaces the old queue so tiles the camera moved away from are never fetched.
+    const order = (c: { rank: number; visible: number }) => c.rank === 0 ? c.visible * 2 : c.rank === 1 ? 1 : 5;
+    candidates.sort((a, b) => (order(a) !== order(b) ? order(a) - order(b) : a.distSq - b.distSq));
+    this.fetchQueue = candidates.map(({ tile, key, terrain, city, margin, terrainLevel, relevel }) => ({ tile, key, terrain, city, margin, terrainLevel, relevel }));
     if (this.timings) {
       // since when each tile that waits for its request is wanted: from the first frame it was, until it isn't
       const wantedAt = new Map<string, number>();
@@ -741,7 +820,7 @@ export default class WorldTileStreamer {
     const url = this.tiles.tileUrl(tile);
     const job = this.pool.start({
       url, tile, bounds: this.projection.bounds, wantTerrain: entry.terrain, wantBuildings: entry.city, wantTrees: this.treesEnabled,
-      elevation: this.elevation !== null, margin: entry.margin,
+      elevation: this.elevation !== null, margin: entry.margin, terrainLevel: entry.terrainLevel,
     });
     this.inFlight.set(key, { terrain: entry.terrain, city: entry.city, job: job.id, entry });
     // not after a clear, and not when the job was cancelled (the tile may be asked for again by then, as another job)
@@ -788,7 +867,17 @@ export default class WorldTileStreamer {
   /** Returns the bytes of the ground it uploaded. */
   private onTileResult(key: string, entry: QueuedTile, result: WorldTileResult | null, heights: Float32Array | null): number {
     let bytes = 0;
-    if (entry.terrain && this.terrainStreamingEnabled && this.terrainDesired.has(key) && !this.loadedTerrainTiles.has(key)) {
+    // A tile without its ground takes any level, a tile with it only the level it wants now: a request made before the
+    // camera moved on can come in after it, a coarse ground near the camera
+    const loaded = this.loadedTerrainTiles.has(key);
+    const replace = loaded && this.terrainLevels.get(key) !== entry.terrainLevel && this.terrainWanted.get(key) === entry.terrainLevel;
+    if (entry.terrain && this.terrainStreamingEnabled && this.terrainDesired.has(key) && (!loaded || replace)) {
+      if (replace) {
+        // the ground of the other level out, of every layer (a layer may be empty at the new one). The roads stay: they
+        // are the same lines at every level, on whatever ground the height field has
+        for (const layer of this.layers) layer.buffer.removeTile(key);
+        this.ground?.removeTile(key);
+      }
       const terrain = result?.terrain;
       if (terrain) {
         for (const layer of this.layers) {
@@ -803,11 +892,12 @@ export default class WorldTileStreamer {
         this.groundChanged = true;
         bytes += result.ground.vertices.byteLength + result.ground.indices.byteLength;
       }
-      if (heights) this.heightField?.addTile(entry.tile, heights);
+      if (heights) this.heightField?.addTile(entry.tile, heights, result?.groundFlags ?? null);
       if (terrain && LogGL.ENABLED) this.logGroundMemory(key);
-      if (result?.roads?.length) this.roads?.addTile(key, result.roads);
+      if (result?.roads?.length && !replace) this.roads?.addTile(key, result.roads);
       // Empty tiles are recorded too, so they aren't re-requested.
       this.loadedTerrainTiles.add(key);
+      this.terrainLevels.set(key, entry.terrainLevel);
       if (entry.timing) this.drawnGround.push(entry.timing);
     }
 
@@ -818,9 +908,12 @@ export default class WorldTileStreamer {
       this.cityReadyQueue.push({ key, result: buildings as WorldBuildingResult, margin: entry.margin, timing: entry.timing });
     }
 
-    // Something toggled on while this request was in flight: stream again.
+    // Something toggled on while this request was in flight, or the ground came at a level the tile no longer wants:
+    // stream again.
+    const wanted = this.terrainWanted.get(key);
     if (
       (this.terrainStreamingEnabled && this.terrainDesired.has(key) && !this.loadedTerrainTiles.has(key)) ||
+      (this.terrainStreamingEnabled && wanted !== undefined && this.terrainLevels.get(key) !== wanted) ||
       (this.cityStreamingEnabled && this.cityDesired.has(key) && !this.loadedCityTiles.has(key) && !this.cityReadyQueued(key))
     ) {
       this.needsRestream = true;

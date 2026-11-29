@@ -11,8 +11,11 @@ import MapCamera from 'webGPU-framework/utils/camera/MapCamera';
 import Frustum from 'webGPU-framework/utils/camera/Frustum';
 import hash from 'webGPU-framework/shaders/hash.wgsl?raw';
 import overdraw from '../debug/overdraw.wgsl?raw';
+import triangles from '../debug/triangles.wgsl?raw';
 import terrainNormal from './shaders/terrainNormal.wgsl?raw';
 import forwardShading from './shaders/shading.wgsl?raw';
+import toneMap from 'webGPU-framework/shaders/toneMap.wgsl?raw';
+import skyAtmosphere from './sky/skyAtmosphere.wgsl?raw';
 import { LayerRuntime } from './layerDefs';
 import TerrainLayerBuffer from './TerrainLayerBuffer';
 import BoundingBoxViewer, { BBoxEntry } from '../debug/BoundingBoxViewer';
@@ -70,6 +73,10 @@ export default class MapGeometry {
   private overdrawMaterial: VertexFragmentShader;
   // the building meshes, with their unorm16 vertices
   private overdrawCityMaterial: VertexFragmentShader;
+  // drawTriangles: the ground and its layers, and the buildings. Made on its first call, so the other modes don't
+  // compile them
+  private trianglesMaterial: VertexFragmentShader | null = null;
+  private trianglesCityMaterial: VertexFragmentShader | null = null;
   // the materials of drawMaterialMap: per layer (parallel to layers), and the ground
   private materialMapLayerMaterials: VertexFragmentShader[] = [];
   private materialMapGroundMaterial: VertexFragmentShader;
@@ -105,12 +112,12 @@ export default class MapGeometry {
 
     const createForwardMaterial = (color: Vector3, cullMode: GPUCullMode, city = false, snowy = false) => {
       const material = new VertexFragmentShader(renderer, 'osm', forwardShading, {
-        includes: city ? [hash] : snowy ? [hash, terrainNormal, snow] : [hash, terrainNormal],
+        includes: [toneMap, skyAtmosphere, ...(city ? [hash] : snowy ? [hash, terrainNormal, snow] : [hash, terrainNormal])],
         // SKY_ALBEDO: the sky term with the albedo, like the deferred shading. TREE_COLORS: the albedos of the trees.
         // TERRAIN_NORMALS: the ground's smooth normal from .w, the buildings keep the flat one of the triangle. SNOW: the
-        // snow above the snow line, see setSnow
-        defines: city ? { FEATURE_IDS: true, SKY_ALBEDO: true, TREE_COLORS: true, QUANTIZED: true }
-          : snowy ? { SKY_ALBEDO: true, TERRAIN_NORMALS: true, SNOW: true } : { SKY_ALBEDO: true, TERRAIN_NORMALS: true },
+        // snow above the snow line, see setSnow. SKY_ATMOSPHERE: the light of the sky and the fog of the atmosphere (MapSky)
+        defines: { SKY_ATMOSPHERE: true, ...(city ? { FEATURE_IDS: true, SKY_ALBEDO: true, TREE_COLORS: true, QUANTIZED: true }
+          : snowy ? { SKY_ALBEDO: true, TERRAIN_NORMALS: true, SNOW: true } : { SKY_ALBEDO: true, TERRAIN_NORMALS: true }) },
       });
       if (city) {
         material.setBuffer('materialPalette', gBuffer.paletteBuffer);
@@ -286,19 +293,22 @@ export default class MapGeometry {
     this.drawGround(camera, this.forwardLayerMaterials, this.forwardGroundMaterial);
   }
 
-  /** The layers top first (layerMaterials parallel to layers), the ground (quad or meshes) under them last. */
+  /**
+   * The layers top first (layerMaterials parallel to layers), the ground (quad or meshes) under them last. The tiles of
+   * the layers and the ground meshes culled to the frustum, see TerrainLayerBuffer.drawVisible
+   */
   private drawGround(camera: MapCamera, layerMaterials: VertexFragmentShader[], groundMaterial: VertexFragmentShader): void {
     const stats = this.stats;
     for (let j = this.layers.length - 1; j >= 0; j--) {
       const layer = this.layers[j];
       if (!layer.enabled.value || layer.buffer.vertexCount === 0) continue;
-      layer.buffer.draw(layerMaterials[j]);
+      layer.buffer.drawVisible(layerMaterials[j], this.frustum);
       stats.meshCount++;
       stats.vertexCount += layer.buffer.vertexCount;
     }
     if (this.elevation) {
       if (this.groundBuffer.vertexCount === 0) return;
-      this.groundBuffer.draw(groundMaterial);
+      this.groundBuffer.drawVisible(groundMaterial, this.frustum);
       stats.meshCount++;
       stats.vertexCount += this.groundBuffer.vertexCount;
       return;
@@ -363,6 +373,25 @@ export default class MapGeometry {
         this.renderer.draw(mesh, this.overdrawCityMaterial, { indexCount: city.indexCounts[i] });
       });
     }
+  }
+
+  /**
+   * DrawMode.Triangles: what the gBuffer draws (the buildings, the layers and the ground, culled and in the same order),
+   * every triangle in a color of its own (triangles.wgsl), straight to the screen with its depth.
+   */
+  public drawTriangles(camera: MapCamera, city: CityMeshes | null): void {
+    if (!this.trianglesMaterial || !this.trianglesCityMaterial) {
+      this.trianglesMaterial = new VertexFragmentShader(this.renderer, 'triangles', triangles);
+      // the ground draws both sides (see the gBuffer), the layers don't need culling either
+      this.trianglesMaterial.cullMode = 'none';
+      this.trianglesCityMaterial = new VertexFragmentShader(this.renderer, 'triangles', triangles, { defines: { QUANTIZED: true } });
+    }
+    const material = this.trianglesMaterial, cityMaterial = this.trianglesCityMaterial;
+    material.setMatrix('viewProjection', camera.viewProjection);
+    cityMaterial.setMatrix('viewProjection', camera.viewProjection);
+    this.renderer.startRenderPass();
+    if (city) this.drawBuildings(camera, city, -1, cityMaterial);
+    this.drawGround(camera, this.layers.map(() => material), material);
   }
 
   /** In the current pass, without the depth of the scene: a debug view. */

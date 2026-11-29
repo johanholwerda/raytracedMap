@@ -24,6 +24,7 @@ import terrainSun from '../sun/terrainSun.wgsl?raw';
 import terrainReflection from './terrainReflection.wgsl?raw';
 import terrainHorizonLookup from './terrainHorizonLookup.wgsl?raw';
 import WaterTerrainHorizon from './WaterTerrainHorizon';
+import skyAtmosphere from '../sky/skyAtmosphere.wgsl?raw';
 
 /**
  * Shades the gBuffer of MapWorld into the scene color, once per pixel: see deferredShading.wgsl. The materials take
@@ -47,7 +48,7 @@ export default class DeferredShading {
   constructor(renderer: Renderer) {
     this.renderer = renderer;
     this.material = new VertexFragmentShader(renderer, 'mapDeferredShading', shader, {
-      includes: [toneMap, r2, cameraRay, ...SkyVisibilityLightmap.resolveIncludes, waterReflection, waterReflectionColor, skyVisibilityTrace, cityTraceDistance, terrainSun,
+      includes: [toneMap, skyAtmosphere, r2, cameraRay, ...SkyVisibilityLightmap.resolveIncludes, waterReflection, waterReflectionColor, skyVisibilityTrace, cityTraceDistance, terrainSun,
         terrainReflection, terrainHorizonLookup],
       defines: CityScene.traceDefines,
       // about 600 ms to compile on a cold shader cache: the first frames are empty instead of stalled

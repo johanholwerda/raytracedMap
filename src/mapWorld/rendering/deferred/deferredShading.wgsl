@@ -11,8 +11,9 @@
 // The sun shadows (SUN_SHADOWS) are the VSM cascades, a ray to the sun traced against the same city (getRayTracedShadow),
 // or the sun visibility the lightmap texels hold (the zw of getLightmapLookup: from the half resolution samples, or in
 // the lookup of the sky visibility).
-// Needs hash.wgsl, r2.wgsl, toneMap.wgsl, cameraRay.wgsl, waterReflection.wgsl, waterReflectionColor.wgsl, skyVisibilityTrace.wgsl and the includes of the lightmap resolve (see SkyVisibilityLightmap.resolveIncludes):
-// the lightmap holds the part of the sky a point sees, times the sky color here
+// The sky, the light of the sky and the end of the fog come from the atmosphere (skyAtmosphere.wgsl, see MapSky.ts).
+// Needs hash.wgsl, r2.wgsl, toneMap.wgsl, cameraRay.wgsl, skyAtmosphere.wgsl, waterReflection.wgsl, waterReflectionColor.wgsl, skyVisibilityTrace.wgsl and the includes of the lightmap resolve (see SkyVisibilityLightmap.resolveIncludes):
+// the lightmap holds the part of the sky a point sees, times the light of the sky its normal faces here
 
 struct Uniforms {
   inverseProjection : mat4x4<f32>,
@@ -23,9 +24,20 @@ struct Uniforms {
   cameraPosition : vec3<f32>,
   resolution : vec2<f32>,
   lightDirection : vec3<f32>,
-  skyColor : vec3<f32>,
-  sunColor : vec3<f32>,
-  backgroundColor : vec3<f32>,
+  // the radiance of the sun at the ground, linear (MapSky.sunLight)
+  sunLight : vec3<f32>,
+  // scales the light of the sky on the surfaces (not the sky itself), see getSkyLight
+  skyLight : f32,
+  // the light of the sky in spherical harmonics, see getSkyLight of skyAtmosphere.wgsl (MapSky)
+  skySH0 : vec3<f32>,
+  skySH1 : vec3<f32>,
+  skySH2 : vec3<f32>,
+  skySH3 : vec3<f32>,
+  skySH4 : vec3<f32>,
+  skySH5 : vec3<f32>,
+  skySH6 : vec3<f32>,
+  skySH7 : vec3<f32>,
+  skySH8 : vec3<f32>,
   distanceFog : f32,
   // where the fog is 1, see getFog
   viewDistanceMax : f32,
@@ -70,9 +82,8 @@ struct Uniforms {
   sunReflection : f32,
   // the phong exponent of the reflection of the sun: higher is a smaller, sharper glint per ripple
   sunReflectionPower : f32,
-  // the sun in the sky: the angular radius of its disc in radians, and the brightness of the glow around it
+  // the sun in the sky: the angular radius of its disc in radians (the glow around it is the haze of the atmosphere)
   sunSize : f32,
-  sunGlow : f32,
   // the angular radius of the sun the soft ray traced shadows sample (SOFT_SHADOWS), in radians
   shadowSunRadius : f32,
   // the SSAO on the sky term (SSAO_SKY), see getSSAO: its amount, and the samples over which it fades in
@@ -195,6 +206,8 @@ struct ShadowMapData {
 @group(0) @binding(28) var terrainMaxHeightsFine : texture_2d<f32>;
 // the horizon of the ground per block of pixels and the color of it, see WaterTerrainHorizon.ts
 @group(0) @binding(29) var terrainHorizon : texture_2d<f32>;
+// the sky of the atmosphere, see skyAtmosphere.wgsl
+@group(0) @binding(30) var<storage, read> skyBuffer : array<vec4<f32>>;
 
 // SSAO_SKY: the part of the sky the SSAO sees around the pixel, relative to an open point (1), like the composite
 // (reprojectedSSAOComposite.wgsl) applies it: faded in over its first samples, times its amount. No fog fade: the fog
@@ -499,24 +512,25 @@ fn getFog(d : f32) -> f32 {
   return 1. - exp(-d * uniforms.distanceFog) * end;
 }
 
-// The background color with the sun disc and a glow around it, in the sun color brightened to its strongest channel.
-// The edge of the disc is soft over a fixed angle (no fwidth: the sky branch is not uniform control flow), the TAA
-// smooths it further.
-fn getSky(coord : vec2<u32>) -> vec3<f32> {
-  let uv = (vec2<f32>(coord) + .5) / uniforms.resolution;
-  return getSkyColor(getRay(uv * 2. - 1.), true);
+// a linear color as it goes on the screen, see toDisplay of skyAtmosphere.wgsl
+fn finish(c : vec3<f32>) -> vec3<f32> {
+  return toDisplay(c, uniforms.exposure, uniforms.contrast, TONE_MAP);
 }
 
-// the sky along rd, as getSky draws it (gamma space): with the disc of the sun, or only its glow (the water: the glints
-// are its disc)
-fn getSkyColor(rd : vec3<f32>, withDisc : bool) -> vec3<f32> {
-  let angle = acos(clamp(dot(rd, uniforms.lightDirection), -1., 1.));
-//  let sunTint = uniforms.sunColor / max(max(max(uniforms.sunColor.r, uniforms.sunColor.g), uniforms.sunColor.b), 1e-4);
-  let sunTint = uniforms.sunColor * 4.;
-  let disc = select(0., 1. - smoothstep(uniforms.sunSize * .85, uniforms.sunSize, angle), withDisc);
-  let glow = uniforms.sunGlow * exp(-angle / max(uniforms.sunSize * 4., 1e-4));
-  let c = uniforms.backgroundColor + sunTint * glow;
-  return min(mix(c, sunTint, disc), vec3<f32>(1.));
+// The sky of the pixel at coord, with the disc of the sun: below the horizon (past the edge of the map) the sky at the
+// horizon, which the fog ends on
+fn getSky(coord : vec2<u32>) -> vec3<f32> {
+  let uv = (vec2<f32>(coord) + .5) / uniforms.resolution;
+  let rd = getRay(uv * 2. - 1.);
+  if (rd.y <= 0.) {
+    return getSkyFogColor(rd);
+  }
+  return finish(getSkyRadiance(rd) + uniforms.sunLight * (getSunDisc(rd, uniforms.sunSize) * SUN_DISC_BRIGHTNESS));
+}
+
+// The color the fog of a point the camera sees along rd ends on: the sky at the horizon behind it, on the screen
+fn getFogColor(rd : vec3<f32>) -> vec3<f32> {
+  return getSkyFogColor(rd);
 }
 
 @fragment
@@ -526,7 +540,7 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
   }
   let coord = vec2<u32>(input.position.xy);
   let g0 = textureLoad(gBufferTexture, coord, 0).xy;
-  // the sky: the background color, like the clear color of the forward pass, with the sun in it
+  // the sky, with the sun in it
   if (g0.x == SURFACE_NONE) {
     return vec4<f32>(getSky(coord), 1.0);
   }
@@ -538,10 +552,10 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
   let world = depthToPosition(d, uv * 2. - 1.);
   // the fog is of the horizontal distance, see getFog
   let fog = getFog(distance(world.xz, uniforms.cameraPosition.xz));
-  // all fog (beyond viewDistanceMax): the background color, which the full shading ends on too (the contrast is before
-  // the fog). Skips the lightmap lookup, the shadows and the reflections. Not in the debug views
+  // all fog (beyond viewDistanceMax): the sky at the horizon behind it, which the full shading ends on too (the
+  // contrast is before the fog). Skips the lightmap lookup, the shadows and the reflections. Not in the debug views
   if (SHADOW_VIEW == 0u && LIGHTMAP_VIEW == 0u && fog >= 1.) {
-    let fogged = uniforms.backgroundColor;
+    let fogged = getFogColor(world - uniforms.cameraPosition);
     return vec4<f32>(select(fogged, mix(fogged, vec3<f32>(0.9, 0.1, 0.1), 0.6), isGBufferSelected(g)), 1.0);
   }
   let n = getGBufferNormal(g);
@@ -564,8 +578,7 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(cascadeDebugColor(world), 1.0);
   }
 
-  let skyColor = uniforms.skyColor * uniforms.skyColor;
-  let sunColor = uniforms.sunColor * uniforms.sunColor;
+  let sunColor = uniforms.sunLight;
   let albedo = albedoSample * albedoSample;
   var shadow = 1.0;
   if (nDotL > 0.0) {
@@ -582,7 +595,7 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
       // they hold the occlusion the SSAO sees too, the SSAO only adds the contact occlusion they are too coarse for
       sky = min(sky, openSky * getSSAO(coord));
     }
-    let indirect = skyColor * sky;
+    let indirect = getSkyLightPerVisibility(n) * (sky * uniforms.skyLight);
     c += albedo * indirect;
     // the debug views, see LightmapView in SkyVisibilityLightmap.ts. A constant: the shaded view (0) has none of this
     if (LIGHTMAP_VIEW != 0u) {
@@ -605,7 +618,7 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
   } else {
     // the sky term, with the albedo like the lightmap's indirect light. shading.wgsl adds it without: a light sky then
     // washes out the sun, the shadows and the colors of the layers
-    c += albedo * ((n.y * .5 + .5) * getSSAO(coord)) * skyColor;
+    c += albedo * getSkyLight(n) * (getSSAO(coord) * uniforms.skyLight);
   }
 
   // the water reflects a building or the ground: darker. The ray mirrored on the normal of the water goes up, it can only
@@ -654,12 +667,12 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
     let cosTheta = clamp(dot(rd, normalize(rd + toEye)), 0., 1.);
     let schlick = pow(1. - cosTheta, 5.);
     let fresnel = WATER_F0 + (1. - WATER_F0) * schlick;
-    // the sky in the mirror where it misses the buildings: the water goes to the sky color at grazing angles. Linear,
-    // like the shading (getSkyColor is gamma space)
-    let sky = getSkyColor(rd, false);
+    // the sky in the mirror where it misses the buildings: the water goes to the sky at grazing angles. Without the disc
+    // of the sun: the glints are its disc
+    let sky = getSkyRadiance(rd);
     // and the ground: it is in the mirror in place of the sky, by the same fresnel term
     let mirror = min(fresnel * uniforms.skyReflection, 1.);
-    c = c * (1. - mirror * (1. - occluded + terrainColor.a)) + (sky * sky * (1. - occluded) + terrainColor.rgb) * mirror;
+    c = c * (1. - mirror * (1. - occluded + terrainColor.a)) + (sky * (1. - occluded) + terrainColor.rgb) * mirror;
     if (uniforms.sunReflection > 0. && occluded < 1.) {
       // the sun in the mirror where it sees the sky, in the shadows of the buildings like the sun light of the water.
       // Brighter at grazing angles: 1 straight down, 1 + sunFresnel at the horizon
@@ -668,15 +681,11 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
     }
   }
 
-  c *= uniforms.exposure;
-  if (TONE_MAP) {
-//    c = acesTonemapFitted(c);
-    c = acesTonemap(c);
+  // the contrast before the fog: the fog ends on the sky at the horizon (getFogColor), as getSky draws it, without a seam
+  c = finish(c);
+  if (fog > 0.) {
+    c = mix(c, getFogColor(world - uniforms.cameraPosition), fog);
   }
-  c = sqrt(c);
-  // the contrast before the fog: the fog ends on the background color of the sky (getSky), without a seam
-  c = mix(c, smoothstep(vec3<f32>(0.), vec3<f32>(1.), c), uniforms.contrast);
-  c = mix(c, uniforms.backgroundColor, fog);
 
 /*  let h = hash22ff(input.position.xy);
   c += (h.y + h.z - 1.) / 255.;

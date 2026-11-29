@@ -1,4 +1,6 @@
 override DRAW_DEPTH: bool = false;
+// the tone map of the linear color, see TONE_MAP of deferredShading.wgsl (SKY_ATMOSPHERE)
+override TONE_MAP : bool = true;
 
 // Unified map vertex: xyz position + `.w` tile-local building id (or a negative
 // sentinel for geometry with no id). One stride-4 layout shared by terrain,
@@ -34,9 +36,20 @@ struct Uniforms {
   lightDirection : vec3<f32>,
   baseColor : vec3<f32>,
   cameraPosition : vec3<f32>,
-  skyColor : vec3<f32>,
-  sunColor : vec3<f32>,
-  ambient : f32,
+  // the radiance of the sun at the ground, linear, and the scale of the light of the sky, see deferredShading.wgsl
+  sunLight : vec3<f32>,
+  skyLight : f32,
+  // the light of the sky in spherical harmonics, see getSkyLight of skyAtmosphere.wgsl (MapSky)
+  skySH0 : vec3<f32>,
+  skySH1 : vec3<f32>,
+  skySH2 : vec3<f32>,
+  skySH3 : vec3<f32>,
+  skySH4 : vec3<f32>,
+  skySH5 : vec3<f32>,
+  skySH6 : vec3<f32>,
+  skySH7 : vec3<f32>,
+  skySH8 : vec3<f32>,
+  exposure : f32,
   distanceFog : f32,
   // where the fog is 1 (mapWorld), 0 only the exp, see getFog
   viewDistanceMax : f32,
@@ -47,7 +60,6 @@ struct Uniforms {
   contrast : f32,
   selectedID : i32,
   tileID : u32,
-  backgroundColor : vec3<f32>,
   // TREE_COLORS: the palette index of the first tree color, see mapWorld/map/worldTrees.ts
   treeMaterial : u32,
   // QUANTIZED: the decoding of the vertices
@@ -74,6 +86,38 @@ struct ShadowMapData {
 // the albedos of the gBuffer of mapWorld (MapGBuffer.paletteBuffer): a vertex with a .w of -2 - k (a tree, see
 // mapWorld/map/worldTrees.ts) has the one at treeMaterial + k
 @group(0) @binding(7) var<storage, read> materialPalette : array<vec4<f32>>;
+#endif
+
+#ifdef SKY_ATMOSPHERE
+// the sky of the atmosphere (the shaded map, not the depth passes): its light on the map and the color the fog ends
+// on, see skyAtmosphere.wgsl (included with the define, with toneMap.wgsl)
+@group(0) @binding(8) var<storage, read> skyBuffer : array<vec4<f32>>;
+
+fn getForwardSkyLight(n : vec3<f32>) -> vec3<f32> {
+  return getSkyLight(n) * uniforms.skyLight;
+}
+
+// a linear color as it goes on the screen, see toDisplay of skyAtmosphere.wgsl
+fn toForwardDisplay(c : vec3<f32>) -> vec3<f32> {
+  return toDisplay(c, uniforms.exposure, uniforms.contrast, TONE_MAP);
+}
+
+// the color the fog of the point p ends on: the sky at the horizon behind it, as the sky pass draws it (forwardSky.wgsl)
+fn getForwardFogColor(p : vec3<f32>) -> vec3<f32> {
+  return getSkyFogColor(p - uniforms.cameraPosition);
+}
+#else
+fn getForwardSkyLight(n : vec3<f32>) -> vec3<f32> {
+  return vec3(0.);
+}
+
+fn toForwardDisplay(c : vec3<f32>) -> vec3<f32> {
+  return sqrt(max(c, vec3(0.)));
+}
+
+fn getForwardFogColor(p : vec3<f32>) -> vec3<f32> {
+  return vec3(0.);
+}
 #endif
 
 @vertex
@@ -238,8 +282,9 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
 	let l = uniforms.lightDirection.xyz;
 	let nDotL = max(dot(n, l), 0.0);
 
-	let skyColor = uniforms.skyColor * uniforms.skyColor;
-	var sunColor = uniforms.sunColor * uniforms.sunColor;
+	// the light of the open sky on the normal (the forward shading has no sky visibility)
+	let skyLight = getForwardSkyLight(n);
+	let sunColor = uniforms.sunLight;
 
 	var baseColor = uniforms.baseColor;
 #ifdef TREE_COLORS
@@ -266,21 +311,19 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
 
 	let shadow = mix(1.0, getShadowMap(input.world, n), uniforms.shadowStrength);
 
-//	var c = albedo * mix(nDotL * shadow, 1., uniforms.ambient) * (vec3(1.) - skyColor);
 	var c = albedo * sunColor * (nDotL * shadow);
 #ifdef SKY_ALBEDO
 	// with the albedo, like the deferred shading of mapWorld: without it a light sky washes out the sun, the shadows
 	// and the colors of the layers
-	c += albedo * (n.y * .5 + .5) * skyColor;
+	c += albedo * skyLight;
 #else
-	c += (n.y * .5 + .5) * skyColor;
+	c += skyLight;
 #endif
 
-	c = sqrt(c);
-	//contrast
-//	c = mix(c, smoothstep(vec3(0.), vec3(1.), c), uniforms.contrast);
-
-	c = mix(c,uniforms.backgroundColor, getFog(distance(input.world.xz, uniforms.cameraPosition.xz)));
+	// the exposure, the tone map, the gamma and the contrast of the deferred shading, then the fog, which ends on the sky
+	// at the horizon as the sky pass draws it
+	c = toForwardDisplay(c);
+	c = mix(c, getForwardFogColor(input.world), getFog(distance(input.world.xz, uniforms.cameraPosition.xz)));
 
  	var h = hash23ff(input.position.xy);
     c += (h.y + h.z - 1.) / 255.;

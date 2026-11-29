@@ -24,6 +24,9 @@ export type WorldWorkerRequest = {
   wantTrees: boolean;
   // the ground has heights (m, see ElevationService.getTileGrid), relative to the ground at the center of bounds. False: flat
   elevation: boolean;
+  // the level of detail of the ground and its layers (wantTerrain with elevation), 0 the finest, see TERRAIN_TOLERANCE_M
+  // of terrainGrid.ts. The buildings are on the ground of level 0 at every level
+  terrainLevel: number;
   // asked for ahead of the view (WorldTileStreamer.PREFETCH_MARGIN): fetched at a low priority, built after the jobs of
   // the view, until the pool says it is in view (FetchJobMessage prioritize)
   margin: boolean;
@@ -50,7 +53,11 @@ export type WorldBuildMessage = {
 /** To the fetch worker: the job is built. */
 export type WorldBuildDone = { done: number };
 
-/** To the main thread. heights: the ones the tile is built on. For profiling: fetchMs, waitMs and the ms of the build. */
+/**
+ * To the main thread. heights: the ones the ground of the tile is built on (for TerrainHeightField, with the flags of the
+ * mesh of its level of detail in result.groundFlags).
+ * For profiling: fetchMs, waitMs and the ms of the build.
+ */
 export type WorldWorkerReply = {
   id: number;
   result?: WorldTileResult;
@@ -84,10 +91,12 @@ function build(msg: WorldBuildMessage, port: MessagePort): void {
       job.wantTrees,
       heights,
       msg.seaLevel,
+      job.terrainLevel,
     );
     const transfers: Transferable[] = [];
     if (result.terrain) for (const l of Object.values(result.terrain)) transfers.push(l.vertices.buffer, l.indices.buffer);
     if (result.ground) transfers.push(result.ground.vertices.buffer, result.ground.indices.buffer);
+    if (result.groundFlags) transfers.push(result.groundFlags.buffer);
     if (result.roads) transfers.push(result.roads.buffer);
     if (result.buildings) {
       const b = result.buildings;

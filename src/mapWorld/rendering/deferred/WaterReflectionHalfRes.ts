@@ -13,6 +13,8 @@ import waterReflection from './waterReflection.wgsl?raw';
 import waterReflectionColor from './waterReflectionColor.wgsl?raw';
 import shader from './waterReflectionHalfRes.wgsl?raw';
 import SkyVisibilityLightmap from '../skyVisibilityLightmap/SkyVisibilityLightmap';
+import toneMap from 'webGPU-framework/shaders/toneMap.wgsl?raw';
+import skyAtmosphere from '../sky/skyAtmosphere.wgsl?raw';
 
 /**
  * The buildings in the water reflections of MapWorld with fewer rays (waterReflectionHalfRes.wgsl): the reflection ray
@@ -46,7 +48,7 @@ export default class WaterReflectionHalfRes {
   constructor(renderer: Renderer) {
     this.renderer = renderer;
     this.material = new VertexFragmentShader(renderer, 'waterReflectionHalfRes', shader, {
-      includes: [cameraRay, ...SkyVisibilityLightmap.resolveIncludes, waterReflection, waterReflectionColor, skyVisibilityTrace, cityTraceDistance],
+      includes: [cameraRay, ...SkyVisibilityLightmap.resolveIncludes, toneMap, skyAtmosphere, waterReflection, waterReflectionColor, skyVisibilityTrace, cityTraceDistance],
       defines: CityScene.traceDefines,
     });
     this.material.depthWriteEnabled = false;
