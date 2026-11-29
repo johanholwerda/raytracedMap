@@ -115,11 +115,11 @@ export default class MapManager {
     // in a video, it moves the camera itself.
     let urlCamera = urlParams.has('video') ? null : parseUrlCamera(urlParams);
     let city: City | undefined;
-    // a plain page load: half the time one of the NICE_VIEWS (with its time of day) instead of a start city. Not in a
+    // a plain page load: always one of the NICE_VIEWS (with its time of day) instead of a start city. Not in a
     // bench, a video, a tile timing run or with ?city=: those want the same start every time
     let time: string | undefined;
     const plainLoad = !['video', 'bench', 'tileTimings', 'city'].some((key) => urlParams.has(key));
-    if (!urlCamera && plainLoad && Math.random() < 0.5) {
+    if (!urlCamera && plainLoad) {
       const niceView = randomNiceView();
       urlCamera = niceView;
       time = niceView.time;
