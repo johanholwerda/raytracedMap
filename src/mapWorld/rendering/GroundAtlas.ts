@@ -14,8 +14,8 @@ import type { TileRect } from './TerrainLayerBuffer';
 export type AtlasSlot = { readonly x: number; readonly y: number; readonly size: number; readonly tier: number };
 
 // the size of the atlas, and its slots per tier, largest first, a row each but the last: 2 of 2048, 4 of 1024, 8 of 512,
-// 16 of 256 and 64 of 128 (2 rows of 32), together the whole texture. A tile that finds its tier full takes a smaller
-// slot. Against 8 of 1024, 16 of 512 and 64 of 256 (4K, RTX 3080): looking down from 1812 m the tiles in view need 1024
+// 16 of 256 and 64 of 128 (2 rows of 32), together the whole texture. A tile that finds its tier full takes a larger
+// slot (see update). Against 8 of 1024, 16 of 512 and 64 of 256 (4K, RTX 3080): looking down from 1812 m the tiles in view need 1024
 // to 2048 texels, none were in the atlas, now all are: the gBuffer of Amsterdam, Berlin and Venice 0.29 -> 0.20, 0.32 ->
 // 0.22, 0.31 -> 0.24 ms. Tilted views gain a tile or 3 (Paris 0.44 -> 0.42 ms). A turn of the camera bakes more (the
 // tiers are smaller): 116 times instead of 70 in Hong Kong, at most 0.16 ms in a frame either way
@@ -52,7 +52,7 @@ type Entry = { slot: AtlasSlot; rect: TileRect; version: number; layers: number;
  * albedo (MapGBuffer.paletteBuffer, which the params change), the water reflections and the snow from it.
  *
  * A tile in view goes into the atlas when a slot has texels small enough on screen at its nearest point (see AtlasView):
- * the smallest such slot (TIERS), or a smaller one when that tier is full; the ones that find none keep their layers.
+ * the smallest such slot (TIERS), or a larger one when that tier is full; the ones that find none keep their layers.
  * Not by distance alone: from high above, looking down, the tiles under the camera are far but in focus, without the
  * blur and the haze of the far tiles of a tilted view, and their texels showed as jagged edges. A tile is baked
  * when it gets a slot, when its ground came again (another level of detail, see WorldTileStreamer.terrainLevel), and all
@@ -174,25 +174,49 @@ export default class GroundAtlas {
     let layerMask = 0;
     layers.forEach((layer, i) => { if (layer.enabled) layerMask |= 1 << i; });
     const bake: { key: string; entry: Entry }[] = [];
-    for (const { key, rect, tier, flat } of candidates) {
+    const n = this.tiers.length;
+    // A slot has texels enough for a tile when its tier is the tile's or a larger one (a lower index). A tile with
+    // layers never takes a smaller one, nor keeps one when it comes nearer: it keeps its layers instead. A smaller slot
+    // showed its texels as blocks of several pixels when the larger tiers were full. First the tiles that need fewer
+    // texels than they have, so their large slots are free for the nearer ones, then the others nearest first
+    const order = [...candidates.filter(c => (this.entries.get(c.key)?.slot.tier ?? n) < c.tier),
+      ...candidates.filter(c => (this.entries.get(c.key)?.slot.tier ?? n) >= c.tier)];
+    for (const { key, rect, tier, flat } of order) {
       let entry = this.entries.get(key);
-      const current = entry?.slot.tier ?? this.tiers.length;
-      if (current !== tier) {
-        // a smaller tier than it has: its slot goes back first (none: it keeps its layers). Then a slot of its tier, or
-        // of a smaller one when that is full, but not of the one it has or a smaller one (it keeps that)
-        if (entry && tier > current) {
+      const current = entry?.slot.tier ?? n;
+      let slot: AtlasSlot | null = null;
+      if (entry && tier > current) {
+        // fewer texels: a slot of its tier, else it keeps the larger one. None any more: its layers
+        if (tier === n) {
           this.release(key, entry);
           entry = undefined;
+          changed = true;
+        } else {
+          slot = this.takeSlot([tier]);
         }
-        let slot = this.takeSlot(tier, entry ? current : this.tiers.length);
-        // a flat tile that found none of its tier or smaller: any
-        if (!slot && flat && !entry) slot = this.takeSlot(0, this.tiers.length);
-        if (slot) {
-          if (entry) this.release(key, entry);
-          entry = { slot, rect, version: 0, layers: -1, flat };
-          this.entries.set(key, entry);
+      } else if (tier < current) {
+        // more texels than it has (or a slot at all): its tier, else a larger one
+        const tiers: number[] = [];
+        for (let t = tier; t >= 0 && t < current; t--) tiers.push(t);
+        slot = this.takeSlot(tiers);
+        if (!slot && flat && !entry) {
+          // a flat tile has nothing else: any slot
+          const smaller: number[] = [];
+          for (let t = tier + 1; t < n; t++) smaller.push(t);
+          slot = this.takeSlot(smaller);
+        }
+        if (!slot && entry && !flat) {
+          // too coarse for where it is now: back to its layers
+          this.release(key, entry);
+          entry = undefined;
           changed = true;
         }
+      }
+      if (slot) {
+        if (entry) this.release(key, entry);
+        entry = { slot, rect, version: 0, layers: -1, flat };
+        this.entries.set(key, entry);
+        changed = true;
       }
       if (!entry) continue;
       entry.rect = rect;
@@ -256,11 +280,11 @@ export default class GroundAtlas {
   }
 
   /**
-   * A slot of a tier from `from` up to `until` (smaller and smaller): a free one, else one of a tile out of view (not a
-   * flat one), which leaves the atlas. Null when there is none.
+   * A slot of the first of tiers that has one: a free one, else one of a tile out of view (not a flat one), which leaves
+   * the atlas. Null when there is none.
    */
-  private takeSlot(from: number, until: number): AtlasSlot | null {
-    for (let tier = from; tier < until; tier++) {
+  private takeSlot(tiers: number[]): AtlasSlot | null {
+    for (const tier of tiers) {
       const free = this.free[tier];
       if (free.length) return free.pop()!;
       for (const [key, entry] of this.entries) {
