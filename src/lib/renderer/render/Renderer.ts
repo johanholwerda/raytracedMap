@@ -163,6 +163,8 @@ export default class Renderer {
   //HAS_SUBGROUPS: the device has the "subgroups" feature, so "enable subgroups;" compiles
   //HAS_SUBGROUP_ID: also the subgroup_id and num_subgroups builtins (WGSL language feature subgroup_id, Chrome 144).
   //  the shader then needs "requires subgroup_id;" as well
+  //HAS_PRIMITIVE_INDEX: the device has the "primitive-index" feature, so "enable primitive_index;" and
+  //  @builtin(primitive_index) compile
   //HAS_ATOMIC_CAS: atomicCompareExchangeWeak compiles. Not on WebKit of iOS 27.2: its Metal for it has
   //  __atomic_compare_exchange_result<decltype(compare)>, which Metal takes as "thread uint", and a field may not have
   //  an address space. ?emulateCas leaves it out, to test the emulation on desktop
@@ -202,6 +204,8 @@ export default class Renderer {
     this.options.requiredFeatures.push('timestamp-query');
     //RadixSort and PrefixSum use it when the adapter has it, see shaderDefines
     this.options.requiredFeatures.push('subgroups');
+    //@builtin(primitive_index) for debug views, see shaderDefines. A capability only: no cost for the shaders without it
+    this.options.requiredFeatures.push('primitive-index');
 
     this.options.requiredFeatures = this.checkRequiredFeaturesAgainstAdapterFeatures(adapter, this.options.requiredFeatures);
 
@@ -231,6 +235,7 @@ export default class Renderer {
     const hasSubgroups = this.device.features.has('subgroups');
     this.shaderDefines.set('HAS_SUBGROUPS', hasSubgroups);
     this.shaderDefines.set('HAS_SUBGROUP_ID', hasSubgroups && navigator.gpu.wgslLanguageFeatures.has('subgroup_id'));
+    this.shaderDefines.set('HAS_PRIMITIVE_INDEX', this.device.features.has('primitive-index'));
     const emulateCas = typeof location !== 'undefined' && new URLSearchParams(location.search).has('emulateCas');
     this.shaderDefines.set('HAS_ATOMIC_CAS', !emulateCas && await this.compilesAtomicCompareExchange());
     LogGL.log('Renderer: shaderDefines', Object.fromEntries(this.shaderDefines));

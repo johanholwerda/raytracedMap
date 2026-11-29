@@ -358,8 +358,9 @@ export default class MapRenderer {
     return mode;
   }
 
-  private get showOverdraw(): boolean {
-    return this.drawMode.value === DrawMode.Overdraw;
+  // a view of the geometry in place of the scene: the overdraw or the triangles, see drawDeferredScene
+  private get showGeometryView(): boolean {
+    return this.drawMode.value === DrawMode.Overdraw || this.drawMode.value === DrawMode.Triangles;
   }
 
   // The materials the shading params (sky, sun, fog, shadows) go to by name: the deferred shading, the forward ones and
@@ -383,7 +384,7 @@ export default class MapRenderer {
   /** Draws the frame. */
   public render(frame: MapFrame): void {
     // Only the deferred path draws the cars.
-    if (!this.forward && !this.showOverdraw) {
+    if (!this.forward && !this.showGeometryView) {
       this.traffic.update(this.renderer.time.dt, this.camera, this.renderer.canvas.height);
     }
     if (this.snow.update(frame.pivotLatitude, frame.originHeightM)) this.dirty = true;
@@ -400,7 +401,7 @@ export default class MapRenderer {
       this.sun.drawView(this.projection.metersToNorm);
     } else if (mode === DrawMode.WallAtlas) {
       this.wallAtlasView.draw(frame.lastCityTile, this.projection.metersToNorm);
-    } else if (this.forward && !this.showOverdraw) {
+    } else if (this.forward && !this.showGeometryView) {
       this.drawForward(frame, dirty || frame.cameraMoving || frame.tilesLoading || frame.cityTilesChanged || !shadowsSettled);
     } else {
       this.drawDeferred(frame, dirty, shadowsSettled);
@@ -423,7 +424,7 @@ export default class MapRenderer {
     // only the shadowMap mode and the debug views of the shadow map need it
     const mode = this.drawMode.value as DrawMode;
     const shadowMapNeeded = this.shadowMode === ShadowMode.ShadowMap || mode === DrawMode.ShadowMap || mode === DrawMode.ShadowMapCascades;
-    if (!this.showOverdraw && shadowMapNeeded) {
+    if (!this.showGeometryView && shadowMapNeeded) {
       // the casters may have changed while it was skipped
       if (this.shadowMapSkipped) this.sun.shadowMap.reset();
       this.shadowMapSkipped = false;
@@ -435,7 +436,7 @@ export default class MapRenderer {
     const rayTracedSun = this.shadowMode === ShadowMode.LightmapRaytrace || this.shadowMode === ShadowMode.Raytrace;
     // the water reflections march the height map it is made from
     const reflectTerrain = this.water.reflectsTerrain;
-    if (!this.showOverdraw && (rayTracedSun || reflectTerrain)) {
+    if (!this.showGeometryView && (rayTracedSun || reflectTerrain)) {
       // with the materials of the ground, for its color in the water
       const field = this.heightField;
       const metersToNorm = this.projection.metersToNorm;
@@ -481,7 +482,7 @@ export default class MapRenderer {
     const { cameraMoving, tilesLoading, cityTilesChanged } = frame;
     // a shadow debug view replaces the scene: no SSAO, tilt-shift or cars over it
     const shadowView = SHADOW_VIEWS[this.drawMode.value as DrawMode] != null;
-    const useSceneColor = !this.showOverdraw;
+    const useSceneColor = !this.showGeometryView;
     // The lightmap updates while the camera moves, geometry or params change, and while its texels in view converge.
     const lightmap = this.skyLightmap;
     // before converging is read below: a move of the sun clears the sun visibility of the texels
@@ -583,8 +584,9 @@ export default class MapRenderer {
       lightmap.cityScene.update(this.renderer.time.frameNumber);
     }
 
-    if (this.showOverdraw) {
-      this.geometry.drawOverdraw(camera, city);
+    if (this.showGeometryView) {
+      if (this.drawMode.value === DrawMode.Triangles) this.geometry.drawTriangles(camera, city);
+      else this.geometry.drawOverdraw(camera, city);
     } else if (renderMap) {
       lightmap.setResolveUniforms(camera, blur, metersToNorm, this.taa.enabled.value);
       this.water.draw(plan.water, camera, this.gBuffer, metersToNorm, this.taa.enabled.value && plan.isStatic, lightmap.readable);

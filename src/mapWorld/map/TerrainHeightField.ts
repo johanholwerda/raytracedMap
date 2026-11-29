@@ -27,12 +27,15 @@ export default class TerrainHeightField {
   constructor(private projection: MapProjection) {
   }
 
-  /** The grid of a tile, from its heights in m (relative to the origin of the ElevationService). */
-  public addTile(tile: TileCoord, heightsM: Float32Array): void {
+  /**
+   * The grid of a tile, from its heights in m (relative to the origin of the ElevationService), its mesh of flags (the
+   * worker's, see WorldTileResult.groundFlags; null: the mesh of level 0).
+   */
+  public addTile(tile: TileCoord, heightsM: Float32Array, flags: Uint8Array | null): void {
     if (tile.z !== this.zoom) this.clear();
     this.zoom = tile.z;
     const k = this.key(tile.x, tile.y);
-    this.grids.set(k, createTerrainGrid(tile, this.projection, heightsM));
+    this.grids.set(k, createTerrainGrid(tile, this.projection, heightsM, 0, flags ?? undefined));
     let max = -Infinity;
     let min = Infinity;
     for (let i = 0; i < heightsM.length; i++) {

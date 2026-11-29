@@ -41,6 +41,7 @@ const DEM_SIZE = 256;
 export function terrainGridCells(z: number): number {
   return Math.max(1, DEM_SIZE >> Math.max(0, z - ELEVATION_ZOOM));
 }
+
 // decoded tiles kept (256 KB each)
 const CACHE_MAX = 96;
 // the coarse tiles kept for correctArcticDem: 1 covers 4 x 4 tiles

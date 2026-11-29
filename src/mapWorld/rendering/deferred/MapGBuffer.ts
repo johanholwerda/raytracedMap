@@ -25,7 +25,8 @@ const MATERIAL_MAX = 32;
  * precision where the depth is small, so the distance is exact to about 1e-7 of itself. A standard depth near 1 was off
  * by up to 1e-4 of the distance (cm), more than the ray offset of the sky visibility trace (MIN_DIST).
  * Packed as in mapGBufferPacking.wgsl (the readers include it). The albedo of a material is in paletteBuffer. 16 bytes
- * written per pixel, and the passes that only need the distance (SSAO, TAA) read 4 bytes per sample. No MSAA.
+ * written per pixel of the buildings, 12 of the ground and its layers (they don't write target 1, only a wall reads it),
+ * and the passes that only need the distance (SSAO, TAA) read 4 bytes per sample. No MSAA.
  */
 export default class MapGBuffer {
   private renderer: Renderer;
@@ -101,6 +102,9 @@ export default class MapGBuffer {
       asyncPipeline: true,
     });
     material.cullMode = cullMode;
+    // the wall atlas position (target 1) is only read on a wall (getGBufferSurface): the ground and the layers leave it as it
+    // is, which saves its bytes on most of the pixels
+    if (!walls) material.setTargetWriteMask(1, 0);
     // the reversed depth: nearer is larger
     material.depthCompare = 'greater';
     material.setFloat('material', index);

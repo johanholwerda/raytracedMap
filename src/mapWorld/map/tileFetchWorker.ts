@@ -83,8 +83,13 @@ function setOrigin(lat: number, lng: number): void {
   void service.originLoaded.then((height) => ctx.postMessage({ type: 'origin', lat, lng, height }));
 }
 
-/** The heights of the tile of a job (ElevationService.getTileGrid), relative to the ground at the center of its bounds. */
-function getHeights(job: WorldWorkerRequest): Promise<TileGrid> {
+type JobGrid = TileGrid;
+
+/**
+ * The heights of the tile of a job (ElevationService.getTileGrid), relative to the ground at the center of its bounds:
+ * the full grid at every level of detail (buildWorldTile simplifies it).
+ */
+async function getHeights(job: WorldWorkerRequest): Promise<JobGrid> {
   // the projection center, as MapProjection.setBounds has it: where MapWorld puts the origin
   setOrigin((job.bounds.south + job.bounds.north) * 0.5, (job.bounds.west + job.bounds.east) * 0.5);
   return service.getTileGrid(job.tile);
@@ -92,7 +97,7 @@ function getHeights(job: WorldWorkerRequest): Promise<TileGrid> {
 
 // --- the jobs
 
-type Ready = { job: WorldWorkerRequest; pbf: ArrayBuffer; grid: TileGrid | null; fetchMs: number; ready: number; times: JobTimes };
+type Ready = { job: WorldWorkerRequest; pbf: ArrayBuffer; grid: JobGrid | null; fetchMs: number; ready: number; times: JobTimes };
 
 let jobsPort: MessagePort | null = null;
 const builders: { port: MessagePort; busy: boolean }[] = [];
@@ -183,7 +188,9 @@ function dispatch(): void {
       job: next.job, pbf: next.pbf, heights, seaLevel: next.grid?.seaLevel ?? 0, fetchMs: next.fetchMs,
       waitMs: performance.now() - next.ready, times: next.times,
     };
-    builder.port.postMessage(message, heights ? [next.pbf, heights.buffer] : [next.pbf]);
+    const transfers: Transferable[] = [next.pbf];
+    if (heights) transfers.push(heights.buffer);
+    builder.port.postMessage(message, transfers);
   }
 }
 

@@ -10,7 +10,9 @@ import type { TraceTree } from '../city/cityLayout';
 import type { BuildingPolygon, CityTraceBlock } from '../city/cityLayout';
 import { buildTrees, TREE_MATERIAL_BASE_ID } from './worldTrees';
 import { findWallBottoms } from '../city/hiddenWalls';
-import TerrainGrid, { GRID_VERTEX_FLOATS, GridMesh, insideRing } from './terrainGrid';
+import TerrainGrid, {
+  GRID_VERTEX_FLOATS, GridMesh, insideRing, TERRAIN_EDGE_TOLERANCE_M, TERRAIN_LOD_MAX, TERRAIN_TOLERANCE_M,
+} from './terrainGrid';
 import { flattenSea } from './seaMask';
 
 /**
@@ -103,9 +105,9 @@ export const LAYER_GAP = 1e-4;
 
 const LAYER_Y: Record<string, number> = Object.fromEntries(WORLD_LAYERS.map((l, i) => [l.key, (i + 1) * LAYER_GAP]));
 
-// How far (world units) a ground layer may be off the ground where it is draped on the terrain without the cuts of the
-// grid (see TerrainGrid.drapeTriangles): twice this. A quarter of the gap, so 2 layers stay half of it apart
-const DRAPE_TOLERANCE = LAYER_GAP / 8;
+// The skirts of the ground mesh (world units), see TerrainGrid.buildMesh: the edges of 2 tiles are the same, the
+// skirts only fill the pixels their T-junctions leave open
+const GROUND_SKIRT = LAYER_GAP;
 
 /** The height of the top ground layer (paths), in world units: the cars stand on it. */
 export const GROUND_TOP_Y = WORLD_LAYERS.length * LAYER_GAP;
@@ -157,6 +159,11 @@ export type WorldTileResult = {
   terrain?: Record<string, WorldTerrainLayer>;
   /** The ground mesh under the layers (only with the terrain and heights), see TerrainGrid.buildMesh. */
   ground?: WorldTerrainLayer;
+  /**
+   * The grid points in the ground mesh (TerrainGrid.flags, with the ground), for TerrainHeightField: with the heights it
+   * makes the same mesh.
+   */
+  groundFlags?: Uint8Array;
   /**
    * The center lines of the roads cars drive on (only with the terrain), see packRoad: per line its point count, width
    * (m), speed (m/s) and oneway (1: only from the first point to the last), then the points in map (x, north) coords.
@@ -263,7 +270,9 @@ const LINE_LAYERS = ['waterway', 'transportation', 'aeroway'];
  * Decode an OpenMapTiles vector tile and build the requested geometry,
  * projected relative to `bounds` (the shared {@link MapProjection} frame).
  * heights: the ground of the tile (m), see ElevationService.getTileGrid. Null: the flat ground at 0. Flattened in place
- * to seaLevel (m, relative to the same origin) where the tile has sea, see seaMask.ts.
+ * to seaLevel (m, relative to the same origin) where the tile has sea, see seaMask.ts. terrainLevel: the level of detail
+ * of the ground mesh and its layers (TERRAIN_TOLERANCE_M). The buildings and the trees stand on the mesh of level 0:
+ * they are not built again when the ground of the tile changes its level.
  */
 export function buildWorldTile(
   bytes: Uint8Array,
@@ -274,6 +283,7 @@ export function buildWorldTile(
   wantTrees = false,
   heights: Float32Array | null = null,
   seaLevel = 0,
+  terrainLevel = 0,
 ): WorldTileResult {
   const scratch = tileScratch ??= new TileScratch();
   const vt = new VectorTile(new PbfReader(bytes));
@@ -281,7 +291,10 @@ export function buildWorldTile(
   proj.setBounds(bounds);
   const metersToNorm = proj.metersToNorm;
   if (heights) flattenSea(vt.layers.water, tile, heights, seaLevel);
-  const terrain = heights ? createTerrainGrid(tile, proj, heights) : null;
+  // the ground at the level of the tile, and at level 0 for the buildings and the trees
+  const level = Math.min(Math.max(terrainLevel, 0), TERRAIN_LOD_MAX);
+  const terrain = heights && wantTerrain ? createTerrainGrid(tile, proj, heights, level) : null;
+  const fine = heights && wantBuildings ? (level === 0 && terrain ? terrain : createTerrainGrid(tile, proj, heights, 0)) : null;
 
   // The features are read flat (see tileGeometry.ts), projected from tile units to map (x, north) coords
   const features = scratch.features;
@@ -293,7 +306,8 @@ export function buildWorldTile(
   if (wantTerrain) {
     // Indexed like the buildings: earcut already returns indices, so a polygon point is one vertex instead of one per
     // triangle corner (about 3x fewer vertices), and a ribbon segment is 4 vertices instead of 6. Flat (x, north) first:
-    // on the terrain the triangles are cut by the ground grid at the end (see TerrainGrid.drapeTriangles)
+    // on the terrain the ribbon triangles are cut by the ground grid at the end (see TerrainGrid.drapeTriangles), and
+    // the polygons are kept as rings, cut by the grid and only then triangulated (TerrainGrid.drapePolygons)
     const acc = scratch.flat;
     for (const key of WORLD_LAYER_KEYS) (acc[key] ??= new FlatMesh()).reset();
 
@@ -312,6 +326,11 @@ export function buildWorldTile(
           if (!features.polygonToMap(p, extent)) continue;
           const flat = features.polygon;
           const coords = flat.coords.data, length = flat.coords.length;
+          // on the terrain the polygon is cut by the ground grid before it is triangulated (TerrainGrid.drapePolygons)
+          if (terrain) {
+            acc[c.key].polygons.push(coords, length, flat.ringStarts);
+            continue;
+          }
           const tris = scratch.triangles;
           triangulate(coords, length, flat.holes, tris);
           if (tris.length === 0) continue;
@@ -359,7 +378,11 @@ export function buildWorldTile(
       if (terrain) {
         const out = scratch.draped;
         out.reset();
-        terrain.drapeTriangles(coords, indices, y, DRAPE_TOLERANCE, !FLAT_NORMAL_LAYERS.has(key), out);
+        const normals = !FLAT_NORMAL_LAYERS.has(key);
+        terrain.drapeTriangles(coords, indices, y, normals, out);
+        const polygons = acc[key].polygons;
+        terrain.drapePolygons(polygons.coordsView, polygons.ringStartView, polygons.polyStartView, polygons.polyCount,
+          y, normals, out);
         layers[key] = { ...out.finish(), floats: GRID_VERTEX_FLOATS };
       } else {
         const vertices = new Float32Array(coords.length / 2 * 3);
@@ -370,12 +393,15 @@ export function buildWorldTile(
       }
     }
     result.terrain = layers;
-    if (terrain) result.ground = { ...terrain.buildMesh(), floats: GRID_VERTEX_FLOATS };
+    if (terrain) {
+      result.ground = { ...terrain.buildMesh(GROUND_SKIRT), floats: GRID_VERTEX_FLOATS };
+      result.groundFlags = terrain.flags;
+    }
     result.roads = new Float32Array(roads);
   }
 
   if (wantBuildings) {
-    result.buildings = buildBuildings(vt, tile, proj, features, wantTrees, terrain);
+    result.buildings = buildBuildings(vt, tile, proj, features, wantTrees, fine);
   }
 
   return result;
@@ -391,11 +417,14 @@ class FlatMesh {
   private indices = new Uint32Array(8192);
   private coordCount = 0;
   private indexCount = 0;
+  /** The polygons on the terrain, not triangulated: see TerrainGrid.drapePolygons. The lines are triangles above. */
+  public readonly polygons = new FlatPolygons();
 
   /** Empty again, the arrays stay. */
   public reset(): void {
     this.coordCount = 0;
     this.indexCount = 0;
+    this.polygons.reset();
   }
 
   public get pointCount(): number {
@@ -436,6 +465,68 @@ class FlatMesh {
 }
 
 /**
+ * The polygons of a ground layer as rings, for TerrainGrid.drapePolygons: the points (x, north) of all of them one after
+ * the other; ring r from point ringStart[r] to ringStart[r + 1], polygon p the rings polyStart[p] to polyStart[p + 1]
+ * (its outer ring first). Grows by doubling and is kept for the next tile, see FlatMesh.
+ */
+class FlatPolygons {
+  private coords = new Float64Array(16384);
+  private ringStart = new Uint32Array(1024);
+  private polyStart = new Uint32Array(1024);
+  private coordCount = 0;
+  private ringCount = 0;
+  public polyCount = 0;
+
+  /** Empty again, the arrays stay. */
+  public reset(): void {
+    this.coordCount = 0;
+    this.ringCount = 0;
+    this.polyCount = 0;
+  }
+
+  public get coordsView(): Float64Array {
+    return this.coords.subarray(0, this.coordCount);
+  }
+
+  /** ringCount + 1 entries: the last is the end of the last ring. */
+  public get ringStartView(): Uint32Array {
+    this.ringStart[this.ringCount] = this.coordCount / 2;
+    return this.ringStart.subarray(0, this.ringCount + 1);
+  }
+
+  /** polyCount + 1 entries: the last is the end of the last polygon. */
+  public get polyStartView(): Uint32Array {
+    this.polyStart[this.polyCount] = this.ringCount;
+    return this.polyStart.subarray(0, this.polyCount + 1);
+  }
+
+  /** A polygon: the first length numbers of coords (x, north per point), its rings starting at the points ringStarts. */
+  public push(coords: Float64Array, length: number, ringStarts: number[]): void {
+    if (this.coordCount + length > this.coords.length) {
+      const grown = new Float64Array(Math.max(this.coords.length * 2, this.coordCount + length));
+      grown.set(this.coords.subarray(0, this.coordCount));
+      this.coords = grown;
+    }
+    // + 1: room for the end the views write
+    if (this.ringCount + ringStarts.length + 1 > this.ringStart.length) {
+      const grown = new Uint32Array(Math.max(this.ringStart.length * 2, this.ringCount + ringStarts.length + 1));
+      grown.set(this.ringStart.subarray(0, this.ringCount));
+      this.ringStart = grown;
+    }
+    if (this.polyCount + 2 > this.polyStart.length) {
+      const grown = new Uint32Array(this.polyStart.length * 2);
+      grown.set(this.polyStart.subarray(0, this.polyCount));
+      this.polyStart = grown;
+    }
+    const first = this.coordCount / 2;
+    this.coords.set(coords.subarray(0, length), this.coordCount);
+    this.coordCount += length;
+    this.polyStart[this.polyCount++] = this.ringCount;
+    for (const start of ringStarts) this.ringStart[this.ringCount++] = first + start;
+  }
+}
+
+/**
  * What buildWorldTile works in, kept from tile to tile: a worker builds one tile at a time. Made on the first tile, so
  * the main thread (which imports this file for its types and createTerrainGrid) has none.
  */
@@ -453,15 +544,21 @@ class TileScratch {
 
 let tileScratch: TileScratch | null = null;
 
-/** The ground grid of the tile, from its heights in m with their ring (ElevationService.getTileGrid). Also TerrainHeightField. */
-export function createTerrainGrid(tile: TileCoord, proj: MapProjection, heightsM: Float32Array): TerrainGrid {
+/**
+ * The ground grid of the tile, from its heights in m with their ring (ElevationService.getTileGrid), its mesh simplified
+ * at level (TERRAIN_TOLERANCE_M, see TerrainGrid.simplify), or of flags (TerrainGrid.flags, see TerrainHeightField).
+ */
+export function createTerrainGrid(tile: TileCoord, proj: MapProjection, heightsM: Float32Array, level: number, flags?: Uint8Array): TerrainGrid {
   // the same corners as getTileGrid: the edges of 2 neighbours are at the same lat/lng
   const sw = tileToLatLon(0, 1, 1, tile), ne = tileToLatLon(1, 0, 1, tile);
   const [x0, y0] = proj.project(sw.lon, sw.lat);
   const [x1, y1] = proj.project(ne.lon, ne.lat);
   const heights = new Float32Array(heightsM.length);
   for (let k = 0; k < heights.length; k++) heights[k] = heightsM[k] * proj.metersToNorm;
-  return new TerrainGrid(x0, y0, x1, y1, heights);
+  const grid = new TerrainGrid(x0, y0, x1, y1, heights);
+  if (flags) grid.setFlags(flags);
+  else grid.simplify(TERRAIN_TOLERANCE_M[level] * proj.metersToNorm, TERRAIN_EDGE_TOLERANCE_M * proj.metersToNorm);
+  return grid;
 }
 
 /**
