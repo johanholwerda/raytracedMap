@@ -334,7 +334,11 @@ export default class MapGeometry {
   private drawGround(camera: MapCamera, layerMaterials: VertexFragmentShader[], groundMaterial: VertexFragmentShader,
     atlasMaterial: VertexFragmentShader | null = null): void {
     const stats = this.stats;
-    const atlas = this.elevation && atlasMaterial ? this.groundAtlas.entries : null;
+    let atlas = this.elevation && atlasMaterial && this.groundAtlas.entries.size > 0 ? this.groundAtlas.entries : null;
+    const takesAtlas = atlas !== null && atlasMaterial !== groundMaterial;
+    // the ground of the tiles in the atlas first: its pipeline is made async (asyncPipeline), and until it is there its
+    // draws are dropped, so those tiles are drawn with their layers instead
+    if (takesAtlas && (this.drawAtlasGround(atlasMaterial!, atlas!) === 0 || !atlasMaterial!.pipeline)) atlas = null;
     for (let j = this.layers.length - 1; j >= 0; j--) {
       const layer = this.layers[j];
       if (!layer.enabled.value || layer.buffer.vertexCount === 0) continue;
@@ -344,9 +348,7 @@ export default class MapGeometry {
     }
     if (this.elevation) {
       if (this.groundBuffer.vertexCount === 0) return;
-      const takesAtlas = atlas !== null && atlas.size > 0 && atlasMaterial !== groundMaterial;
       this.groundBuffer.drawVisible(groundMaterial, this.frustum, takesAtlas ? atlas : null);
-      if (takesAtlas) this.drawAtlasGround(atlasMaterial!, atlas!);
       stats.meshCount++;
       stats.vertexCount += this.groundBuffer.vertexCount;
       return;
@@ -356,10 +358,10 @@ export default class MapGeometry {
     stats.vertexCount += this.groundQuad.vertexCount;
   }
 
-  /** The ground meshes of the tiles in the groundAtlas, a draw each with its rect and slot. */
-  private drawAtlasGround(material: VertexFragmentShader, entries: GroundAtlas['entries']): void {
+  /** The ground meshes of the tiles in the groundAtlas, a draw each with its rect and slot. Returns the number of draws. */
+  private drawAtlasGround(material: VertexFragmentShader, entries: GroundAtlas['entries']): number {
     const v = this.atlasScratch;
-    this.groundBuffer.drawTiles(material, entries.keys(), this.frustum, (key) => {
+    return this.groundBuffer.drawTiles(material, entries.keys(), this.frustum, (key) => {
       const { rect, slot } = entries.get(key)!;
       material.setVector2('atlasTileMin', v.setValues(rect[0], rect[1]));
       material.setVector2('atlasTileScale', v.setValues(1 / (rect[2] - rect[0]), 1 / (rect[3] - rect[1])));
