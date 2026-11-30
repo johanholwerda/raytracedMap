@@ -97,12 +97,11 @@ export function farFogStrength(distance: number): number {
   return 1 - smoothstep(FAR_BAND_END, FAR_BAND_END * 2, distance);
 }
 
-/** The camera distance the yaw has turned to north up at (see farRoll): twice the band past its end, in zoom steps. */
-export const FAR_ROLL_END = FAR_BAND_END * (FAR_BAND_END / FAR_BAND_START) ** 2;
+/** The camera distance the yaw has turned to north up at (see farRoll), from the end of the band on. */
+export const FAR_ROLL_END = 9;
 
 /**
  * How far the camera has turned to north up past the band: 0 at its end (and below), 1 at FAR_ROLL_END (and above).
- * Over twice as many zoom steps as the band.
  */
 export function farRoll(distance: number): number {
   return smoothstep(0, 1, Math.log(distance / FAR_BAND_END) / Math.log(FAR_ROLL_END / FAR_BAND_END));
