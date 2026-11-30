@@ -56,8 +56,11 @@ export default class MapUrlSync {
     this.pending = true;
   }
 
-  /** Every frame, with whether the camera moved in it. */
-  public update(moving: boolean, camera: MapCamera, projection: MapProjection, timeOfDay: TimeOfDay): void {
+  /**
+   * Every frame, with whether the camera moved in it. pivot: the lat / lng of the camera's pivot (the far map has its
+   * own projection, see farMapCoords.ts).
+   */
+  public update(moving: boolean, camera: MapCamera, projection: MapProjection, pivot: { lat: number; lng: number }, timeOfDay: TimeOfDay): void {
     const now = performance.now();
     if (moving) {
       if (now - this.lastInputTime < USER_INPUT_WINDOW_MS) this.pending = true;
@@ -67,8 +70,7 @@ export default class MapUrlSync {
     if (!this.pending || now - this.cameraStillSince < URL_CAMERA_DELAY_MS) return;
     this.pending = false;
 
-    const pivot = camera.pivot.position;
-    const { lat, lng } = projection.worldToLatLng(pivot.x, pivot.z);
+    const { lat, lng } = pivot;
     const euler = camera.rotationController.eulerXY;
     // the yaw adds up over the turns: into -180..180
     const yaw = euler.y - Math.PI * 2 * Math.round(euler.y / (Math.PI * 2));

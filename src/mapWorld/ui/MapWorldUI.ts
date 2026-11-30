@@ -1,5 +1,3 @@
-import type { LatLngBounds } from '../map/geo';
-import MapSelector from './MapSelector';
 import { ATTRIBUTION } from '../map/OpenFreeMapTileService';
 import { ELEVATION_ATTRIBUTION } from '../map/ElevationService';
 import { searchCities } from '../map/worldCities';
@@ -14,10 +12,6 @@ export type SearchedPlace = { lat: number; lng: number; title: string; subtitle?
 type Suggestion = { label: string; detail?: string; pick: () => void };
 
 export type MapWorldUICallbacks = {
-  // the bounds the 2D map opens on
-  getViewBounds: () => LatLngBounds;
-  // a region picked on the 2D map
-  onSelectBounds: (bounds: LatLngBounds) => void;
   onRandomCity: () => void;
   // a place picked in the search box
   onGoToPlace: (place: SearchedPlace) => void;
@@ -26,15 +20,13 @@ export type MapWorldUICallbacks = {
 };
 
 /**
- * The DOM overlays of MapWorld: the button bar (map, city search, random city, fly / orbit), the 2D (Leaflet) region picker, the
- * OpenStreetMap attribution and the tile error toasts.
+ * The DOM overlays of MapWorld: the button bar (city search, random city, fly / orbit), the OpenStreetMap attribution
+ * and the tile error toasts. The whole world is on the map itself, zoomed out: see FarMap.
  */
 export default class MapWorldUI {
   private static readonly MAX_TILE_ERROR_TOASTS = 5;
   private static readonly TILE_ERROR_TIMEOUT_MS = 8000;
 
-  private selector?: MapSelector;
-  private selectorZoom: number = 15;
   private buttonBar: HTMLDivElement;
   private attributionEl: HTMLDivElement;
   private tileErrorContainer?: HTMLDivElement;
@@ -95,7 +87,6 @@ export default class MapWorldUI {
     const bar = document.createElement('div');
     bar.className = 'mwui-bar';
     this.parent.appendChild(bar);
-    this.createButton(bar, 'Map', () => void this.openSelector());
     this.createSearchBox(bar);
     this.createButton(bar, 'Random', () => this.callbacks.onRandomCity());
     const airplane = this.createButton(bar, 'Fly', () => {
@@ -311,32 +302,9 @@ export default class MapWorldUI {
     this.suggestionList.style.display = 'none';
   }
 
-  private setButtonsVisible(visible: boolean): void {
-    this.buttonBar.style.display = visible ? 'flex' : 'none';
-    if (this.joystick) this.joystick.element.style.display = visible ? '' : 'none';
-  }
-
   /** The joystick (x right, y up), undefined without one: a mouse has WASD and the arrows. */
   public get joystickValue(): { x: number; y: number } | undefined {
     return this.joystick?.value;
-  }
-
-  /** Open the 2D (Leaflet) location picker, unrestricted: the whole world. */
-  private async openSelector(): Promise<void> {
-    if (this.selector) return;
-    this.setButtonsVisible(false);
-
-    const close = () => {
-      this.selectorZoom = this.selector?.getZoom() ?? this.selectorZoom;
-      this.selector?.hide();
-      this.selector = undefined;
-      this.setButtonsVisible(true);
-    };
-    this.selector = new MapSelector(this.parent, this.callbacks.getViewBounds(), this.selectorZoom, (bounds) => {
-      close();
-      this.callbacks.onSelectBounds(bounds);
-    }, close, null);
-    await this.selector.show();
   }
 
   /** OpenStreetMap / OpenMapTiles attribution (required by the data licence). */
@@ -505,7 +473,6 @@ export default class MapWorldUI {
     this.hideLocationTitle();
     this.controlsHintEl?.remove();
     this.joystick?.destruct();
-    this.selector?.hide();
     this.tileErrorContainer?.remove();
     this.attributionEl.remove();
     this.buttonBar.remove();

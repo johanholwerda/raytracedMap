@@ -36,6 +36,7 @@ import type { LightmapBlur } from './virtualLightmap/VirtualLightmap';
 import SunShadows from './sun/SunShadows';
 import MapSky from './sky/MapSky';
 import type { ShadowMapAhead } from './sun/ShadowMap';
+import type { FarMapShading } from '../farMap/FarMap';
 
 // The SSAO (ReprojectedSSAO): off since 2026-11-23, on the sky term alone it is too subtle next to the sky visibility
 // lightmap. Not constructed (nor in the GUI) while false. Its params then take their defaults, no quality sets them; the
@@ -196,6 +197,24 @@ export default class MapRenderer {
   /** The map draws again in the next frame. */
   public markDirty(): void {
     this.dirty = true;
+  }
+
+  /**
+   * What the deferred shading lights the ground with and puts it on the screen with, for the far map to bake its tiles
+   * the same (see FarMap.setShading). The sky is updated in render: before its first frame, after a change of the sun.
+   */
+  public get farShading(): FarMapShading {
+    const display = { exposure: this.exposure.value, contrast: this.contrast.value, toneMap: this.toneMap.value };
+    // as render does: the map draws again when the sky changed
+    if (this.sky.update(this.sun.lightDir, display)) this.dirty = true;
+    return {
+      lightDirection: this.sun.lightDir,
+      ...display,
+      skyLight: this.skyLight.value,
+      distanceFog: this.distanceFog.value,
+      skyVersion: this.sky.version,
+      ...this.geometry.farLayers,
+    };
   }
 
   /** The ground or the projection moved: what the lightmap, the shadow map and the histories hold is somewhere else now. */

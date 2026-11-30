@@ -23,6 +23,8 @@ export default class MapSky {
   public readonly buffer: GPUBuffer;
   // the radiance of the sun at the ground, linear: the uniform sunLight
   public readonly sunLight = new Vector3(1, 1, 1);
+  // goes up every time the light of the sun and the sky is worked out again: for what bakes it (FarMap)
+  public version = 0;
   private haze!: ParamFloat;
   private skyBrightness!: ParamFloat;
   private materials: ShaderBase[] = [];
@@ -85,6 +87,7 @@ export default class MapSky {
       this.sunDirection = l.clone();
       this.sky = computeSky(l.x, l.y, l.z, { haze: this.haze.value, sunIntensity: 1, skyBrightness: this.skyBrightness.value });
       const s = this.sky;
+      this.version++;
       this.sunLight.setValues(s.sunLight[0], s.sunLight[1], s.sunLight[2]);
       this.sh.forEach((v, k) => v.setValues(s.sh[k * 3], s.sh[k * 3 + 1], s.sh[k * 3 + 2]));
       for (const m of this.materials) this.setUniforms(m);

@@ -1,0 +1,118 @@
+// A tile of the far map, second pass (see FarMap.bake): its texels lit as the deferred shading lights the ground of the
+// 3D map, and put on the screen as it does (toDisplay): the color the far map shows, baked. A texel is the average of
+// 2 x 2 of the albedo pass. The normal is of the elevation tile: the gradient of its heights at its 4 pixels around the
+// texel, bilinear between them (as the 3D ground interpolates its vertex normals). Water is lit with the normal up. The
+// light: the sun on the normal, and the open sky (no buildings, no lightmap: its visibility is that of the open sky).
+// Needs toneMap.wgsl and skyAtmosphere.wgsl (getSkyLight, toDisplay), with the uniforms and skyBuffer they read.
+
+struct VertexInput {
+  @location(0) position : vec3<f32>,
+  @location(1) uv : vec2<f32>,
+}
+
+struct VertexOutput {
+  @builtin(position) position : vec4<f32>,
+}
+
+struct Uniforms {
+  lightDirection : vec3<f32>,
+  sunLight : vec3<f32>,
+  skySH0 : vec3<f32>,
+  skySH1 : vec3<f32>,
+  skySH2 : vec3<f32>,
+  skySH3 : vec3<f32>,
+  skySH4 : vec3<f32>,
+  skySH5 : vec3<f32>,
+  skySH6 : vec3<f32>,
+  skySH7 : vec3<f32>,
+  skySH8 : vec3<f32>,
+  skyLight : f32,
+  exposure : f32,
+  contrast : f32,
+  toneMap : f32,
+  // the palette index of the ground without a layer
+  groundIndex : f32,
+  // the elevation tile: the corner of the tile in its pixels, and its pixels per texel of the tile (1, or less when the
+  // tile is finer)
+  demOffset : vec2<f32>,
+  demScale : f32,
+  // 0: no elevation tile there (flat)
+  demValid : f32,
+  // the meters of a pixel of the elevation tile across, over the cos of the latitude: the circumference of the earth
+  // over its pixels around the world
+  demPixelMeters : f32,
+  // the Mercator y of the tile (0 to 1, the world, down) at its top, and per texel: for the latitude of a texel
+  mercatorY : f32,
+  mercatorYStep : f32,
+  // the heights times this
+  relief : f32,
+}
+
+@group(0) @binding(0) var<uniform> uniforms : Uniforms;
+@group(0) @binding(1) var albedoTexture : texture_2d<f32>;
+@group(0) @binding(2) var waterTexture : texture_2d<f32>;
+// DEM_BORDERED^2 heights in m, row 0 the north border (see farMapWorker.ts)
+@group(0) @binding(3) var demTexture : texture_2d<f32>;
+@group(0) @binding(4) var<storage, read> materialPalette : array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read> skyBuffer : array<vec4<f32>>;
+
+const DEM_BORDERED = 258;
+
+@vertex
+fn vs_main(input : VertexInput) -> VertexOutput {
+  var output : VertexOutput;
+  output.position = vec4<f32>(input.position, 1.0);
+  return output;
+}
+
+fn height(p : vec2<i32>) -> f32 {
+  let q = clamp(p, vec2(0), vec2(DEM_BORDERED - 1));
+  return textureLoad(demTexture, q, 0).r;
+}
+
+// the gradient (dh / dx east, dh / dy south) in pixels at pixel p of the elevation tile (bordered coords)
+fn gradient(p : vec2<i32>) -> vec2<f32> {
+  let gx = height(p + vec2(1, 0)) - height(p - vec2(1, 0));
+  let gy = height(p + vec2(0, 1)) - height(p - vec2(0, 1));
+  return vec2(gx, gy) * .5;
+}
+
+@fragment
+fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
+  let texel = vec2<i32>(input.position.xy);
+  // the 2 x 2 of the albedo pass
+  var sum = vec4<f32>(0.);
+  var water = 0.;
+  for (var k = 0; k < 4; k++) {
+    let p = texel * 2 + vec2(k & 1, k >> 1);
+    sum += textureLoad(albedoTexture, p, 0);
+    water += textureLoad(waterTexture, p, 0).r;
+  }
+  sum *= .25;
+  water *= .25;
+  let ground = materialPalette[u32(uniforms.groundIndex)].rgb;
+  let albedoSample = sum.rgb + ground * (1. - sum.a);
+  let albedo = albedoSample * albedoSample;
+
+  var n = vec3<f32>(0., 1., 0.);
+  if (uniforms.demValid > 0.) {
+    // the texel center in pixels of the elevation tile, from the pixel centers, in the bordered heights
+    let q = uniforms.demOffset + (vec2<f32>(texel) + .5) * uniforms.demScale - .5 + 1.;
+    let q0 = floor(q);
+    let f = q - q0;
+    let p = vec2<i32>(q0);
+    let g = mix(mix(gradient(p), gradient(p + vec2(1, 0)), f.x), mix(gradient(p + vec2(0, 1)), gradient(p + vec2(1, 1)), f.x), f.y);
+    // the latitude of the texel, for the meters of a pixel
+    let y = uniforms.mercatorY + (input.position.y) * uniforms.mercatorYStep;
+    let lat = atan(sinh(3.14159265 * (1. - 2. * y)));
+    let pixelMeters = uniforms.demPixelMeters * cos(lat);
+    let slope = g * (uniforms.relief / pixelMeters);
+    // x east, z south: the world of the map
+    n = normalize(vec3<f32>(-slope.x, 1., -slope.y));
+  }
+  n = normalize(mix(n, vec3<f32>(0., 1., 0.), water));
+
+  let l = uniforms.lightDirection;
+  let c = albedo * (uniforms.sunLight * max(dot(n, l), 0.) + getSkyLight(n) * uniforms.skyLight);
+  return vec4<f32>(toDisplay(c, uniforms.exposure, uniforms.contrast, uniforms.toneMap > .5), 1.);
+}

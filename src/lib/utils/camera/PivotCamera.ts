@@ -31,6 +31,8 @@ export default class PivotCamera extends Camera {
   protected _euler: Vector3 = new Vector3();
   protected _zoomTargetDistance: number = 0;
   protected distanceLimit: Vector2 = new Vector2(0, 1e20);
+  //the distance is divided or multiplied by this per step of the scroll wheel
+  public zoomStep: number = 1.05;
 
   protected pinching: boolean = false;
   protected pinchStart0: Vector2 = new Vector2();
@@ -125,9 +127,9 @@ export default class PivotCamera extends Camera {
   public scrollZoom(e: number): void {
     let z: number = this._zoomTargetDistance;
     if (e > 0) {
-      z /= 1.05;
+      z /= this.zoomStep;
     } else {
-      z *= 1.05;
+      z *= this.zoomStep;
     }
     z = clamp(z, this.distanceLimit.x, this.distanceLimit.y);
     this._zoomTargetDistance = z;

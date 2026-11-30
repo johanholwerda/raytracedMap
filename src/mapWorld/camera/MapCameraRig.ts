@@ -9,6 +9,7 @@ import type { ShadowMapAhead } from '../rendering/sun/ShadowMap';
 import type { UrlCamera } from '../MapUrlSync';
 import AirplaneController from './AirplaneController';
 import OrbitKeyRotation from './OrbitKeyRotation';
+import { farBand, farBandPitch, farDistanceMax, PITCH_DOWN } from '../farMap/farMapCoords';
 
 // 1 / seconds: how fast the orbit pivot eases to the ground under it, and how close (m) it snaps onto it, see followGround
 const PIVOT_GROUND_RATE = 6;
@@ -17,7 +18,12 @@ const PIVOT_GROUND_SNAP_M = .01;
 const CAMERA_PITCH_MIN = -1.4;
 const CAMERA_PITCH_MAX = -.2;
 const CAMERA_DISTANCE_MIN = .1;
-const CAMERA_DISTANCE_MAX = 2;
+// from FAR_BAND_START on the far map takes over (see farMapCoords.ts), out to farDistanceMax. A URL is clamped to this
+const CAMERA_DISTANCE_MAX = 1e5;
+// the change of the distance per step of the scroll wheel: in the 3D map, and past the band (the far map spans a
+// million times the distance of the band)
+const ZOOM_STEP = 1.05;
+const FAR_ZOOM_STEP = 1.15;
 // what it starts with: the pitch and the distance (the yaw is 0), and its lens
 const CAMERA_PITCH_START = -.7;
 const CAMERA_DISTANCE_START = 1;
@@ -57,6 +63,13 @@ export default class MapCameraRig {
   public readonly airplane: AirplaneController;
   // not flying: WASD / the arrows and the touch joystick rotate the orbit camera
   private orbitKeys: OrbitKeyRotation;
+  /**
+   * Where the camera distance is in the band of the far map (farBand): 0 below it, 1 past it. In the band the camera
+   * turns to look straight down and can't be rotated, see constrainView.
+   */
+  public band = 0;
+  // the pitch and yaw of the user while the band locks them, see update
+  private lockedEuler: Vector2 | null = null;
 
   /**
    * @param flatGround whether the elevation is off: the ground is flat at 0, the height field empty
@@ -73,10 +86,10 @@ export default class MapCameraRig {
     this.camera.rotationController.eulerXY = new Vector2(CAMERA_PITCH_START, 0);
     // always look a bit down, never from under the map
     this.camera.rotationController.rotationLimitX = new Vector2(CAMERA_PITCH_MIN, CAMERA_PITCH_MAX);
-    this.camera.setDistanceLimit(CAMERA_DISTANCE_MIN, CAMERA_DISTANCE_MAX);
-    this.camera.constrainView = () => this.keepAboveGround();
-    // a drag keeps the building or the ground it grabs under the cursor
-    this.camera.pickPoint = (origin, direction) => this.pickPoint(origin, direction);
+    this.camera.setDistanceLimit(CAMERA_DISTANCE_MIN, farDistanceMax(projection));
+    this.camera.constrainView = () => this.constrainView();
+    // a drag keeps the building or the ground it grabs under the cursor. In the band the plane at the pivot: the far map
+    this.camera.pickPoint = (origin, direction) => this.band > 0 ? null : this.pickPoint(origin, direction);
     // Geometry is projected relative to the bounds center (world origin).
     this.camera.pivot.position = new Vector3(0, 0, 0);
     this.airplane = new AirplaneController(renderer, this.camera);
@@ -121,8 +134,9 @@ export default class MapCameraRig {
     }
   }
 
-  /** Airplane mode on or off, returns whether it is on now. */
+  /** Airplane mode on or off, returns whether it is on now. Not from the band of the far map. */
   public toggleAirplane(): boolean {
+    if (!this.airplane.active && this.band > 0) return false;
     if (this.airplane.active) this.airplane.exit();
     else this.airplane.enter(this.projection.metersToNorm);
     this.orbitKeys.reset();
@@ -133,6 +147,8 @@ export default class MapCameraRig {
   public recenter(): void {
     if (this.airplane.active) this.airplane.recenter();
     this.camera.pivot.position = new Vector3(0, 0, 0);
+    // the world of the far map is as wide as the scale at the new latitude
+    this.camera.setDistanceLimit(CAMERA_DISTANCE_MIN, farDistanceMax(this.projection));
   }
 
   /**
@@ -141,15 +157,44 @@ export default class MapCameraRig {
    * @param orbitKeys whether the keys and the joystick rotate the orbit camera (not in a bench or a video)
    */
   public update(stick: { x: number; y: number } | undefined, orbitKeys: boolean): void {
-    if (this.airplane.active) this.airplane.update(this.projection.metersToNorm, stick);
-    else {
-      if (orbitKeys) this.orbitKeys.update(stick);
+    if (this.airplane.active) {
+      this.band = 0;
+      this.airplane.update(this.projection.metersToNorm, stick);
+    } else {
+      // in the band the keys don't rotate, and what the mouse or the fingers turn of the rotation is undone after the
+      // update: back below the band the camera has the pitch and the yaw it had going into it
+      const rotation = this.camera.rotationController;
+      const locked = this.band > 0;
+      const euler = locked ? rotation.eulerXY.clone() : null;
+      this.lockedEuler = euler;
+      if (orbitKeys && !locked) this.orbitKeys.update(stick);
+      this.camera.zoomStep = this.band >= 1 ? FAR_ZOOM_STEP : ZOOM_STEP;
       // before the update, which sees whether the camera changed
       this.followGround();
       this.camera.update();
+      if (euler) {
+        rotation.eulerXY = euler;
+        rotation.resetSpeed();
+      }
       // eases out the bank left over from airplane mode
       this.airplane.settle();
     }
+  }
+
+  /**
+   * After the input moved the camera, before it sees whether it changed: the band of the distance, in which the view
+   * turns to look straight down (only the view: the rotation controller keeps the pitch of the user), below it the
+   * camera stays out of the ground (keepAboveGround).
+   */
+  private constrainView(): void {
+    this.band = farBand(this.camera.distance);
+    if (this.band <= 0) {
+      this.keepAboveGround();
+      return;
+    }
+    const euler = this.lockedEuler ?? this.camera.rotationController.eulerXY;
+    const pitch = euler.x + (PITCH_DOWN - euler.x) * farBandPitch(this.band);
+    this.camera.pivot.euler = new Vector3(pitch, euler.y, 0);
   }
 
   /**

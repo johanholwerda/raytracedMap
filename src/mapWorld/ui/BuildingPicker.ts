@@ -30,6 +30,11 @@ export default class BuildingPicker {
     this.overlay.clearSelection();
   }
 
+  /** Forgets a click not picked yet: no buildings are drawn (the far map), it would pick one later. */
+  public discardClick(): void {
+    this.pendingPick = null;
+  }
+
   private listen(): void {
     const canvas = this.renderer.canvas;
     let downX = 0, downY = 0, downTime = 0;

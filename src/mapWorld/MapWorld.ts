@@ -19,6 +19,8 @@ import MapUrlSync from './MapUrlSync';
 import MapWorldBench from './debug/MapWorldBench';
 import MapWorldVideo from './debug/MapWorldVideo';
 import BuildingPicker from './ui/BuildingPicker';
+import FarMap from './farMap/FarMap';
+import { farBandFade, farFogStrength, farWorldToLatLng, RECENTER_DISTANCE } from './farMap/farMapCoords';
 import MapWorldUI from './ui/MapWorldUI';
 import {
   QUALITIES, Quality, qualitySettings, randomTimeOfDay, TIMES_OF_DAY, TimeOfDay, timeOfDaySettings, timeOfDaySunAngles,
@@ -27,6 +29,8 @@ import {
 /** The quality the map starts with, see the quality param. */
 // the Random button: the least angle between the view direction and the direction to the sun, radians (60 degrees)
 const RANDOM_MIN_SUN_ANGLE = Math.PI / 3;
+// 1 / seconds: how fast the far map fades out over the 3D map once its tiles are there, see updateFarBand
+const FAR_HOLD_RATE = 3;
 
 function startQuality(): Quality {
   return isMobile() ? Quality.Medium : Quality.High;
@@ -73,6 +77,18 @@ export default class MapWorld {
   private urlSync?: MapUrlSync;
   private picker!: BuildingPicker;
   private ui!: MapWorldUI;
+  // the map from far above, past the band of farMapCoords.ts
+  private farMap!: FarMap;
+  // the fade of the far map by the camera distance (farBandFade) in the last frame, see updateFarBand
+  private farBandFade: number = 0;
+  // the far map is held over the 3D map while its tiles load: 1 when the camera comes back from the far map, down to 0
+  // once the 3D tiles of the view are there
+  private farHold: number = 0;
+  // the fade the far map last drew with (-1: it didn't), and whether the 3D map drew in the last frame
+  private farDrawnFade: number = -1;
+  private drew3D: boolean = true;
+  // for comparing the 2 maps in the band (from the console): the fade of the far map over the 3D map, which then always draws
+  public farFadeOverride: number | null = null;
   private quality!: ParamSelect;
   private timeOfDay!: ParamSelect;
   // Renders on every other vsync of a 120 Hz screen: an even 60 fps instead of an uneven 80 (1 and 2 vsyncs mixed).
@@ -172,14 +188,13 @@ export default class MapWorld {
       this.cameraRig.updateFarPlane(distance);
       map.tileStreamer.setViewDistanceMax(distance);
     };
+    this.farMap = new FarMap(this.renderer, map.projection, map.tileService, this.mapRenderer.sky, this.mapRenderer.geometry.farPalette);
     // Click-to-select buildings; the address comes from Nominatim.
     this.picker = new BuildingPicker(this.renderer, canvasParent, () => this.mapRenderer.markDirty());
 
     KeyListener.addKeyHitEvent(KEY_P, () => this.screenshotRequested = true);
 
     this.ui = new MapWorldUI(canvasParent, {
-      getViewBounds: () => map.currentViewBounds(this.camera.pivot.position),
-      onSelectBounds: (bounds) => void this.loadFromBounds(bounds),
       onRandomCity: () => void this.goToRandomCity(),
       onToggleAirplane: () => this.cameraRig.toggleAirplane(),
       onGoToPlace: (place) => {
@@ -318,6 +333,11 @@ export default class MapWorld {
       this.urlSync?.markPending();
     } });
     this.cap60 = paramGroup.addParamBool('cap60fps', isMobile());
+    // the edges of the tiles of the far map, see FarMap
+    const farTiles = paramGroup.addParamBool('farMapTiles', false, { callback: () => {
+      this.farMap.debugTiles = farTiles.value;
+      this.farDrawnFade = -1;
+    } });
     this.logDrawInfo = paramGroup.addParamBool('logDrawInfo', false);
     const layersGroup = paramGroup.addGroup('Layers');
     this.mapRenderer.initLayerParams(layersGroup);
@@ -385,7 +405,42 @@ export default class MapWorld {
   /** Into the URL once the camera stands still, see MapUrlSync. Not while flying (the plane never stands still), in a bench or a video. */
   private updateUrl(moving: boolean): void {
     if (!this.urlSync || this.bench || this.video || this.cameraRig.airplane.active) return;
-    this.urlSync.update(moving, this.camera, this.mapManager.projection, this.timeOfDay.value as TimeOfDay);
+    const projection = this.mapManager.projection;
+    const pivot = this.camera.pivot.position;
+    // in the band and past it the pivot is on the plane of the far map
+    const latLng = this.cameraRig.band > 0 ? farWorldToLatLng(projection, pivot.x, pivot.z) : projection.worldToLatLng(pivot.x, pivot.z);
+    this.urlSync.update(moving, this.camera, projection, latLng, this.timeOfDay.value as TimeOfDay);
+  }
+
+  /**
+   * Where the camera is in the band of the far map (see farMapCoords.ts): the 3D tiles stream below its end (a camera
+   * past it would see more of them than can be loaded), and when the camera comes back from past it, far from the center
+   * of the map, the map centers on the pivot (as a picked place: its tiles load there). Then the far map stays over the
+   * 3D map until the tiles of the view are there, and fades out. Returns the fade of the far map over the 3D map, and
+   * whether the 3D map draws (the far map doesn't cover it all).
+   */
+  private updateFarBand(): { fade: number; draw3D: boolean } {
+    const map = this.mapManager;
+    const bandFade = farBandFade(this.cameraRig.band);
+    if (this.farBandFade >= 1 && bandFade < 1) {
+      const pivot = this.camera.pivot.position;
+      map.setStreaming3D(true);
+      if (Math.hypot(pivot.x, pivot.z) > RECENTER_DISTANCE) {
+        const { lat, lng } = farWorldToLatLng(map.projection, pivot.x, pivot.z);
+        LogGL.log(`[MapWorld] back from the far map at (${lat.toFixed(5)}, ${lng.toFixed(5)})`);
+        void this.loadFromBounds(this.boundsAround(lat, lng));
+      }
+      this.farHold = 1;
+    }
+    this.farBandFade = bandFade;
+    map.setStreaming3D(bandFade < 1);
+    if (bandFade >= 1) {
+      this.farHold = 0;
+    } else if (this.farHold > 0 && map.tileStreamer.isViewIdle()) {
+      this.farHold = Math.max(this.farHold - this.renderer.time.dt * FAR_HOLD_RATE, 0);
+    }
+    if (this.farFadeOverride !== null) return { fade: this.farFadeOverride, draw3D: true };
+    return { fade: Math.max(bandFade, this.farHold), draw3D: bandFade < 1 };
   }
 
   public update(time: number = 0): void {
@@ -405,13 +460,47 @@ export default class MapWorld {
     this.bench?.moveCamera(camera);
     this.cameraRig.update(this.video?.stick ?? this.ui?.joystickValue, !this.video && !this.bench);
     this.cameraRig.updateFarPlane(this.mapRenderer.viewDistance);
+    const far = this.updateFarBand();
 
     const tilesLoading = map.update(this.renderer.time.dt, this.mapRenderer.sun.lightDir);
     this.mapRenderer.updateFrustum();
     const cameraMoving = camera.changed;
     this.updateUrl(cameraMoving);
-    map.cullTrees(camera, this.renderer.canvas.height);
 
+    const streamer = map.tileStreamer;
+    if (far.draw3D) {
+      // back from the far map: what the histories hold is of another view
+      if (!this.drew3D) this.mapRenderer.resetHistories();
+      this.render3D(cameraMoving, tilesLoading);
+    } else {
+      this.picker.discardClick();
+    }
+    this.drew3D = far.draw3D;
+    this.drawFarMap(far.fade, far.draw3D);
+    map.frameSubmitted();
+
+    if (this.screenshotRequested) {
+      this.screenshotRequested = false;
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-');
+      saveCanvasToDisk(this.renderer.canvas, `raytracedmap-${stamp}.png`);
+    }
+    if (this.bench) {
+      const lm = this.mapRenderer.skyLightmap;
+      this.bench.afterFrame(this.frameState, streamer.isIdle(), lm.unconvergedCells / Math.max(lm.cellCount, 1));
+    }
+    camera.projection.resetJitter();
+
+    if (far.draw3D && map.buildingsEnabled) this.picker.update(camera.viewProjection, camera.worldPosition, streamer);
+
+    // the video steps the frames itself
+    if (!this.video) window.requestAnimationFrame((t) => this.update(t));
+  }
+
+  /** The 3D map of this frame (MapRenderer), up to the canvas. */
+  private render3D(cameraMoving: boolean, tilesLoading: boolean): void {
+    const map = this.mapManager;
+    const camera = this.camera;
+    map.cullTrees(camera, this.renderer.canvas.height);
     const streamer = map.tileStreamer;
     const pivot = camera.pivot.position;
     this.mapRenderer.render({
@@ -437,23 +526,27 @@ export default class MapWorld {
         'workers', streamer.activeWorkers,
       );
     }
-    map.frameSubmitted();
+  }
 
-    if (this.screenshotRequested) {
-      this.screenshotRequested = false;
-      const stamp = new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-');
-      saveCanvasToDisk(this.renderer.canvas, `raytracedmap-${stamp}.png`);
+  /**
+   * The far map: its tiles from the band on (they load while the camera turns down, before it fades in), drawn over the
+   * 3D map with the fade. Past the band (no 3D map) only when the view or its tiles changed: the canvas keeps the last.
+   */
+  private drawFarMap(fade: number, drew3D: boolean): void {
+    if (this.cameraRig.band <= 0 && fade <= 0) {
+      this.farDrawnFade = -1;
+      return;
     }
-    if (this.bench) {
-      const lm = this.mapRenderer.skyLightmap;
-      this.bench.afterFrame(this.frameState, streamer.isIdle(), lm.unconvergedCells / Math.max(lm.cellCount, 1));
+    const canvas = this.renderer.canvas;
+    this.farMap.setShading(this.mapRenderer.farShading);
+    const changed = this.farMap.update(this.camera, canvas.width, canvas.height);
+    if (fade > 0 && (drew3D || changed || this.camera.changed || fade !== this.farDrawnFade)) {
+      this.farMap.draw(this.camera, fade, farFogStrength(this.camera.distance));
+      this.farDrawnFade = fade;
+    } else if (fade <= 0) {
+      this.farDrawnFade = -1;
     }
-    camera.projection.resetJitter();
-
-    if (map.buildingsEnabled) this.picker.update(camera.viewProjection, camera.worldPosition, streamer);
-
-    // the video steps the frames itself
-    if (!this.video) window.requestAnimationFrame((t) => this.update(t));
+    this.renderer.finish();
   }
 
   destruct(): void {
@@ -463,5 +556,6 @@ export default class MapWorld {
     this.urlSync?.destruct();
     this.mapManager.destruct();
     this.mapRenderer?.destruct();
+    this.farMap?.destruct();
   }
 }
