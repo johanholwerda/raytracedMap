@@ -17,6 +17,7 @@ import type { LatLngBounds, TileCoord } from './geo';
 import type { BuildingInfo } from './worldGeometryCore';
 import type { LayerRuntime } from '../rendering/layerDefs';
 import type { WorldBuildingResult, WorldTileResult } from './worldGeometryCore';
+import { createFullTerrainGrid } from './worldGeometryCore';
 import type { WallAtlasMeshData } from '../debug/WallAtlasView';
 import OpenFreeMapTileService from './OpenFreeMapTileService';
 import WorldWorkerPool from './WorldWorkerPool';
@@ -26,7 +27,7 @@ import CityScene, { type TileRect } from '../city/CityScene';
 import type TerrainLayerBuffer from '../rendering/TerrainLayerBuffer';
 import { jobClock } from './jobTimes';
 import type { JobTimes } from './jobTimes';
-import { TERRAIN_LOD_MAX } from './terrainGrid';
+import { GRID_VERTEX_FLOATS, TERRAIN_LOD_MAX } from './terrainGrid';
 
 /** What the streamer needs to request tiles and have them built: nothing of the GPU, see WorldTileStreamer.prefetch. */
 export type WorldTileStreamerConfig = {
@@ -50,6 +51,13 @@ export type WorldTileStreamerTargets = {
   roads?: RoadTileSink;
   /** Gets the ground meshes of the terrain tiles with heights (see setElevation). */
   ground?: TerrainLayerBuffer;
+  /**
+   * Gets the ground of the terrain tiles with heights at the full grid of their heights (createFullTerrainGrid), the same
+   * at every level of detail: what TerrainSunMap draws, so the shadows of the hills don't change where a tile switches
+   * its level (by up to the tolerance of that level, TERRAIN_TOLERANCE_M, which a low sun stretches many times along
+   * the ground).
+   */
+  sunGround?: TerrainLayerBuffer;
   /**
    * Whether the far tiles (FLAT_LEVEL) may get their layers flat, for GroundAtlas to bake (see buildWorldTile
    * flatLayers): only while the atlas is on. Asked every frame, a change builds those tiles again.
@@ -200,6 +208,7 @@ export default class WorldTileStreamer {
   private cityScene?: CityScene;
   private roads?: RoadTileSink;
   private ground?: TerrainLayerBuffer;
+  private sunGround?: TerrainLayerBuffer;
   // see WorldTileStreamerTargets.flatLayers. Before attach (prefetch): on, as the atlas is by default
   private flatLayersOn: () => boolean = () => true;
   private flatLayers = true;
@@ -259,6 +268,8 @@ export default class WorldTileStreamer {
   private cityTilesChanged = false;
   // a ground mesh came or went: the sun's views of the ground are stale, see consumeGroundChanged
   private groundChanged = false;
+  // a ground of sunGround came or went, see consumeSunGroundChanged
+  private sunGroundChanged = false;
 
   // --- streaming state ---
   private frustum: Frustum = new Frustum();
@@ -323,6 +334,7 @@ export default class WorldTileStreamer {
     this.cityScene = targets.cityScene;
     this.roads = targets.roads;
     this.ground = targets.ground;
+    this.sunGround = targets.sunGround;
     if (targets.flatLayers) this.flatLayersOn = targets.flatLayers;
   }
 
@@ -428,6 +440,13 @@ export default class WorldTileStreamer {
     return changed;
   }
 
+  /** Whether a ground of sunGround came or went since the last call: not when a tile only switched its level. */
+  public consumeSunGroundChanged(): boolean {
+    const changed = this.sunGroundChanged;
+    this.sunGroundChanged = false;
+    return changed;
+  }
+
   public get activeWorkers(): number {
     return this.pool.activeJobs;
   }
@@ -451,6 +470,8 @@ export default class WorldTileStreamer {
     for (const layer of this.layers) layer.buffer.clear();
     this.ground?.clear();
     this.groundChanged = true;
+    this.sunGround?.clear();
+    this.sunGroundChanged = true;
     this.heightField?.clear();
     this.roads?.clear();
     this.loadedTerrainTiles.clear();
@@ -787,6 +808,10 @@ export default class WorldTileStreamer {
       for (const layer of this.layers) layer.buffer.removeTiles(terrainRemove);
       this.ground?.removeTiles(terrainRemove);
       this.groundChanged = true;
+      if (this.sunGround) {
+        this.sunGround.removeTiles(terrainRemove);
+        this.sunGroundChanged = true;
+      }
       for (const key of terrainRemove) {
         this.heightField?.removeTile(key);
         this.loadedTerrainTiles.delete(key);
@@ -920,6 +945,13 @@ export default class WorldTileStreamer {
         bytes += result.ground.vertices.byteLength + result.ground.indices.byteLength;
       }
       if (heights) this.heightField?.addTile(entry.tile, heights, result?.groundFlags ?? null);
+      // the same heights at every level: built once, a relevel keeps it
+      if (heights && result?.ground && this.sunGround && !this.sunGround.has(key)) {
+        const mesh = createFullTerrainGrid(entry.tile, this.projection, heights).buildMesh();
+        this.sunGround.addTile(key, mesh.vertices, mesh.indices, GRID_VERTEX_FLOATS);
+        this.sunGroundChanged = true;
+        bytes += mesh.vertices.byteLength + mesh.indices.byteLength;
+      }
       if (terrain && LogGL.ENABLED) this.logGroundMemory(key);
       if (result?.roads?.length && !replace) this.roads?.addTile(key, result.roads);
       // Empty tiles are recorded too, so they aren't re-requested.

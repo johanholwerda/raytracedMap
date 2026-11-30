@@ -98,21 +98,23 @@ fn heightAt(p : vec2<f32>, size : vec2<i32>) -> f32 {
 //   is at H) is a smooth curve, not the texel grid as with a map rendered from the sun. And the texels lie on the
 //   ground, they don't stretch at a low sun.
 // g: the half width of the penumbra there, of the distance to the ground that sets H
+// b: the height of the ground at the texel, what the points in the shade below it are taken up onto (getTerrainSunShadow)
 @fragment
 fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
   let size = vec2<i32>(textureDimensions(heights));
   let sizeF = vec2<f32>(size);
   let d = uniforms.sunDirection;
   let rise = uniforms.risePerTexel;
+  let p0 = input.position.xy;
+  let ground = -textureLoad(heights, vec2<i32>(p0), 0).x;
   if (rise < 0.0) {
     // the sun is below the horizon: all in shadow
-    return vec4<f32>(1e30, uniforms.penumbraMin, 0.0, 1.0);
+    return vec4<f32>(1e30, uniforms.penumbraMin, ground, 1.0);
   }
   if (dot(d, d) < 0.25) {
     // the sun is overhead: no ground in the way
-    return vec4<f32>(-1e30, uniforms.penumbraMin, 0.0, 1.0);
+    return vec4<f32>(-1e30, uniforms.penumbraMin, ground, 1.0);
   }
-  let p0 = input.position.xy;
   let coarseLast = vec2<i32>(textureDimensions(maxHeights)) - 1;
   var best = -1e30;
   var bestS = 0.0;
@@ -142,6 +144,6 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
     }
     s += max(1.0, s * STEP_GROWTH);
   }
-  return vec4<f32>(best, uniforms.penumbraMin + bestS * uniforms.penumbraPerTexel, 0.0, 1.0);
+  return vec4<f32>(best, uniforms.penumbraMin + bestS * uniforms.penumbraPerTexel, ground, 1.0);
 }
 #endif

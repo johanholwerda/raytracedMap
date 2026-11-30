@@ -196,6 +196,7 @@ export default class MapWorld {
       cityScene: view.skyLightmap.cityScene,
       roads: view.traffic,
       ground: view.geometry.groundBuffer,
+      sunGround: view.geometry.sunGroundBuffer,
       flatLayers: () => view.geometry.flatLayersWanted,
     });
 
@@ -392,6 +393,7 @@ export default class MapWorld {
       tilesLoading,
       cityTilesChanged: streamer.consumeCityTilesChanged(),
       groundChanged: streamer.consumeGroundChanged(),
+      sunGroundChanged: streamer.consumeSunGroundChanged(),
       city: map.visibleCity,
       shadowCasters: { meshes: streamer.cityMeshes, quantization: streamer.cityMeshQuantization },
       lastCityTile: streamer.lastCityTile,

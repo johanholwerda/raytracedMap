@@ -55,6 +55,9 @@ export default class MapGeometry {
   // The ground meshes of the tiles with heights (see ElevationService), filled by the WorldTileStreamer. Drawn instead of
   // the ground quad while elevation is on
   public readonly groundBuffer: TerrainLayerBuffer;
+  // The same ground at the full grid of its heights, at every level of detail: what the sun's map of the hills is drawn
+  // from (TerrainSunMap), see WorldTileStreamerTargets.sunGround
+  public readonly sunGroundBuffer: TerrainLayerBuffer;
   public elevation = false;
   // The bounds of the building meshes, filled by the WorldTileStreamer.
   public readonly meshBounds: Map<Mesh, AABox> = new Map();
@@ -103,6 +106,7 @@ export default class MapGeometry {
     // under the camera, as far as the view reaches, see setViewDistanceMax
     this.groundQuad.centerOnCamera = true;
     this.groundBuffer = new TerrainLayerBuffer(renderer);
+    this.sunGroundBuffer = new TerrainLayerBuffer(renderer);
     this.groundGBufferMaterial = gBuffer.createMaterial(new Vector3(.5, .5, .5), false, 'none', true);
     this.cityGBufferMaterial = gBuffer.createMaterial(new Vector3(1, 1, 1), true);
 
@@ -518,6 +522,7 @@ export default class MapGeometry {
   destruct(): void {
     this.groundQuad.destruct();
     this.groundBuffer.destruct();
+    this.sunGroundBuffer.destruct();
     this.groundAtlas.destruct();
     for (const layer of this.layers) layer.buffer.destruct();
     this.boundingBoxViewer.destruct();
