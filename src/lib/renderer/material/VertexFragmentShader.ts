@@ -305,7 +305,7 @@ export default class VertexFragmentShader extends ShaderBase {
       module:     this.shaderModule,
       entryPoint: 'vs_main',
       buffers:    this._vertexBufferLayout,
-      constants:  this.constants.values,
+      constants:  this.constants.valuesFor('vs_main'),
     };
 
     const primitiveState: GPUPrimitiveState = {
@@ -331,7 +331,7 @@ export default class VertexFragmentShader extends ShaderBase {
       module:     this.shaderModule,
       entryPoint: 'fs_main',
       targets:    targets,
-      constants:  this.constants.values,
+      constants:  this.constants.valuesFor('fs_main'),
     };
 
     let descriptor: GPURenderPipelineDescriptor =

@@ -216,7 +216,8 @@ export default class SkyVisibilityLightmap {
     const source = updateSkyVisibilityLightmap;
     // compiled without blocking the frames (claim and trace take about 300 ms each on a cold shader cache), update waits
     // for all of them
-    const options = { includes, defines: CityScene.traceDefines, asyncPipeline: true };
+    const defines = { ...CityScene.traceDefines, TRACE_GROUP_SIZE: this.workGroupSizeX * this.workGroupSizeY };
+    const options = { includes, defines, asyncPipeline: true };
     this.claimShader = new ComputeShader(renderer, 'claimSkyVisibilityLightmap', source, { ...options, kernel: 'claim_main' });
     this.selectShader = new ComputeShader(renderer, 'selectSkyVisibilityLightmap', source, { ...options, kernel: 'select_main' });
     this.traceShader = new ComputeShader(renderer, 'traceSkyVisibilityLightmap', source, { ...options, kernel: 'trace_main' });
@@ -225,7 +226,6 @@ export default class SkyVisibilityLightmap {
     for (const s of this.updateShaders) {
       s.setConstant('WORK_GROUP_SIZE_X', this.workGroupSizeX);
       s.setConstant('WORK_GROUP_SIZE_Y', this.workGroupSizeY);
-      s.setConstant('TRACE_GROUP_SIZE', this.workGroupSizeX * this.workGroupSizeY);
       s.setConstant('CELL_SIZE', this.cellSize);
       s.setConstant('TILE_SIZE', this.tileSize);
       this.cityScene.bind(s);
