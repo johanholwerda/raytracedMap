@@ -4,11 +4,11 @@ import type MapProjection from '../map/MapProjection';
 Where the 3D map hands over to the far map (FarMap), and the globe the far map is drawn on.
 
 The band: from FAR_BAND_START (the camera distance that was the farthest the orbit camera could go) to FAR_BAND_END,
-in world units. Zooming out through it the camera turns to look straight down (the first part, see farBandPitch) and
-the far map fades in over the 3D map (the last part, see farBandFade). Past it only the far map is drawn: no buildings,
-trees, lightmap or 3D tiles. The band ends where the 3D map still fills the screen looking straight down: the corners of
-the screen are about h * 1.15 from the pivot at 16:9, within the viewDistanceMax of the lowest quality (4). Past it the
-camera can be tilted again, all of it from FAR_TILT_END on (farTilt): the globe seen from the side, up to its horizon.
+in world units. Zooming out through it the camera goes up over the spot it had at the band's start, looking at the
+pivot, which tilts it down (MapCameraRig bandPitch), and the far map fades in over the 3D map (the last part, see
+farBandFade). Past it only the far map is drawn: no buildings, trees, lightmap or 3D tiles. Past it the camera keeps
+the tilt the band ended with, near the band in the range the band can end with, the user's from FAR_TILT_END on
+(farTilt): the globe seen from the side, up to its horizon.
 
 The globe: a sphere of the radius of the earth (in world units), touching the plane of the 3D map at the pivot, where
 the far map is drawn relative to it, in the frame of the pivot (GlobeFrame): x east, y up, z south, the pivot at 0. In
@@ -22,8 +22,7 @@ and back in the band the 3D map takes it from there.
 export const FAR_BAND_START = 2;
 /** The camera distance where the band ends: the far map only above it. */
 export const FAR_BAND_END = 3;
-// the parts of the band the camera turns down in and the far map fades in over
-const PITCH_END = .55;
+// the part of the band the far map fades in over
 const FADE_START = .45;
 /** Looking straight down, the pitch (euler x) of the camera. */
 export const PITCH_DOWN = -Math.PI / 2;
@@ -48,17 +47,12 @@ export function farBand(distance: number): number {
   return Math.min(Math.max(Math.log(distance / FAR_BAND_START) / Math.log(FAR_BAND_END / FAR_BAND_START), 0), 1);
 }
 
-/** How far the camera has turned toward straight down at band position u: 0 the user's pitch, 1 straight down. */
-export function farBandPitch(u: number): number {
-  return smoothstep(0, PITCH_END, u);
-}
-
 /** The far map over the 3D map at band position u: 0 none, 1 only the far map. */
 export function farBandFade(u: number): number {
   return smoothstep(FADE_START, 1, u);
 }
 
-/** The part of the user's tilt the camera has past the band: 0 at its end (straight down), 1 from FAR_TILT_END on. */
+/** The part of the user's tilt the camera has past the band: 0 at its end (the range the band ends with), 1 from FAR_TILT_END on. */
 export function farTilt(distance: number): number {
   return smoothstep(FAR_BAND_END, FAR_TILT_END, distance);
 }

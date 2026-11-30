@@ -10,7 +10,7 @@ import type { UrlCamera } from '../MapUrlSync';
 import AirplaneController from './AirplaneController';
 import OrbitKeyRotation from './OrbitKeyRotation';
 import {
-  FAR_BAND_END, farBand, farBandPitch, farDistanceMax, farTilt, GlobeFrame, globeRadius, latLngToUnit, PITCH_DOWN, unitToLatLng, type Vec3,
+  FAR_BAND_END, FAR_BAND_START, farBand, farDistanceMax, farTilt, GlobeFrame, globeRadius, latLngToUnit, PITCH_DOWN, unitToLatLng, type Vec3,
 } from '../farMap/farMapCoords';
 
 // 1 / seconds: how fast the orbit pivot eases to the ground under it, and how close (m) it snaps onto it, see followGround
@@ -88,8 +88,6 @@ export default class MapCameraRig {
   public readonly globe = new GlobeFrame();
   // past the band: the globe pans, the camera tilts and turns again (see updateFarMode)
   private far = false;
-  // the pitch of the 3D map, kept while the camera is past the band: it has a pitch of its own there
-  private pitch3D = CAMERA_PITCH_START;
   // what the drag of the globe grabbed (a unit vector of the earth), null: nothing yet
   private grabbed: Vec3 | null = null;
   private readonly globePan = (screen: Vector2, start: boolean) => this.panGlobe(screen, start);
@@ -175,7 +173,7 @@ export default class MapCameraRig {
     this.flight = {
       from, to, inMap, fromWorld: [pivot.x, pivot.z], toWorld: [target.x, target.z], d0, peak, d1,
       lat, lng, yaw0, yaw1, pitch0: rotation.eulerXY.x, pitch1: view.pitch, seconds, t: 0, onTop: inMap ? undefined : onTop,
-      farPitch0: this.far ? rotation.eulerXY.x : PITCH_DOWN, sight,
+      farPitch0: this.far ? rotation.eulerXY.x : NaN, sight,
       // the part of the time going up: as much as its part of the way up and down (in log of the distance)
       top: doublings > 1e-9 ? Math.log2(peak / d0) / doublings : 0,
     };
@@ -231,15 +229,20 @@ export default class MapCameraRig {
       const world = this.projection.latLngToWorld(lat, lng);
       this.camera.pivot.setPositionValues(world.x, 0, world.z);
     }
-    // the globe view turns straight down on the way (from the tilt it started with, as the place comes to the center of
-    // the screen), the 3D map lands with its pitch
+    // the globe view turns straight down on the way (from the tilt it had on the globe, as a place in sight comes to the
+    // center of the screen). Coming down it turns to the tilt that the band ends with for the pitch the 3D map lands
+    // with (globePitch: all of it at the band's end). Up and down through the band the view follows from the pitch of
+    // the 3D map (bandPitch)
     const rotation = this.camera.rotationController;
     const yaw = f.yaw0 + (f.yaw1 - f.yaw0) * u;
-    const pitch = this.far ? f.farPitch0 + (PITCH_DOWN - f.farPitch0) * u
-      : f.inMap ? f.pitch0 + (f.pitch1 - f.pitch0) * u : rotation.eulerXY.x;
+    let pitch = f.inMap ? f.pitch0 + (f.pitch1 - f.pitch0) * u : rotation.eulerXY.x;
+    if (this.far) {
+      if (Number.isNaN(f.farPitch0)) f.farPitch0 = rotation.eulerXY.x;
+      pitch = f.farPitch0 + (PITCH_DOWN - f.farPitch0) * u;
+      if (s >= f.top) pitch += (bandPitch(f.pitch1, FAR_BAND_END) - pitch) * (1 - farTilt(this.camera.distance));
+    }
     rotation.eulerXY = new Vector2(pitch, yaw);
     rotation.resetSpeed();
-    this.pitch3D = f.pitch1;
     if (f.t >= 1) this.flight = null;
     return sight ? { sight, u } : null;
   }
@@ -271,7 +274,10 @@ export default class MapCameraRig {
     const nowLength = now ? Math.hypot(now[0], now[1]) : 0;
     const x = now && nowLength > 1e-9 ? now[0] / nowLength : sight.x, y = now && nowLength > 1e-9 ? now[1] / nowLength : sight.y;
     let length = sight.length * (1 - u);
-    if (Number.isFinite(sight.horizonPart)) length = Math.min(length, sight.horizonPart * (1 - u) * this.horizonAlong(x, y));
+    // only where the line reaches the horizon: a tilted view has lines down the screen that don't, and at u = 1 the
+    // Infinity times 0 would be NaN (the screen point, the hit and the globe with it)
+    const horizon = Number.isFinite(sight.horizonPart) ? this.horizonAlong(x, y) : Infinity;
+    if (Number.isFinite(horizon)) length = Math.min(length, sight.horizonPart * (1 - u) * horizon);
     if (now && nowLength <= length) return;
     let screen = new Vector2(x * length, y * length);
     let hit = this.globeHit(screen);
@@ -415,9 +421,10 @@ export default class MapCameraRig {
   }
 
   /**
-   * After the input moved the camera, before it sees whether it changed: the band of the distance, in which the view
-   * turns to look straight down (only the view: the rotation controller keeps the pitch of the user), below it the
-   * camera stays out of the ground (keepAboveGround).
+   * After the input moved the camera, before it sees whether it changed: in the band of the distance the camera goes
+   * up over the spot it had at the band's start, looking at the pivot (bandPitch; only the view: the rotation
+   * controller keeps the pitch of the 3D map), past it the tilt of the globe (globePitch), below it the camera stays
+   * out of the ground (keepAboveGround).
    */
   private constrainView(): void {
     this.band = farBand(this.camera.distance);
@@ -426,18 +433,21 @@ export default class MapCameraRig {
       return;
     }
     const euler = this.lockedEuler ?? this.camera.rotationController.eulerXY;
-    // past the band the user's tilt comes back (farTilt), in it the view turns down from the pitch of the 3D map
-    const pitch = this.far && this.band >= 1
-      ? PITCH_DOWN + (euler.x - PITCH_DOWN) * farTilt(this.camera.distance)
-      : euler.x + (PITCH_DOWN - euler.x) * farBandPitch(this.band);
+    // the controller has the pitch of the globe if the camera was past the band, else the 3D map's (updateFarMode
+    // switches it after the update): crossing the band's end it is the other one for a frame
+    const d = this.camera.distance;
+    const pitch = this.band >= 1
+      ? globePitch(this.far ? euler.x : bandPitch(euler.x, FAR_BAND_END), d)
+      : bandPitch(this.far ? pitch3DAtBandEnd(euler.x) : euler.x, d);
     this.camera.pivot.euler = new Vector3(pitch, euler.y, 0);
   }
 
   /**
    * After the update: past the band (far), or back from it. Past it the rotation controller is the user's on the
-   * globe, starting straight down (the band ended there) with room to look straight down; back in the band it gets the
-   * pitch of the 3D map again. The yaw goes on as it is. And the pivot: on the globe past the band (its world position
-   * follows, see panGlobe), else the globe follows it.
+   * globe, starting with the tilt the band ended with, with room to look straight down; back in the band it gets the
+   * pitch of the 3D map that goes up to the tilt of the globe at the band's end (pitch3DAtBandEnd). The yaw goes on as
+   * it is. And the pivot: on the globe past the band (its world position follows, see panGlobe), else the globe follows
+   * it.
    */
   private updateFarMode(): void {
     const far = this.band >= 1;
@@ -447,12 +457,11 @@ export default class MapCameraRig {
       if (far) {
         // the pivot of the 3D map, before the globe leads
         this.syncGlobe();
-        this.pitch3D = rotation.eulerXY.x;
         rotation.rotationLimitX = new Vector2(PITCH_DOWN, CAMERA_PITCH_MAX);
-        rotation.eulerXY = new Vector2(PITCH_DOWN, yaw);
+        rotation.eulerXY = new Vector2(bandPitch(rotation.eulerXY.x, FAR_BAND_END), yaw);
       } else {
         rotation.rotationLimitX = new Vector2(CAMERA_PITCH_MIN, CAMERA_PITCH_MAX);
-        rotation.eulerXY = new Vector2(this.pitch3D, yaw);
+        rotation.eulerXY = new Vector2(pitch3DAtBandEnd(rotation.eulerXY.x), yaw);
       }
       rotation.resetSpeed();
       this.grabbed = null;
@@ -650,7 +659,8 @@ type Flight = {
   d0: number; peak: number; d1: number; yaw0: number; yaw1: number; pitch0: number; pitch1: number; seconds: number; t: number;
   // the part of the time going up (to peak)
   top: number;
-  // the pitch of the globe view at the start (its tilt, eased down on the way), straight down for a flight from the 3D map
+  // the pitch of the globe view at the start (its tilt, eased down on the way); from the 3D map NaN until the camera is
+  // past the band, then the tilt it got there
   farPitch0: number;
   // a flight from the globe view: where the place was on the screen, null where it wasn't in sight (see sightStart)
   sight: Sight | null;
@@ -662,6 +672,38 @@ type Flight = {
  * NDC) from the center, length from it, the part horizonPart of the way to the horizon (Infinity: none on the line).
  */
 type Sight = { unit: Vec3; x: number; y: number; length: number; horizonPart: number };
+
+/**
+ * The pitch of the view in the band (at the camera distance d) from the pitch of the 3D map: the camera goes up over
+ * the spot it had at the band's start (as far from the pivot over the ground), looking at the pivot. Eased in and out
+ * over the band (the distance it goes up to smoothstepped): no kink where the orbit of the 3D map and the tilt of the
+ * globe take over.
+ */
+function bandPitch(pitch3D: number, d: number): number {
+  const u = farBand(d);
+  const up = FAR_BAND_START + (FAR_BAND_END - FAR_BAND_START) * u * u * (3 - 2 * u);
+  return -Math.acos(Math.min(FAR_BAND_START * Math.cos(pitch3D) / up, 1));
+}
+
+// the tilts of the globe the band can end with: from the steepest pitch of the 3D map to its flattest
+const GLOBE_PITCH_STEEP = bandPitch(CAMERA_PITCH_MIN, FAR_BAND_END);
+const GLOBE_PITCH_FLAT = bandPitch(CAMERA_PITCH_MAX, FAR_BAND_END);
+
+/** The pitch of the 3D map whose band ends with the tilt of the globe `pitch` (brought into the range it can end with). */
+function pitch3DAtBandEnd(pitch: number): number {
+  const p = Math.min(Math.max(pitch, GLOBE_PITCH_STEEP), GLOBE_PITCH_FLAT);
+  const pitch3D = -Math.acos(Math.min(FAR_BAND_END * Math.cos(p) / FAR_BAND_START, 1));
+  return Math.min(Math.max(pitch3D, CAMERA_PITCH_MIN), CAMERA_PITCH_MAX);
+}
+
+/**
+ * The pitch of the view of the globe (at the camera distance d) from the user's: at the band's end in the range the
+ * band can end with (going back into it has no jump), all of the user's from FAR_TILT_END on (farTilt).
+ */
+function globePitch(pitch: number, d: number): number {
+  const p = Math.min(Math.max(pitch, GLOBE_PITCH_STEEP), GLOBE_PITCH_FLAT);
+  return p + (pitch - p) * farTilt(d);
+}
 
 /**
  * The yaw nearest to yaw at which the view (pitch, yaw) is at least minAngle (radians) away from the direction to the

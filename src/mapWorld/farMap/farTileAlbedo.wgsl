@@ -3,7 +3,8 @@
 // The vertices are in the units of the source tile (0 to 1, y down), which can be an ancestor of the tile: transform
 // takes them to the tile. Out: the albedo of the layer (its palette entry, as the gBuffer has it) with 1 in alpha (the
 // target is cleared to 0: no vector tile, the ground), and in the second target the color of the layer in the map style
-// (mapColors), with 1 in alpha for the water (lit with the normal up).
+// (mapColors), with 1 in alpha for the water (lit with the normal up). The third target, the borders, it leaves alone
+// (FarMap masks it).
 
 struct VertexInput {
   // x, y in the source tile, the layer (ROOF_LAYER for the roofs)

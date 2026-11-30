@@ -24,7 +24,7 @@ import albedoShader from './farTileAlbedo.wgsl?raw';
 import borderShader from './farTileBorder.wgsl?raw';
 import shadeShader from './farTileShade.wgsl?raw';
 import compositeShader from './farMapComposite.wgsl?raw';
-import bc1Shader from './farTileBc1.wgsl?raw';
+import bc3Shader from './farTileBc3.wgsl?raw';
 
 /** The texels of a tile across. The same as the pixels of an elevation tile: a tile at a zoom of the data is 1 to 1. */
 const TILE_TEXELS = 256;
@@ -39,8 +39,9 @@ const DEM_ZOOM_MAX = 12;
 /** The levels always wanted: the whole world at a few tiles, under everything that isn't loaded yet. */
 const BASE_LEVEL_MAX = 2;
 // The atlas: slots of TILE_TEXELS. 1024 on desktop, 256 on phones. With 512 a view of the globe tilted toward the
-// horizon needed more tiles than fit, and took coarser ones (see lodBias). BC1 where the device has the feature (desktop,
-// see FarMap.compressAtlas): 32 MB, else rgba8: 256 MB on desktop, 64 MB on phones
+// horizon needed more tiles than fit, and took coarser ones (see lodBias). BC3 where the device has the feature (desktop,
+// see FarMap.compressAtlas): 64 MB, else rgba8: 256 MB on desktop, 64 MB on phones. The alpha of a tile is its borders
+// (see MAP_COUNTRY_BORDER)
 const ATLAS_WIDTH = isMobile() ? 4096 : 8192;
 const ATLAS_HEIGHT = isMobile() ? 4096 : 8192;
 // The tiles of the place a flight goes to (see update): the one it is in at the levels from above the base ones to
@@ -94,8 +95,14 @@ const MAP_COLORS: Record<string, string> = {
   water: '#9fc5de', waterways: '#9fc5de', roads: '#fbfaf7', railways: '#cfcac4', paths: '#fbfaf7', roof: '#d2c0aa',
 };
 const MAP_GROUND = '#efebe2';
+// The borders are not in the color of a tile but in its alpha (how much of MAP_COUNTRY_BORDER goes over it), put over
+// it by the composite: where a tile shows in place of a finer one not baked yet, its borders (BORDER_TEXELS of
+// farMapWorker.ts wide at its own level) would be as many times wider, the composite leaves them out there. The states
+// at STATE_BORDER_OPACITY: over MAP_GROUND that is about #b8a5be
 const MAP_COUNTRY_BORDER = '#8a6c94';
-const MAP_STATE_BORDER = '#b8a5be';
+const STATE_BORDER_OPACITY = .53;
+// the borders on or off: off, the alpha of the tiles stays 0
+const MAP_BORDERS = false;
 
 function hexColor(hex: string): Vector3 {
   const v = parseInt(hex.slice(1), 16);
@@ -112,11 +119,11 @@ const NEUTRAL_FROM = 15;
 const NEUTRAL_TO = 11;
 const BOOST_FROM = 15;
 const BOOST_TO = 13;
-const BOOST_MAX = 1.6;
+const BOOST_MAX = 1.8;
 // the neutral light: its sun's elevation (radians) and its sky (timeOfDaySettings of noon)
 const NEUTRAL_SUN_ELEVATION = 1;
 const NEUTRAL_SKY = { haze: 2.2, sunIntensity: 1, skyBrightness: 15 };
-const NEUTRAL_EXPOSURE = 1.6;
+const NEUTRAL_EXPOSURE = 1.8;
 const NEUTRAL_SKY_LIGHT = 1.8;
 
 function smoothRamp(from: number, to: number, level: number): number {
@@ -209,11 +216,11 @@ function hashTile(z: number, x: number, y: number): number {
  * it was. The slots go to the tiles that were in view longest ago.
  */
 export default class FarMap {
-  /** Whether the atlas is BC1 (see the class); false on the URL with ?farRgba, for comparing. */
+  /** Whether the atlas is BC3 (see ATLAS_WIDTH); false on the URL with ?farRgba, for comparing. */
   public static compressAtlas = true;
   private readonly atlas: Texture2D | RenderTexture;
-  // BC1: the encoder of a shaded tile (farTileBc1.wgsl) and the blocks it writes, copied into the slot
-  private readonly bc1: { shader: ComputeShader; blocks: GPUBuffer } | null = null;
+  // BC3: the encoder of a shaded tile (farTileBc3.wgsl) and the blocks it writes, copied into the slot
+  private readonly bc3: { shader: ComputeShader; blocks: GPUBuffer } | null = null;
   private readonly slotsPerRow = ATLAS_WIDTH / TILE_TEXELS;
   private readonly slotCount = (ATLAS_WIDTH / TILE_TEXELS) * (ATLAS_HEIGHT / TILE_TEXELS);
   private readonly freeSlots: number[] = [];
@@ -264,18 +271,19 @@ export default class FarMap {
     sky: MapSky, private palette: FarMapPalette) {
     if (FarMap.compressAtlas && renderer.device.features.has('texture-compression-bc')) {
       this.atlas = new Texture2D(renderer, ATLAS_WIDTH, ATLAS_HEIGHT, {
-        format: 'bc1-rgba-unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+        format: 'bc3-rgba-unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
       });
-      const shader = new ComputeShader(renderer, 'farTileBc1', bc1Shader, { kernel: 'main' });
-      // 8 bytes per block of 4 x 4
-      const blocks = renderer.createBuffer(TILE_TEXELS * TILE_TEXELS / 2, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC, false, 'farTileBc1');
+      const shader = new ComputeShader(renderer, 'farTileBc3', bc3Shader, { kernel: 'main' });
+      // 16 bytes per block of 4 x 4
+      const blocks = renderer.createBuffer(TILE_TEXELS * TILE_TEXELS, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC, false, 'farTileBc3');
       shader.setBuffer('blocks', blocks);
-      this.bc1 = { shader, blocks };
+      this.bc3 = { shader, blocks };
     } else {
       this.atlas = new RenderTexture(renderer, ATLAS_WIDTH, ATLAS_HEIGHT, { formats: ['rgba8unorm'], depth: false });
     }
     for (let i = this.slotCount - 1; i >= 0; i--) this.freeSlots.push(i);
-    this.albedoTarget = new RenderTexture(renderer, TILE_TEXELS * 2, TILE_TEXELS * 2, { formats: ['rgba8unorm', 'rgba8unorm'], depth: false });
+    // the albedo, the map style, the borders
+    this.albedoTarget = new RenderTexture(renderer, TILE_TEXELS * 2, TILE_TEXELS * 2, { formats: ['rgba8unorm', 'rgba8unorm', 'r8unorm'], depth: false });
     this.shadeTarget = new RenderTexture(renderer, TILE_TEXELS, TILE_TEXELS, { formats: ['rgba8unorm'], depth: false });
     this.flatDem = new Texture2D(renderer, 1, 1, { format: 'r32float' });
     this.flatDem.setData(new Float32Array(1), 1, 1);
@@ -289,6 +297,7 @@ export default class FarMap {
     this.albedoMaterial.cullMode = 'none';
     this.albedoMaterial.depthWriteEnabled = false;
     this.albedoMaterial.depthCompare = 'always';
+    this.albedoMaterial.setTargetWriteMask(2, 0);
     this.albedoMaterial.setBuffer('materialPalette', palette.buffer);
     const mapColors = new Float32Array(layerCount * 4);
     WORLD_LAYER_KEYS.forEach((key, i) => mapColors.set([...hexColor(MAP_COLORS[key]).array, 1], i * 4));
@@ -298,15 +307,14 @@ export default class FarMap {
     renderer.writeBuffer(this.mapColors, mapColors);
     this.albedoMaterial.setBuffer('mapColors', this.mapColors);
 
-    // only the rgb of the map style
+    // only the borders
     this.borderMaterial = new VertexFragmentShader(renderer, 'farTileBorder', borderShader);
     this.borderMaterial.cullMode = 'none';
     this.borderMaterial.depthWriteEnabled = false;
     this.borderMaterial.depthCompare = 'always';
     this.borderMaterial.setTargetWriteMask(0, 0);
-    this.borderMaterial.setTargetWriteMask(1, GPUColorWrite.RED | GPUColorWrite.GREEN | GPUColorWrite.BLUE);
-    this.borderMaterial.setVector3('countryColor', hexColor(MAP_COUNTRY_BORDER));
-    this.borderMaterial.setVector3('stateColor', hexColor(MAP_STATE_BORDER));
+    this.borderMaterial.setTargetWriteMask(1, 0);
+    this.borderMaterial.setFloat('stateOpacity', STATE_BORDER_OPACITY);
 
     this.shadeMaterial = new VertexFragmentShader(renderer, 'farTileShade', shadeShader, { includes: [toneMap, skyAtmosphere] });
     this.shadeMaterial.depthWriteEnabled = false;
@@ -314,6 +322,7 @@ export default class FarMap {
     this.shadeMaterial.setBuffer('materialPalette', palette.buffer);
     this.shadeMaterial.setTexture('albedoTexture', this.albedoTarget.getView(0));
     this.shadeMaterial.setTexture('mapTexture', this.albedoTarget.getView(1));
+    this.shadeMaterial.setTexture('borderTexture', this.albedoTarget.getView(2));
     this.shadeMaterial.setFloat('groundIndex', palette.ground);
     this.shadeMaterial.setVector3('mapGround', hexColor(MAP_GROUND));
     // the neutral light, from the north west
@@ -344,6 +353,7 @@ export default class FarMap {
     this.compositeMaterial.setVector3('spaceColor', hexColor(SPACE_COLOR));
     this.compositeMaterial.setVector3('northPoleColor', hexColor(NORTH_POLE_COLOR));
     this.compositeMaterial.setVector3('southPoleColor', hexColor(SOUTH_POLE_COLOR));
+    this.compositeMaterial.setVector3('borderColor', hexColor(MAP_COUNTRY_BORDER));
   }
 
   /**
@@ -739,7 +749,7 @@ export default class FarMap {
       this.albedoMaterial.setVector4('transform', this.transform);
       this.albedoMaterial.setBuffer('layerInfo', z >= BUILDINGS_ZOOM_MIN ? this.layerInfoNear : this.layerInfoFar);
       renderer.draw(source.mesh, this.albedoMaterial);
-      if (!standIn && source.borders && mapStyleWeight(z) > 0) {
+      if (MAP_BORDERS && !standIn && source.borders && mapStyleWeight(z) > 0) {
         this.borderMaterial.setVector4('transform', this.transform);
         renderer.draw(source.borders, this.borderMaterial);
       }
@@ -765,16 +775,16 @@ export default class FarMap {
     m.setFloat('mercatorYStep', 1 / (TILE_TEXELS * Math.pow(2, z)));
     renderer.blit(null, this.shadeTarget, m);
 
-    // into the slot: compressed to BC1 (the blocks buffer is used again by the next bake, after this copy in the same
+    // into the slot: compressed to BC3 (the blocks buffer is used again by the next bake, after this copy in the same
     // command encoder), or copied
     const slotX = (entry.slot % this.slotsPerRow) * TILE_TEXELS, slotY = Math.floor(entry.slot / this.slotsPerRow) * TILE_TEXELS;
-    const bc1 = this.bc1;
-    if (bc1) {
-      bc1.shader.setTexture('source', this.shadeTarget.getView(0));
-      renderer.dispatchCompute(bc1.shader, TILE_TEXELS / 4 / 8, TILE_TEXELS / 4 / 8);
+    const bc3 = this.bc3;
+    if (bc3) {
+      bc3.shader.setTexture('source', this.shadeTarget.getView(0));
+      renderer.dispatchCompute(bc3.shader, TILE_TEXELS / 4 / 8, TILE_TEXELS / 4 / 8);
       renderer.endPasses();
       renderer.start().copyBufferToTexture(
-        { buffer: bc1.blocks, bytesPerRow: TILE_TEXELS / 4 * 8, rowsPerImage: TILE_TEXELS / 4 },
+        { buffer: bc3.blocks, bytesPerRow: TILE_TEXELS / 4 * 16, rowsPerImage: TILE_TEXELS / 4 },
         { texture: this.atlas.gpuTexture, origin: [slotX, slotY, 0] }, [TILE_TEXELS, TILE_TEXELS, 1],
       );
     } else {
@@ -901,7 +911,7 @@ export default class FarMap {
     this.mapColors.destroy();
     this.shadeMaterial.destruct();
     this.compositeMaterial.destruct();
-    this.bc1?.shader.destruct();
-    this.bc1?.blocks.destroy();
+    this.bc3?.shader.destruct();
+    this.bc3?.blocks.destroy();
   }
 }
