@@ -4,6 +4,7 @@ import decodePngRgba8 from 'webGPU-framework/utils/image/decodePngRgba8';
 import { classifyPolygons, readRings, TileFeatures, type TileProjector } from '../map/tileGeometry';
 import { triangulate, Triangles } from '../map/triangulate';
 import { classifyFill, classifyLine, FILL_LAYERS, LINE_LAYERS, WORLD_LAYER_KEYS, type Props } from '../map/worldGeometryCore';
+import { terrariumUrl } from '../map/terrariumUrl';
 
 /*
 The far map's worker (see FarMap): what a tile of the far map is baked from, off the main thread. Fetches and builds,
@@ -35,7 +36,6 @@ export const DEM_SIZE = 256;
 /** The heights of a dem job across: the tile and a pixel of its neighbours on each side. */
 export const DEM_BORDERED = DEM_SIZE + 2;
 
-const TERRARIUM_URL = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
 // decoded elevation tiles kept (256 KB each): a tile and its 8 neighbours, for the tiles in view at 2 zoom levels
 const DEM_CACHE_MAX = 96;
 const EARTH_CIRCUMFERENCE_M = 40075016.686;
@@ -261,8 +261,7 @@ function loadDem(z: number, x: number, y: number): Promise<Float32Array | null> 
     return cached;
   }
   const promise = (async () => {
-    const url = TERRARIUM_URL.replace('{z}', String(z)).replace('{x}', String(x)).replace('{y}', String(y));
-    const response = await fetch(url);
+    const response = await fetch(terrariumUrl(z, x, y));
     if (response.status === 404 || response.status === 403) return null;
     if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
     const png = await decodePngRgba8(await response.arrayBuffer());

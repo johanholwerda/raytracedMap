@@ -190,7 +190,7 @@ function hashTile(z: number, x: number, y: number): number {
  * A tile is baked from a vector tile of OpenFreeMap (up to z14, the finer levels bake a part of it) and an elevation tile
  * (terrarium, up to z12): fetched and built in the workers (farMapWorker.ts), kept as a mesh and a texture for the
  * tiles around them, then 2 passes (farTileAlbedo.wgsl: the layers, farTileShade.wgsl: the light) and a copy into its
- * slot. The tiles in view that aren't baked go first, coarse before fine, nearest to the eye first.
+ * slot. The tiles in view that aren't baked go first, nearest to the eye first, coarse before fine.
  * When the light or the layers change (setShading) every tile is baked again as it is in view; until then it shows as
  * it was. The slots go to the tiles that were in view longest ago.
  */
@@ -384,9 +384,11 @@ export default class FarMap {
     if (leaves.length > this.slotCount * VIEW_SLOTS) this.lodBias += .25;
     else if (leaves.length < this.slotCount * VIEW_SLOTS * .5) this.lodBias = Math.max(this.lodBias - .05, 0);
 
-    // the tiles wanted, in the order they are asked for and baked: the base levels, then coarse before fine (the
-    // parents and grandparents of the tiles in view: the composite mixes the levels around the one a pixel wants),
-    // nearest first
+    // the tiles wanted, in the order they are asked for and baked: the base levels, then nearest first, coarse before
+    // fine at the same distance (the ancestors of the tiles in view, with the distance of their nearest one: the
+    // composite mixes the levels around the one a pixel wants). Not all of a level before the next: the many
+    // coarse tiles toward the horizon each need their own elevation tile, and held back the ones under the camera for
+    // 12 s after zooming out of the band (Beijing; 1.5 s now)
     const wanted = new Map<string, [number, number, number, number]>();
     for (let z = 0; z <= BASE_LEVEL_MAX; z++) {
       const n = 1 << z;
@@ -399,7 +401,7 @@ export default class FarMap {
         if (!known || known[3] > d) wanted.set(k, [z - up, x >> up, y >> up, d]);
       }
     }
-    let order = [...wanted.values()].sort((a, b) => a[0] - b[0] || a[3] - b[3]);
+    let order = [...wanted.values()].sort((a, b) => a[3] - b[3] || a[0] - b[0]);
     if (destination) {
       const first = this.destinationTiles(destination.lat, destination.lng);
       const keys = new Set(first.map(([z, x, y]) => key(z, x, y)));

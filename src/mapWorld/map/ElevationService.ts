@@ -3,6 +3,7 @@ import decodePngRgba8 from 'webGPU-framework/utils/image/decodePngRgba8';
 import { tileToLatLon, type TileCoord } from './geo';
 import { demPixelMeters, removeDemSpikes } from './demSpikes';
 import { COARSE_ZOOM, correctArcticDem, mayBeArcticDem } from './arcticDem';
+import { terrariumUrl } from './terrariumUrl';
 
 /*
 The height of the ground, from the terrarium elevation tiles of the AWS Open Data terrain tiles (Mapzen, Tilezen joerd):
@@ -25,7 +26,6 @@ Heights are relative to the ground at the projection center (setOrigin): there t
 camera pivot and everything that assumes y 0 stays close to the ground around the center.
  */
 
-const TERRARIUM_URL = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
 // the sources are listed in the data-sources doc above
 export const ELEVATION_ATTRIBUTION = 'Terrain Tiles © Mapzen';
 /** The zoom of the elevation tiles: about 38 m per pixel at the equator, 24 m at 50 degrees. */
@@ -278,8 +278,7 @@ export default class ElevationService {
 
 /** The heights (m) of the terrarium tile z/x/y, clamped to the sea level. Null where there is none, rejects on a network error. */
 async function fetchHeights(z: number, x: number, y: number): Promise<Float32Array | null> {
-  const url = TERRARIUM_URL.replace('{z}', String(z)).replace('{x}', String(x)).replace('{y}', String(y));
-  const response = await fetch(url);
+  const response = await fetch(terrariumUrl(z, x, y));
   if (response.status === 404 || response.status === 403) return null;
   if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
   const png = await decodePngRgba8(await response.arrayBuffer());
