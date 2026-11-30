@@ -276,7 +276,7 @@ export default class VirtualLightmap {
     //texels per sigma of the tilt shift blur
     this.blurTexelScale = pgTexels.addParamFloat('blurTexelScale', 1, 0, 4, { callback: changed });
     //the smallest texels in m
-    this.texelSizeMin = pgTexels.addParamFloat('texelSizeMin', .2, .01, 1, { callback: changed });
+    this.texelSizeMin = pgTexels.addParamFloat('texelSizeMin', .1, .01, 1, { callback: changed });
     this.levelAngle = pgTexels.addParamFloat('levelAngle', .5, 0, 1, { callback: changed });
     this.searchCount = pgTexels.addParamInt('searchCount', 8, 1, 32, { callback: changed });
     pgTexels.collapsed = true;
