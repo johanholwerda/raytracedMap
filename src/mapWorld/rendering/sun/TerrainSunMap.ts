@@ -26,10 +26,16 @@ export type TerrainMaterials = {
  * (terrainSunHeight.wgsl); the shading compares the height of a point with it (getTerrainSunShadow of terrainSun.wgsl).
  * That height is continuous over the map, so interpolated the edge of a shadow is a smooth curve. A depth map from the
  * sun (as this was before) jumps at every ridge, its edges are the texel grid, stretched to long stairs at a low sun.
+ * The ground is the full grid of the heights of the tiles (MapGeometry.sunGroundBuffer), not the ground that is drawn:
+ * that switches its level of detail with the distance to the camera, and a tile off by the tolerance of its level (4 m,
+ * 16 m) moved the edges of the shadows of its hills about 3 times as far at a sun 17 degrees high (zooming in, about
+ * 50 m at once). The points in the shade that are below that ground (a coarser level) are taken up onto it, see
+ * getTerrainSunShadow: a coarse tile doesn't shade itself.
  * The passes: the ground meshes (MapGeometry.groundBuffer) top down with the depth material of the cascades (-height),
  * the highest ground per cell of 4, 16 (COARSE), 64 and all texels, and the march toward the sun per texel, which skips
  * the cells of COARSE below the ray and stops where it is above all the ground.
- * Rendered again only when the sun moves, the ground tiles change or the camera drifts off its center.
+ * Rendered again only when the sun moves, the ground tiles come or go or the camera drifts off its center, the materials
+ * alone when the drawn ground changes (setMaterialsDirty).
  */
 export default class TerrainSunMap {
   private static readonly RESOLUTION = 1024;
@@ -60,8 +66,14 @@ export default class TerrainSunMap {
   private readonly materialViewProjection = new Matrix4x4();
   private hasMaterials = false;
   private static readonly MATERIAL_CLEAR = new Color(0, 0, 0, 0);
-  // the height to see the sun at and the penumbra, what the shading reads
+  // what the shading reads, rgba16float: the height of the ground above heightBase (in 2 channels, within 1 mm), the
+  // height to see the sun at above the ground, and the penumbra, see terrainSunHeight.wgsl. Interpolated by the sampler
+  // (linear), 1 sample a pixel: the 32 bit formats can't be filtered, the shading loaded 4 texels and mixed them
   private readonly target: RenderTexture;
+  private readonly sampler: GPUSampler;
+  // the heights of target are above this (world y): the middle of the ground at the last render, where 16 bit floats of
+  // them are the most precise. Ground that comes after it (a new tile renders it again) is only less precise
+  private heightBase = 0;
   private readonly maxHeightsMaterials: VertexFragmentShader[] = [];
   private readonly shadowHeightMaterial: VertexFragmentShader;
   private readonly viewProjection = new Matrix4x4();
@@ -69,15 +81,20 @@ export default class TerrainSunMap {
   // the materials that march the height map itself, see bindHeights
   private readonly heightsMaterials: ShaderBase[] = [];
   private center = new Vector3(1e9, 1e9, 1e9);
+  // the center snapped to the texel grid, see render
+  private snappedX = 0;
+  private snappedZ = 0;
   private size = 0;
   private lightKey = '';
   private dirty = true;
+  private materialsDirty = true;
 
   /** heightMaterial: the depth material of the cascades (DRAW_DEPTH, DEPTH_CLAMP, no culling), it writes -height. */
   constructor(private renderer: Renderer, private heightMaterial: VertexFragmentShader) {
     const resolution = TerrainSunMap.RESOLUTION;
     this.heights = new RenderTexture(renderer, resolution, resolution, { formats: ['r32float'], depth: true, depthFormat: 'depth32float' });
-    this.target = new RenderTexture(renderer, resolution, resolution, { formats: ['rg32float'] });
+    this.target = new RenderTexture(renderer, resolution, resolution, { formats: ['rgba16float'] });
+    this.sampler = renderer.device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
     this.materialMap = new RenderTexture(renderer, resolution, resolution, { formats: ['r32uint'], depth: true, depthFormat: 'depth32float' });
 
     // 1024 / 4 = 256 / 4 = 64 (COARSE: 16 texels) / 4 = 16 / 16 = 1
@@ -112,6 +129,7 @@ export default class TerrainSunMap {
   /** The map on a material that reads it with getTerrainSunShadow: its texture now, its matrix on every render. */
   public bind(material: ShaderBase): void {
     material.setTexture('terrainSunMap', this.target);
+    material.setSampler('terrainSunSampler', this.sampler);
     this.materials.push(material);
     this.setUniforms(material);
   }
@@ -136,21 +154,27 @@ export default class TerrainSunMap {
     material.setTexture('terrainMaterials', this.materialMap);
   }
 
-  /** Render again in the next update: the ground tiles changed. */
+  /** Render again in the next update: the ground tiles came or went. */
   public setDirty(): void {
     this.dirty = true;
+  }
+
+  /** Draw the materials again in the next update: the drawn ground changed (another level of a tile, flat layers). */
+  public setMaterialsDirty(): void {
+    this.materialsDirty = true;
   }
 
   /**
    * Renders the map again when it is stale. lightDirection: toward the sun. center: under the camera. viewDistance: how
    * far from it (world units, xz) the shading needs it. sunRadius: the angular radius of the sun (radians), the
-   * penumbra. ground null: no elevation, nothing in the way. materials: the materials of the ground are drawn too, for
-   * bindMaterials, null when nothing reads them.
+   * penumbra. ground null: no elevation, nothing in the way. bottom, top: the lowest and the highest ground of it (world
+   * y), the range of the heights in the map. materials: the materials of the ground are drawn too, for bindMaterials,
+   * null when nothing reads them.
    */
   public update(lightDirection: Vector3, center: Vector3, viewDistance: number, sunRadius: number, ground: TerrainLayerBuffer | null,
-    materials: TerrainMaterials | null = null): void {
+    bottom: number, top: number, materials: TerrainMaterials | null = null): void {
     // they weren't drawn with the map there is
-    if (materials && !this.hasMaterials) this.dirty = true;
+    if (materials && !this.hasMaterials) this.materialsDirty = true;
     const lightKey = `${lightDirection.x.toFixed(4)},${lightDirection.y.toFixed(4)},${lightDirection.z.toFixed(4)},${sunRadius}`;
     if (lightKey !== this.lightKey) {
       this.lightKey = lightKey;
@@ -161,20 +185,28 @@ export default class TerrainSunMap {
     const dx = center.x - this.center.x;
     const dz = center.z - this.center.z;
     if (Math.sqrt(dx * dx + dz * dz) > viewDistance * TerrainSunMap.REDRAW_DRIFT) this.dirty = true;
-    if (!this.dirty) return;
-    this.dirty = false;
-    this.size = size;
-    this.center = center.clone();
-    this.render(lightDirection, sunRadius, ground, materials);
+    if (this.dirty) {
+      this.dirty = false;
+      this.size = size;
+      this.center = center.clone();
+      this.heightBase = Number.isFinite(bottom) && Number.isFinite(top) ? (bottom + top) * 0.5 : center.y;
+      this.render(lightDirection, sunRadius, ground);
+      // on the new center
+      this.materialsDirty = true;
+    }
+    if (this.materialsDirty) {
+      this.materialsDirty = false;
+      this.renderMaterials(ground, materials);
+    }
   }
 
-  private render(toSun: Vector3, sunRadius: number, ground: TerrainLayerBuffer | null, materials: TerrainMaterials | null): void {
+  private render(toSun: Vector3, sunRadius: number, ground: TerrainLayerBuffer | null): void {
     const size = this.size;
     const texel = (2 * size) / TerrainSunMap.RESOLUTION;
     // the center snapped to the texel grid, as the cascades do (ShadowMap.renderCascade): a render around a new center
     // puts the ground on the same texels, the edges of the shadows don't move
-    const cx = Math.round(this.center.x / texel) * texel;
-    const cz = Math.round(this.center.z / texel) * texel;
+    const cx = this.snappedX = Math.round(this.center.x / texel) * texel;
+    const cz = this.snappedZ = Math.round(this.center.z / texel) * texel;
     // top down: clip x along +x, clip y along -z (texture v runs down, so v along +z), depth 0 at top, growing down. The
     // ground above top is clamped onto it (DEPTH_CLAMP), so top is far above any: the highest ground has to win the depth
     // test, a tie at 0 would keep the first one drawn
@@ -194,23 +226,6 @@ export default class TerrainSunMap {
     }
     this.maxHeights.forEach((level, i) => this.renderer.blit(null, level, this.maxHeightsMaterials[i]));
 
-    this.hasMaterials = materials != null;
-    if (materials) {
-      // the same map, with the depth from the highest to the lowest ground: the layers are centimeters above each other
-      // (LAYER_GAP of worldGeometryCore.ts), less than the depth of the height map above tells apart
-      const margin = 0.01 + 0.01 * Math.max(materials.top - materials.bottom, 0);
-      const materialTop = materials.top + margin;
-      const materialRange = materials.top - materials.bottom + 2 * margin;
-      this.materialViewProjection.setValues(
-        1 / size, 0, 0, 0,
-        0, 0, -1 / materialRange, 0,
-        0, -1 / size, 0, 0,
-        -cx / size, cz / size, materialTop / materialRange, 1,
-      );
-      this.renderer.startRenderPass(this.materialMap, { clearColor: TerrainSunMap.MATERIAL_CLEAR, colorClear: true, depthClear: true });
-      if (ground && Number.isFinite(materialRange)) materials.draw(this.materialViewProjection);
-    }
-
     // the sun across the map in texels: a texel is a step of texel world units in x or z
     const horizontal = Math.hypot(toSun.x, toSun.z);
     const m = this.shadowHeightMaterial;
@@ -221,15 +236,37 @@ export default class TerrainSunMap {
     const cos = Math.max(horizontal / toSun.length(), 0.05);
     m.setFloat('penumbraPerTexel', (texel * sunRadius) / (cos * cos));
     m.setFloat('penumbraMin', Math.max(rise, 0) * TerrainSunMap.PENUMBRA_MIN_TEXELS + texel * 1e-3);
+    m.setFloat('heightBase', this.heightBase);
     this.renderer.blit(null, this.target, m);
 
     for (const material of this.materials) this.setUniforms(material);
     for (const material of this.heightsMaterials) material.setMatrix('terrainSunViewProjection', this.viewProjection);
   }
 
+  /** The materials of the ground on the map of the last render (its center and size), see bindMaterials. */
+  private renderMaterials(ground: TerrainLayerBuffer | null, materials: TerrainMaterials | null): void {
+    this.hasMaterials = materials != null;
+    if (!materials) return;
+    const size = this.size;
+    // the same map, with the depth from the highest to the lowest ground: the layers are centimeters above each other
+    // (LAYER_GAP of worldGeometryCore.ts), less than the depth of the height map above tells apart
+    const margin = 0.01 + 0.01 * Math.max(materials.top - materials.bottom, 0);
+    const materialTop = materials.top + margin;
+    const materialRange = materials.top - materials.bottom + 2 * margin;
+    this.materialViewProjection.setValues(
+      1 / size, 0, 0, 0,
+      0, 0, -1 / materialRange, 0,
+      0, -1 / size, 0, 0,
+      -this.snappedX / size, this.snappedZ / size, materialTop / materialRange, 1,
+    );
+    this.renderer.startRenderPass(this.materialMap, { clearColor: TerrainSunMap.MATERIAL_CLEAR, colorClear: true, depthClear: true });
+    if (ground && Number.isFinite(materialRange)) materials.draw(this.materialViewProjection);
+  }
+
   private setUniforms(material: ShaderBase): void {
     material.setMatrix('terrainSunViewProjection', this.viewProjection);
     material.setFloat('terrainSunOffset', TerrainSunMap.NORMAL_OFFSET_TEXELS * (2 * this.size) / TerrainSunMap.RESOLUTION);
+    material.setFloat('terrainSunHeightBase', this.heightBase);
   }
 
   public destruct(): void {

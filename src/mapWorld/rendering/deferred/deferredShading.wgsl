@@ -99,6 +99,8 @@ struct Uniforms {
   sunFresnel : f32,
   // how far a point goes off its surface before it is compared with terrainSunMap, see getTerrainSunShadow
   terrainSunOffset : f32,
+  // the heights of terrainSunMap are above it, see terrainSun.wgsl
+  terrainSunHeightBase : f32,
   // the ground in the water reflections (REFLECT_TERRAIN), see terrainHorizonLookup.wgsl
   terrainReflectionTop : f32,
   terrainReflectionBias : f32,
@@ -200,6 +202,7 @@ struct ShadowMapData {
 @group(0) @binding(24) var reflectionTexture : texture_2d<u32>;
 // the ground as the sun sees it (TerrainSunMap.ts): the hills for the ray traced sun shadows, see terrainSun.wgsl
 @group(0) @binding(25) var terrainSunMap : texture_2d<f32>;
+@group(0) @binding(31) var terrainSunSampler : sampler;
 // the height map of the ground it is made from, for the ground in the water reflections, see TerrainSunMap.bindHeights
 @group(0) @binding(26) var terrainHeights : texture_2d<f32>;
 @group(0) @binding(27) var terrainMaxHeights : texture_2d<f32>;

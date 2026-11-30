@@ -561,16 +561,24 @@ let tileScratch: TileScratch | null = null;
  * at level (TERRAIN_TOLERANCE_M, see TerrainGrid.simplify), or of flags (TerrainGrid.flags, see TerrainHeightField).
  */
 export function createTerrainGrid(tile: TileCoord, proj: MapProjection, heightsM: Float32Array, level: number, flags?: Uint8Array): TerrainGrid {
+  const grid = createFullTerrainGrid(tile, proj, heightsM);
+  if (flags) grid.setFlags(flags);
+  else grid.simplify(TERRAIN_TOLERANCE_M[level] * proj.metersToNorm, TERRAIN_EDGE_TOLERANCE_M * proj.metersToNorm);
+  return grid;
+}
+
+/**
+ * The grid of a tile as createTerrainGrid, not simplified: its mesh is the full grid, the same at every level of detail
+ * (the ground of TerrainSunMap, see WorldTileStreamerTargets.sunGround).
+ */
+export function createFullTerrainGrid(tile: TileCoord, proj: MapProjection, heightsM: Float32Array): TerrainGrid {
   // the same corners as getTileGrid: the edges of 2 neighbours are at the same lat/lng
   const sw = tileToLatLon(0, 1, 1, tile), ne = tileToLatLon(1, 0, 1, tile);
   const [x0, y0] = proj.project(sw.lon, sw.lat);
   const [x1, y1] = proj.project(ne.lon, ne.lat);
   const heights = new Float32Array(heightsM.length);
   for (let k = 0; k < heights.length; k++) heights[k] = heightsM[k] * proj.metersToNorm;
-  const grid = new TerrainGrid(x0, y0, x1, y1, heights);
-  if (flags) grid.setFlags(flags);
-  else grid.simplify(TERRAIN_TOLERANCE_M[level] * proj.metersToNorm, TERRAIN_EDGE_TOLERANCE_M * proj.metersToNorm);
-  return grid;
+  return new TerrainGrid(x0, y0, x1, y1, heights);
 }
 
 /**

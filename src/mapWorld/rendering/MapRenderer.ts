@@ -51,6 +51,9 @@ export type MapFrame = {
   cityTilesChanged: boolean;
   // ground tiles came or went (WorldTileStreamer.consumeGroundChanged)
   groundChanged: boolean;
+  // the ground of the sun's map of the hills came or went (WorldTileStreamer.consumeSunGroundChanged): not when a tile
+  // only switched its level of detail
+  sunGroundChanged: boolean;
   // the building meshes to draw, null while the buildings are hidden
   city: CityMeshes | null;
   // the building meshes that cast shadows into the shadow map (also while hidden)
@@ -426,8 +429,11 @@ export default class MapRenderer {
     let shadowsSettled = true;
     // the ground casts shadows too, with elevation (without it the flat ground is at 0, what an empty texel means)
     const ground = this.geometry.elevation ? this.geometry.groundBuffer : null;
-    // and the materials of a tile with flat layers come from the ground atlas, baked after its ground came
-    if (this.geometry.consumeFlatAtlasChanged() || frame.groundChanged) this.sun.terrainSun.setDirty();
+    // the sun's map of the hills is drawn from the ground at its full grid, the same at every level of detail: a tile
+    // that switches its level leaves it as it is, only its materials (the layers of that level). And the materials of a
+    // tile with flat layers come from the ground atlas, baked after its ground came
+    if (frame.sunGroundChanged) this.sun.terrainSun.setDirty();
+    if (this.geometry.consumeFlatAtlasChanged() || frame.groundChanged) this.sun.terrainSun.setMaterialsDirty();
     // only the shadowMap mode and the debug views of the shadow map need it
     const mode = this.drawMode.value as DrawMode;
     const shadowMapNeeded = this.shadowMode === ShadowMode.ShadowMap || mode === DrawMode.ShadowMap || mode === DrawMode.ShadowMapCascades;
@@ -450,7 +456,8 @@ export default class MapRenderer {
       const materials = reflectTerrain
         ? { draw: (viewProjection: Matrix4x4) => this.geometry.drawMaterialMap(viewProjection), top: field.maxHeightM * metersToNorm, bottom: field.minHeightM * metersToNorm }
         : null;
-      this.sun.updateTerrainSun(this.camera, this.viewDistanceMax.value, ground, materials);
+      this.sun.updateTerrainSun(this.camera, this.viewDistanceMax.value, this.geometry.elevation ? this.geometry.sunGroundBuffer : null,
+        field.minHeightM * metersToNorm, field.maxHeightM * metersToNorm, materials);
     }
     return shadowsSettled;
   }
