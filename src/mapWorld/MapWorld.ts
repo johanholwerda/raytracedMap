@@ -21,7 +21,7 @@ import MapWorldVideo from './debug/MapWorldVideo';
 import BuildingPicker from './ui/BuildingPicker';
 import FarMap, { mapStyleWeight } from './farMap/FarMap';
 import FarMapLabels from './farMap/FarMapLabels';
-import { farBandFade, farFogStrength, farWorldToLatLng, RECENTER_DISTANCE } from './farMap/farMapCoords';
+import { farAtmosphere, farBandFade, farFogStrength, RECENTER_DISTANCE } from './farMap/farMapCoords';
 import MapWorldUI from './ui/MapWorldUI';
 import {
   QUALITIES, Quality, qualitySettings, randomTimeOfDay, TIMES_OF_DAY, TimeOfDay, timeOfDaySettings, timeOfDaySunAngles,
@@ -415,7 +415,8 @@ export default class MapWorld {
     const projection = this.mapManager.projection;
     const pivot = this.camera.pivot.position;
     // in the band and past it the pivot is on the plane of the far map
-    const latLng = this.cameraRig.band > 0 ? farWorldToLatLng(projection, pivot.x, pivot.z) : projection.worldToLatLng(pivot.x, pivot.z);
+    // in the band and past it the pivot is on the globe (the same place, see MapCameraRig.globe)
+    const latLng = this.cameraRig.band > 0 ? this.cameraRig.globe : projection.worldToLatLng(pivot.x, pivot.z);
     this.urlSync.update(moving, this.camera, projection, latLng, this.timeOfDay.value as TimeOfDay);
   }
 
@@ -433,7 +434,7 @@ export default class MapWorld {
       const pivot = this.camera.pivot.position;
       map.setStreaming3D(true);
       if (Math.hypot(pivot.x, pivot.z) > RECENTER_DISTANCE) {
-        const { lat, lng } = farWorldToLatLng(map.projection, pivot.x, pivot.z);
+        const { lat, lng } = this.cameraRig.globe;
         LogGL.log(`[MapWorld] back from the far map at (${lat.toFixed(5)}, ${lng.toFixed(5)})`);
         void this.loadFromBounds(this.boundsAround(lat, lng));
       }
@@ -542,7 +543,7 @@ export default class MapWorld {
   private drawFarMap(fade: number, drew3D: boolean): void {
     if (this.cameraRig.band <= 0 && fade <= 0) {
       this.farDrawnFade = -1;
-      this.farLabels?.update(this.camera, this.mapManager.projection, 0, false);
+      this.farLabels?.update(() => null, 0, false);
       return;
     }
     const canvas = this.renderer.canvas;
@@ -555,9 +556,9 @@ export default class MapWorld {
     }
     const farMap = this.farMap;
     farMap.setShading(this.mapRenderer.farShading);
-    const changed = farMap.update(this.camera, canvas.width, canvas.height);
+    const changed = farMap.update(this.camera, this.cameraRig.globe, canvas.width, canvas.height);
     if (fade > 0 && (drew3D || changed || this.camera.changed || fade !== this.farDrawnFade)) {
-      farMap.draw(this.camera, fade, farFogStrength(this.camera.distance));
+      farMap.draw(fade, farFogStrength(this.camera.distance), farAtmosphere(this.camera.distance, this.mapManager.projection));
       this.farDrawnFade = fade;
     } else if (fade <= 0) {
       this.farDrawnFade = -1;
@@ -566,7 +567,7 @@ export default class MapWorld {
     // the names fade in over the second half of the map style
     this.camera.projection.resetJitter();
     const labels = fade * Math.min(Math.max(mapStyleWeight(farMap.zoom) * 2 - 1, 0), 1);
-    this.farLabels?.update(this.camera, this.mapManager.projection, labels, this.camera.changed);
+    this.farLabels?.update((lat, lng) => farMap.project(lat, lng), labels, this.camera.changed);
   }
 
   destruct(): void {

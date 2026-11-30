@@ -1,8 +1,7 @@
-import Vector4 from 'webGPU-framework/renderer/math/Vector4';
-import type MapCamera from 'webGPU-framework/utils/camera/MapCamera';
-import type MapProjection from '../map/MapProjection';
 import { loadCities, type City } from '../map/worldCities';
-import { latLngToFarWorld, mercatorScale } from './farMapCoords';
+
+/** Where a lat / lng is on the screen (NDC, y up), null where it isn't in view: FarMap.project. */
+export type LatLngProjector = (lat: number, lng: number) => { x: number; y: number } | null;
 
 // the labels on the screen at most
 const LABELS_MAX = 60;
@@ -32,7 +31,6 @@ export default class FarMapLabels {
   private readonly container: HTMLDivElement;
   private readonly labels: Label[] = [];
   private cities: City[] | null = null;
-  private readonly point = new Vector4();
   // what the labels were placed for, see update
   private placedVersion = -1;
   private placedOpacity = -1;
@@ -55,7 +53,7 @@ export default class FarMapLabels {
    * Every frame. opacity: of the labels, 0 hides them (the map style isn't there, or the far map isn't drawn).
    * changed: whether the camera moved since the last frame.
    */
-  public update(camera: MapCamera, projection: MapProjection, opacity: number, changed: boolean): void {
+  public update(project: LatLngProjector, opacity: number, changed: boolean): void {
     if (changed) this.cameraVersion++;
     if (opacity <= 0 || !this.cities) {
       this.container.style.display = 'none';
@@ -69,25 +67,19 @@ export default class FarMapLabels {
     }
     if (this.placedVersion === this.cameraVersion) return;
     this.placedVersion = this.cameraVersion;
-    this.place(camera, projection);
+    this.place(project);
   }
 
-  private place(camera: MapCamera, projection: MapProjection): void {
+  private place(project: LatLngProjector): void {
     const width = this.container.clientWidth, height = this.container.clientHeight;
-    const vp = camera.viewProjection;
-    const pivot = camera.pivot.worldPosition;
-    // the world is this wide in the plane: a city goes to its copy nearest the pivot
-    const worldWidth = 2 * Math.PI * mercatorScale(projection);
     const placed: Box[] = [];
-    const p = this.point;
     let used = 0;
     for (const city of this.cities!) {
       if (used === LABELS_MAX) break;
-      const world = latLngToFarWorld(projection, city.lat, city.lng);
-      const x = world.x + worldWidth * Math.round((pivot.x - world.x) / worldWidth);
-      p.setValues(x, pivot.y, world.z, 1).transform(vp);
-      if (p.w <= 0) continue;
-      const sx = (p.x / p.w * .5 + .5) * width, sy = (.5 - p.y / p.w * .5) * height;
+      // behind the horizon of the globe: none
+      const p = project(city.lat, city.lng);
+      if (!p) continue;
+      const sx = (p.x * .5 + .5) * width, sy = (.5 - p.y * .5) * height;
       if (sx < 0 || sy < 0 || sx > width || sy > height) continue;
       const style = SIZES.find((s) => city.population >= s.population)!;
       const textWidth = city.name.length * style.size * .56;

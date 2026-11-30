@@ -1,10 +1,13 @@
-// The far map on the screen (see FarMap.draw): the ray of the pixel hits the plane of the map (the height of the pivot),
-// the hit is a point of the tile pyramid at 2 levels (the coarse one and the next finer one, mixed by levelBlend), each
-// looked up in a grid of the tiles around the view (FarMap.updateGrids) that gives the slot of the atlas the tile, or an
-// ancestor of it, is baked in. Everything relative to the pivot: the tile coordinates of the whole world don't fit the
-// precision of an f32 at the levels of the band (2^16 tiles of 256 texels).
+// The far map on the screen (see FarMap.draw): the globe, a sphere of the radius of the earth touching the plane of the
+// 3D map at the pivot (see farMapCoords.ts), in the frame of the pivot: x east, y up, z south. The ray of a pixel hits
+// it, the hit is a lat / lng, a point of the tile pyramid. Its level follows the size of the pixel there (as
+// FarMap.selectTiles picks the tiles): the 2 levels around it are looked up in the hash table of the tiles in the atlas
+// and mixed, each falling back to its nearest ancestor in the atlas. Missed rays see space, with the air of the earth
+// around the globe; on the globe the air hazes its rim (atmosphere).
+// Everything relative to the pivot: the hit, its lat / lng and its tile against the pivot's, with formulas that keep
+// small differences small (at the levels of the band a texel is under a meter, a 1e-7 of the earth).
 // The distance fog of the 3D map over it (getFog of deferredShading.wgsl, without the end at viewDistanceMax), times
-// fogStrength: all of it in the band, where the 2 maps have to match, none from twice the band's end on.
+// fogStrength: all of it in the band, where the 2 maps have to match.
 // Out: the color with alpha fade, blended over the 3D map in the band.
 // Needs toneMap.wgsl and skyAtmosphere.wgsl (getSkyFogColor), with the uniforms and skyBuffer they read.
 
@@ -19,32 +22,33 @@ struct VertexOutput {
 
 struct Uniforms {
   resolution : vec2<f32>,
-  // the camera: its axes in the world, the tangent of half its vertical field of view, its aspect
+  // the camera: its axes, the tangent of half its vertical field of view, its aspect, and the eye relative to the pivot
   cameraRight : vec3<f32>,
   cameraUp : vec3<f32>,
   cameraForward : vec3<f32>,
   tanHalfFov : f32,
   aspect : f32,
-  // the eye relative to the pivot (world units): the plane is at y 0
   eye : vec3<f32>,
-  // per level: the pivot in tile units from the corner of its grid, the tile units per world unit, the grid's size in
-  // tiles, and where its cells start in cells
-  pivot0 : vec2<f32>,
-  pivot1 : vec2<f32>,
-  tileScale0 : f32,
-  tileScale1 : f32,
-  grid0 : vec2<f32>,
-  grid1 : vec2<f32>,
-  gridOffset1 : f32,
-  // the weight of the finer level
-  levelBlend : f32,
+  // the globe in world units, and the latitude of the pivot (radians)
+  radius : f32,
+  pivotLat : f32,
+  // the pivot in tiles of LEVEL_MAX: the whole tiles (exact in an f32) and the part of one
+  pivotTile : vec2<f32>,
+  pivotTileFraction : vec2<f32>,
+  metersPerUnit : f32,
+  // the radians of a pixel (for the pixel budget), and log2 of the pixels a texel may cover (see FarMap.levelAt)
+  pixelAngle : f32,
+  lodBias : f32,
   fade : f32,
   // the slots of the atlas per row, and the atlas size in texels
   slotsPerRow : f32,
   atlasSize : vec2<f32>,
-  // where the map has no tile (past the poles, not loaded yet)
-  background : vec3<f32>,
-  // 1: the edges of the tiles drawn, red on the coarse level, green on the fine one
+  spaceColor : vec3<f32>,
+  northPoleColor : vec3<f32>,
+  southPoleColor : vec3<f32>,
+  // the haze of the air on the globe and the glow around it, 0 to 1 (none near the ground)
+  atmosphere : f32,
+  // 1: the edges of the tiles drawn
   debugTiles : f32,
   // the fog per world unit of horizontal distance from the camera (the distanceFog param), and the part of it drawn
   distanceFog : f32,
@@ -65,13 +69,20 @@ struct Uniforms {
 @group(0) @binding(0) var<uniform> uniforms : Uniforms;
 @group(0) @binding(1) var atlas : texture_2d<f32>;
 @group(0) @binding(2) var atlasSampler : sampler;
-// per cell: slot (12 bits), the levels up to the ancestor it is of (4), and the cell's place in that ancestor in tiles
-// (8 + 8). NO_TILE: none
-@group(0) @binding(3) var<storage, read> cells : array<u32>;
+// the tiles in the atlas (FarMap.writeHash): per entry the level + 1 (0: empty), x, y and the slot
+@group(0) @binding(3) var<storage, read> tiles : array<vec4<u32>>;
 @group(0) @binding(4) var<storage, read> skyBuffer : array<vec4<f32>>;
 
 const TILE_TEXELS = 256.;
-const NO_TILE = 0xffffffffu;
+const LEVEL_MAX = 17;
+const HASH_SIZE = 4096u;
+const HASH_PROBES = 16u;
+const PI = 3.14159265;
+// the circumference of the earth (m) as farMapCoords.ts has it
+const EARTH_CIRCUMFERENCE_M = 40030173.6;
+// the air: its color, and the height (in radii) the glow around the globe fades over
+const AIR_COLOR = vec3<f32>(.42, .64, 1.);
+const AIR_HEIGHT = .03;
 
 @vertex
 fn vs_main(input : VertexInput) -> VertexOutput {
@@ -80,29 +91,49 @@ fn vs_main(input : VertexInput) -> VertexOutput {
   return output;
 }
 
-// the color of the level at the point t (tile units from the corner of its grid), alpha 0 where it has no tile
-fn sampleLevel(t : vec2<f32>, grid : vec2<f32>, offset : u32) -> vec4<f32> {
-  let cell = floor(t);
-  if (any(cell < vec2(0.)) || any(cell >= grid)) {
-    return vec4(0.);
+fn hashTile(z : u32, x : u32, y : u32) -> u32 {
+  return (x * 73856093u) ^ (y * 19349663u) ^ ((z + 1u) * 83492791u);
+}
+
+// the slot of tile z/x/y in the atlas, -1 where it isn't
+fn findTile(z : u32, x : u32, y : u32) -> i32 {
+  var i = hashTile(z, x, y) & (HASH_SIZE - 1u);
+  for (var probe = 0u; probe < HASH_PROBES; probe++) {
+    let t = tiles[i];
+    if (t.x == 0u) {
+      return -1;
+    }
+    if (t.x == z + 1u && t.y == x && t.z == y) {
+      return i32(t.w);
+    }
+    i = (i + 1u) & (HASH_SIZE - 1u);
   }
-  let entry = cells[offset + u32(cell.y) * u32(grid.x) + u32(cell.x)];
-  if (entry == NO_TILE) {
-    return vec4(0.);
+  return -1;
+}
+
+// The color at the point a (whole tiles of LEVEL_MAX, x wrapped) + f (the part of a tile) at the level, or of its
+// nearest ancestor in the atlas; alpha 0 where none is
+fn sampleLevel(level : i32, a : vec2<i32>, f : vec2<f32>) -> vec4<f32> {
+  for (var z = level; z >= 0; z--) {
+    let shift = u32(LEVEL_MAX - z);
+    let tile = a >> vec2(shift);
+    let slot = findTile(u32(z), u32(tile.x), u32(tile.y));
+    if (slot < 0) {
+      continue;
+    }
+    // the place in the tile, from the whole tiles of LEVEL_MAX in it and the part
+    let inTile = (vec2<f32>(a - (tile << vec2(shift))) + f) / f32(1u << shift);
+    let corner = vec2<f32>(f32(u32(slot) % u32(uniforms.slotsPerRow)), f32(u32(slot) / u32(uniforms.slotsPerRow))) * TILE_TEXELS;
+    // inside the slot: the filter doesn't reach into the next one
+    let texel = corner + clamp(inTile * TILE_TEXELS, vec2(.5), vec2(TILE_TEXELS - .5));
+    var c = textureSampleLevel(atlas, atlasSampler, texel / uniforms.atlasSize, 0.).rgb;
+    if (uniforms.debugTiles > 0.) {
+      let edge = min(min(inTile.x, inTile.y), min(1. - inTile.x, 1. - inTile.y)) * TILE_TEXELS;
+      c = select(c, mix(c, vec3(1., 0., 0.), .7), edge < 1.5);
+    }
+    return vec4(c, 1.);
   }
-  let slot = entry & 0xfffu;
-  let up = (entry >> 12u) & 0xfu;
-  let place = vec2<f32>(f32((entry >> 16u) & 0xffu), f32(entry >> 24u));
-  let local = (place + (t - cell)) / f32(1u << up);
-  let corner = vec2<f32>(f32(slot % u32(uniforms.slotsPerRow)), f32(slot / u32(uniforms.slotsPerRow))) * TILE_TEXELS;
-  // inside the slot: the filter doesn't reach into the next one
-  let texel = corner + clamp(local * TILE_TEXELS, vec2(.5), vec2(TILE_TEXELS - .5));
-  var c = textureSampleLevel(atlas, atlasSampler, texel / uniforms.atlasSize, 0.).rgb;
-  if (uniforms.debugTiles > 0.) {
-    let edge = min(min(local.x, local.y), min(1. - local.x, 1. - local.y)) * TILE_TEXELS * f32(1u << up);
-    c = select(c, mix(c, select(vec3(1., 0., 0.), vec3(0., 1., 0.), offset > 0u), .7), edge < 2.);
-  }
-  return vec4(c, 1.);
+  return vec4(0.);
 }
 
 @fragment
@@ -110,20 +141,68 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
   let ndc = vec2(input.position.x / uniforms.resolution.x * 2. - 1., 1. - input.position.y / uniforms.resolution.y * 2.);
   let rd = normalize(uniforms.cameraForward + uniforms.cameraRight * (ndc.x * uniforms.tanHalfFov * uniforms.aspect) +
     uniforms.cameraUp * (ndc.y * uniforms.tanHalfFov));
-  var color = uniforms.background;
-  if (rd.y < -1e-4) {
-    let hit = uniforms.eye + rd * (-uniforms.eye.y / rd.y);
-    let c0 = sampleLevel(uniforms.pivot0 + hit.xz * uniforms.tileScale0, uniforms.grid0, 0u);
-    let c1 = sampleLevel(uniforms.pivot1 + hit.xz * uniforms.tileScale1, uniforms.grid1, u32(uniforms.gridOffset1));
-    if (c0.a > 0. && c1.a > 0.) {
-      color = mix(c0.rgb, c1.rgb, uniforms.levelBlend);
-    } else if (c0.a > 0.) {
-      color = c0.rgb;
-    } else if (c1.a > 0.) {
-      color = c1.rgb;
-    }
-    let fog = (1. - exp(-length(hit.xz - uniforms.eye.xz) * uniforms.distanceFog)) * uniforms.fogStrength;
-    color = mix(color, getSkyFogColor(rd), fog);
+  let r = uniforms.radius;
+  let eye = uniforms.eye;
+  // the eye relative to the center of the globe, (0, -r, 0): b and c of the quadratic, c without its 2 large terms
+  let oc = eye + vec3(0., r, 0.);
+  let b = dot(oc, rd);
+  let c = dot(eye.xz, eye.xz) + eye.y * (eye.y + 2. * r);
+  let disc = b * b - c;
+  if (b >= 0. || disc < 0.) {
+    // space, and the glow of the air where the ray passes close over the globe
+    let closest = sqrt(max(dot(oc, oc) - b * b, 0.)) - r;
+    let glow = exp(-max(closest, 0.) / (r * AIR_HEIGHT)) * uniforms.atmosphere;
+    return vec4<f32>(mix(uniforms.spaceColor, AIR_COLOR, glow), uniforms.fade);
   }
+  let t = c / (-b + sqrt(disc));
+  let hit = eye + rd * t;
+  // the direction of the hit from the center, in the frame of the pivot (x east, y up, z south)
+  let n = normalize(hit + vec3(0., r, 0.));
+  // its turn north from the pivot in the pivot's meridian, and east off that meridian: small, and kept so
+  let alpha = atan2(-n.z, n.y);
+  let beta = asin(clamp(n.x, -1., 1.));
+  let lat0 = uniforms.pivotLat;
+  let lat1 = lat0 + alpha;
+  // sin(lat) = cos(beta) sin(lat1): for a small beta the difference to lat1 as its series
+  var dLat = alpha - tan(lat1) * beta * beta * .5;
+  if (abs(beta) > .01) {
+    dLat = asin(clamp(cos(beta) * sin(lat1), -1., 1.)) - lat0;
+  }
+  let lat = lat0 + dLat;
+  let dLng = atan2(n.x, n.y * cos(lat0) + n.z * sin(lat0));
+  // the Mercator y apart: psi(lat) - psi(lat0) = asinh((sin lat - sin lat0) / (cos lat cos lat0)), the sines apart as
+  // 2 cos(mean) sin(half the difference)
+  let dPsi = asinh(2. * cos(lat0 + dLat * .5) * sin(dLat * .5) / max(cos(lat) * cos(lat0), 1e-6));
+
+  var color : vec3<f32>;
+  // the tiles of LEVEL_MAX from the pivot
+  let q = uniforms.pivotTileFraction + vec2(dLng, -dPsi) / (2. * PI) * f32(1u << u32(LEVEL_MAX));
+  let qi = vec2<i32>(floor(q));
+  var a = vec2<i32>(uniforms.pivotTile) + qi;
+  let f = q - vec2<f32>(qi);
+  let rows = 1 << u32(LEVEL_MAX);
+  if (a.y < 0 || a.y >= rows) {
+    // past the Mercator tiles: the poles
+    color = select(uniforms.southPoleColor, uniforms.northPoleColor, a.y < 0);
+  } else {
+    a.x = a.x & (rows - 1);
+    // the level whose texels are the pixel here (see FarMap.levelAt), the 2 around it mixed
+    let texelMeters = t * uniforms.pixelAngle * uniforms.metersPerUnit * exp2(uniforms.lodBias);
+    let level = clamp(log2(EARTH_CIRCUMFERENCE_M * cos(lat) / (TILE_TEXELS * texelMeters)), 0., f32(LEVEL_MAX));
+    let l0 = min(i32(floor(level)), LEVEL_MAX - 1);
+    let blend = level - f32(l0);
+    let c0 = sampleLevel(l0, a, f);
+    let c1 = sampleLevel(l0 + 1, a, f);
+    color = mix(c0.rgb, c1.rgb, blend);
+    if (c0.a == 0.) {
+      color = select(uniforms.spaceColor, c1.rgb, c1.a > 0.);
+    }
+  }
+  // the air over the rim of the globe, more the more slant the view through it
+  let mu = clamp(dot(n, -rd), 0., 1.);
+  color = mix(color, AIR_COLOR, uniforms.atmosphere * pow(1. - mu, 3.) * .85);
+  // the fog of the 3D map in the band
+  let fog = (1. - exp(-length(hit.xz - eye.xz) * uniforms.distanceFog)) * uniforms.fogStrength;
+  color = mix(color, getSkyFogColor(rd), fog);
   return vec4<f32>(color, uniforms.fade);
 }

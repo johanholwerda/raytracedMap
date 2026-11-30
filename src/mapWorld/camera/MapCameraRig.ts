@@ -9,7 +9,7 @@ import type { ShadowMapAhead } from '../rendering/sun/ShadowMap';
 import type { UrlCamera } from '../MapUrlSync';
 import AirplaneController from './AirplaneController';
 import OrbitKeyRotation from './OrbitKeyRotation';
-import { farBand, farBandPitch, farDistanceMax, farRoll, PITCH_DOWN } from '../farMap/farMapCoords';
+import { farBand, farBandPitch, farDistanceMax, farTilt, GlobeFrame, globeRadius, PITCH_DOWN, type Vec3 } from '../farMap/farMapCoords';
 
 // 1 / seconds: how fast the orbit pivot eases to the ground under it, and how close (m) it snaps onto it, see followGround
 const PIVOT_GROUND_RATE = 6;
@@ -70,8 +70,18 @@ export default class MapCameraRig {
   public band = 0;
   // the pitch and yaw of the user while the band locks them, see update
   private lockedEuler: Vector2 | null = null;
-  // the turn of the yaw from north up when the camera last left the band, see rollNorthUp
-  private rollFrom = 0;
+  /**
+   * The pivot on the globe of the far map (see farMapCoords.ts). Below the band end it follows the pivot of the 3D map,
+   * past it it leads: a drag turns the globe (globePan), the world position of the pivot follows.
+   */
+  public readonly globe = new GlobeFrame();
+  // past the band: the globe pans, the camera tilts and turns again (see updateFarMode)
+  private far = false;
+  // the pitch of the 3D map, kept while the camera is past the band: it has a pitch of its own there
+  private pitch3D = CAMERA_PITCH_START;
+  // what the drag of the globe grabbed (a unit vector of the earth), null: nothing yet
+  private grabbed: Vec3 | null = null;
+  private readonly globePan = (screen: Vector2, start: boolean) => this.panGlobe(screen, start);
 
   /**
    * @param flatGround whether the elevation is off: the ground is flat at 0, the height field empty
@@ -149,7 +159,7 @@ export default class MapCameraRig {
   public recenter(): void {
     if (this.airplane.active) this.airplane.recenter();
     this.camera.pivot.position = new Vector3(0, 0, 0);
-    // the world of the far map is as wide as the scale at the new latitude
+    this.globe.set(this.projection.latMid, this.projection.lngMid);
     this.camera.setDistanceLimit(CAMERA_DISTANCE_MIN, farDistanceMax(this.projection));
   }
 
@@ -166,18 +176,20 @@ export default class MapCameraRig {
       // in the band the keys don't rotate, and what the mouse or the fingers turn of the rotation is undone after the
       // update: back below the band the camera has the pitch and the yaw it had going into it
       const rotation = this.camera.rotationController;
-      const locked = this.band > 0;
+      const locked = this.band > 0 && !this.far;
       const euler = locked ? rotation.eulerXY.clone() : null;
       this.lockedEuler = euler;
       if (orbitKeys && !locked) this.orbitKeys.update(stick);
-      this.camera.zoomStep = this.band >= 1 ? FAR_ZOOM_STEP : ZOOM_STEP;
+      this.camera.zoomStep = this.far ? FAR_ZOOM_STEP : ZOOM_STEP;
+      this.camera.customPan = this.far ? this.globePan : null;
       // before the update, which sees whether the camera changed
-      this.followGround();
+      if (!this.far) this.followGround();
       this.camera.update();
       if (euler) {
         rotation.eulerXY = euler;
         rotation.resetSpeed();
       }
+      this.updateFarMode();
       // eases out the bank left over from airplane mode
       this.airplane.settle();
     }
@@ -195,26 +207,83 @@ export default class MapCameraRig {
       return;
     }
     const euler = this.lockedEuler ?? this.camera.rotationController.eulerXY;
-    this.rollNorthUp(euler);
-    const pitch = euler.x + (PITCH_DOWN - euler.x) * farBandPitch(this.band);
+    // past the band the user's tilt comes back (farTilt), in it the view turns down from the pitch of the 3D map
+    const pitch = this.far && this.band >= 1
+      ? PITCH_DOWN + (euler.x - PITCH_DOWN) * farTilt(this.camera.distance)
+      : euler.x + (PITCH_DOWN - euler.x) * farBandPitch(this.band);
     this.camera.pivot.euler = new Vector3(pitch, euler.y, 0);
   }
 
   /**
-   * Past the band the yaw turns to north up as the camera zooms out (farRoll), the shortest way. Into the locked yaw
-   * (see update), which the rotation controller gets back: it stays when the camera zooms in again. The yaw only ever
-   * gets nearer to north: at most farRoll's part of the turn it had at the end of the band is left.
+   * After the update: past the band (far), or back from it. Past it the rotation controller is the user's on the
+   * globe, starting straight down (the band ended there) with room to look straight down; back in the band it gets the
+   * pitch of the 3D map again. The yaw goes on as it is. And the pivot: on the globe past the band (its world position
+   * follows, see panGlobe), else the globe follows it.
    */
-  private rollNorthUp(euler: Vector2): void {
-    // the turn from north up, -PI to PI
-    const offset = euler.y - Math.PI * 2 * Math.round(euler.y / (Math.PI * 2));
-    const roll = farRoll(this.camera.distance);
-    if (roll <= 0) {
-      this.rollFrom = Math.abs(offset);
+  private updateFarMode(): void {
+    const far = this.band >= 1;
+    const rotation = this.camera.rotationController;
+    if (far !== this.far) {
+      const yaw = rotation.eulerXY.y;
+      if (far) {
+        // the pivot of the 3D map, before the globe leads
+        this.syncGlobe();
+        this.pitch3D = rotation.eulerXY.x;
+        rotation.rotationLimitX = new Vector2(PITCH_DOWN, CAMERA_PITCH_MAX);
+        rotation.eulerXY = new Vector2(PITCH_DOWN, yaw);
+      } else {
+        rotation.rotationLimitX = new Vector2(CAMERA_PITCH_MIN, CAMERA_PITCH_MAX);
+        rotation.eulerXY = new Vector2(this.pitch3D, yaw);
+      }
+      rotation.resetSpeed();
+      this.grabbed = null;
+      this.far = far;
+    }
+    if (!far) this.syncGlobe();
+  }
+
+  /** The globe's pivot at the pivot of the 3D map. */
+  private syncGlobe(): void {
+    const pivot = this.camera.pivot.position;
+    const { lat, lng } = this.projection.worldToLatLng(pivot.x, pivot.z);
+    this.globe.set(lat, lng);
+  }
+
+  /**
+   * The drag of the globe past the band (MapCamera.customPan): what is under the cursor when it starts stays under it,
+   * the globe turns (GlobeFrame.rotate) and the pivot's world position follows. Off the globe (in space) nothing moves.
+   */
+  private panGlobe(screen: Vector2, start: boolean): void {
+    const hit = this.globeHit(screen);
+    if (start || !this.grabbed) {
+      this.grabbed = hit;
       return;
     }
-    const left = Math.min(Math.abs(offset), (1 - roll) * this.rollFrom);
-    euler.y += Math.sign(offset) * left - offset;
+    if (!hit) return;
+    this.globe.rotate(hit, this.grabbed);
+    const world = this.projection.latLngToWorld(this.globe.lat, this.globe.lng);
+    this.camera.pivot.setPositionValues(world.x, 0, world.z);
+  }
+
+  /** Where the ray of the cursor (NDC) hits the globe, as a unit vector of the earth: null where it misses. */
+  private globeHit(screen: Vector2): Vec3 | null {
+    const camera = this.camera;
+    const back = camera.worldForward, right = camera.worldRight, up = camera.worldUp;
+    const tanHalf = Math.tan(camera.projection.FOV * .5), aspect = camera.projection.aspectRatio;
+    const dx = -back.x + right.x * screen.x * tanHalf * aspect + up.x * screen.y * tanHalf;
+    const dy = -back.y + right.y * screen.x * tanHalf * aspect + up.y * screen.y * tanHalf;
+    const dz = -back.z + right.z * screen.x * tanHalf * aspect + up.z * screen.y * tanHalf;
+    const l = Math.hypot(dx, dy, dz);
+    // the eye relative to the pivot, the center of the globe at (0, -r, 0)
+    const d = camera.distance, r = globeRadius(this.projection);
+    const ox = back.x * d, oy = back.y * d + r, oz = back.z * d;
+    const b = (ox * dx + oy * dy + oz * dz) / l;
+    // |o|^2 - r^2 without the cancellation of the 2 large numbers
+    const c = ox * ox + oz * oz + back.y * d * (back.y * d + 2 * r);
+    const disc = b * b - c;
+    if (b >= 0 || disc < 0) return null;
+    const t = c / (-b + Math.sqrt(disc));
+    return this.globe.localToUnit([ox - 0 + dx / l * t, oy - r + dy / l * t, oz + dz / l * t], r);
   }
 
   /**

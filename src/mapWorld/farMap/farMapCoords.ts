@@ -1,20 +1,21 @@
 import type MapProjection from '../map/MapProjection';
 
 /*
-Where the 3D map hands over to the far map (FarMap), and the plane the far map lies in.
+Where the 3D map hands over to the far map (FarMap), and the globe the far map is drawn on.
 
 The band: from FAR_BAND_START (the camera distance that was the farthest the orbit camera could go) to FAR_BAND_END,
 in world units. Zooming out through it the camera turns to look straight down (the first part, see farBandPitch) and
 the far map fades in over the 3D map (the last part, see farBandFade). Past it only the far map is drawn: no buildings,
 trees, lightmap or 3D tiles. The band ends where the 3D map still fills the screen looking straight down: the corners of
-the screen are about h * 1.15 from the pivot at 16:9, within the viewDistanceMax of the lowest quality (4).
+the screen are about h * 1.15 from the pivot at 16:9, within the viewDistanceMax of the lowest quality (4). Past it the
+camera can be tilted again, all of it from FAR_TILT_END on (farTilt): the globe seen from the side, up to its horizon.
 
-The plane: in the far map the world xz is Web Mercator, scaled like the world of the 3D map at the projection center:
-x = k * (lng - lng0), z = -k * (psi - psi0), with psi = asinh(tan(lat)) the Mercator y in radians and k the world units
-per radian of longitude at the center (cos(lat0) * scale * 180 / PI). Around the center that is the equirectangular
-projection of MapProjection to the first order (dpsi / dlat = 1 / cos(lat0)), so the far map lies on the 3D map in the
-band. Being Mercator, the far map is a map of the whole world at any distance from the center: the orbit camera pans
-and zooms over it as over the ground, and the tiles of the pyramid are squares in it.
+The globe: a sphere of the radius of the earth (in world units), touching the plane of the 3D map at the pivot, where
+the far map is drawn relative to it, in the frame of the pivot (GlobeFrame): x east, y up, z south, the pivot at 0. In
+the band, a few km around the pivot, the sphere is within centimeters of the plane, and the equirectangular projection
+of the 3D map (MapProjection) within a fraction of a pixel of it. Past the band the camera orbits the pivot on the globe:
+a pan turns the globe under it (the pivot's lat / lng), the world position of the pivot follows (projection.latLngToWorld),
+and back in the band the 3D map takes it from there.
  */
 
 /** The camera distance (world units) where the band starts: the 3D map only below it. */
@@ -26,10 +27,16 @@ const PITCH_END = .55;
 const FADE_START = .45;
 /** Looking straight down, the pitch (euler x) of the camera. */
 export const PITCH_DOWN = -Math.PI / 2;
-// The farthest the camera goes: this many times the width of the world in the plane, at the latitude of the center
-const DISTANCE_MAX_WORLDS = .9;
+/** Past the band the tilt of the camera comes back by this distance, see farTilt. */
+export const FAR_TILT_END = 4.5;
+/** The farthest the camera goes from the ground, in radii of the earth: the globe whole in the view, space around it. */
+const DISTANCE_MAX_RADII = 2.5;
 /** The pivot this far (world units) from the projection center when the 3D map comes back: the map centers there. */
 export const RECENTER_DISTANCE = 5;
+/** The radius of the earth (m), the sphere of the globe. */
+export const EARTH_RADIUS_M = 6371008.8;
+/** Of the sphere: the circumference (m), as Web Mercator has it at the equator. */
+export const EARTH_CIRCUMFERENCE_M = 2 * Math.PI * EARTH_RADIUS_M;
 
 function smoothstep(a: number, b: number, x: number): number {
   const t = Math.min(Math.max((x - a) / (b - a), 0), 1);
@@ -51,42 +58,9 @@ export function farBandFade(u: number): number {
   return smoothstep(FADE_START, 1, u);
 }
 
-/** The world units per radian of longitude in the plane of the far map (k, see the top). */
-export function mercatorScale(projection: MapProjection): number {
-  return projection.cosLat * projection.scale * 180 / Math.PI;
-}
-
-/** The farthest camera distance for the projection: the world about fills the screen. */
-export function farDistanceMax(projection: MapProjection): number {
-  return Math.max(FAR_BAND_END * 2, 2 * Math.PI * mercatorScale(projection) * DISTANCE_MAX_WORLDS);
-}
-
-/** The Mercator y (radians, north up) of a latitude in degrees. */
-export function latToPsi(lat: number): number {
-  const rad = Math.max(Math.min(lat, 85.0511), -85.0511) * Math.PI / 180;
-  return Math.asinh(Math.tan(rad));
-}
-
-/**
- * The position (fractional tile x, y at level 0: the world is [0, 1]^2, y down) of a world xz in the plane of the far
- * map. x is not wrapped.
- */
-export function worldToMercator(projection: MapProjection, x: number, z: number, out: { x: number; y: number }): void {
-  const k = mercatorScale(projection);
-  const lambda = projection.lngMid * Math.PI / 180 + x / k;
-  const psi = latToPsi(projection.latMid) - z / k;
-  out.x = (lambda + Math.PI) / (2 * Math.PI);
-  out.y = (Math.PI - psi) / (2 * Math.PI);
-}
-
-/** The lat / lng (degrees, lng in -180..180) of a world xz in the plane of the far map. */
-export function farWorldToLatLng(projection: MapProjection, x: number, z: number): { lat: number; lng: number } {
-  const k = mercatorScale(projection);
-  const psi = latToPsi(projection.latMid) - z / k;
-  const lat = Math.atan(Math.sinh(psi)) * 180 / Math.PI;
-  let lng = projection.lngMid + x / k * 180 / Math.PI;
-  lng = ((lng + 180) % 360 + 360) % 360 - 180;
-  return { lat, lng };
+/** The part of the user's tilt the camera has past the band: 0 at its end (straight down), 1 from FAR_TILT_END on. */
+export function farTilt(distance: number): number {
+  return smoothstep(FAR_BAND_END, FAR_TILT_END, distance);
 }
 
 /**
@@ -97,18 +71,87 @@ export function farFogStrength(distance: number): number {
   return 1 - smoothstep(FAR_BAND_END, FAR_BAND_END * 2, distance);
 }
 
-/** The camera distance the yaw has turned to north up at (see farRoll), from the end of the band on. */
-export const FAR_ROLL_END = 9;
-
-/**
- * How far the camera has turned to north up past the band: 0 at its end (and below), 1 at FAR_ROLL_END (and above).
- */
-export function farRoll(distance: number): number {
-  return smoothstep(0, 1, Math.log(distance / FAR_BAND_END) / Math.log(FAR_ROLL_END / FAR_BAND_END));
+/** The radius of the globe in world units. */
+export function globeRadius(projection: MapProjection): number {
+  return EARTH_RADIUS_M * projection.metersToNorm;
 }
 
-/** The world xz of a lat / lng (degrees) in the plane of the far map, the inverse of farWorldToLatLng. x not wrapped. */
-export function latLngToFarWorld(projection: MapProjection, lat: number, lng: number): { x: number; z: number } {
-  const k = mercatorScale(projection);
-  return { x: k * (lng - projection.lngMid) * Math.PI / 180, z: -k * (latToPsi(lat) - latToPsi(projection.latMid)) };
+/** The farthest camera distance: the whole globe in view. */
+export function farDistanceMax(projection: MapProjection): number {
+  return globeRadius(projection) * DISTANCE_MAX_RADII;
+}
+
+export type Vec3 = [number, number, number];
+
+/** The unit vector from the center of the earth to lat / lng (degrees): x to (0, 0), z to the north pole. */
+export function latLngToUnit(lat: number, lng: number): Vec3 {
+  const phi = lat * Math.PI / 180, lambda = lng * Math.PI / 180;
+  return [Math.cos(phi) * Math.cos(lambda), Math.cos(phi) * Math.sin(lambda), Math.sin(phi)];
+}
+
+/** The lat / lng (degrees, lng -180 to 180) of a unit vector from the center of the earth. */
+export function unitToLatLng(v: Vec3): { lat: number; lng: number } {
+  return { lat: Math.asin(Math.max(-1, Math.min(1, v[2]))) * 180 / Math.PI, lng: Math.atan2(v[1], v[0]) * 180 / Math.PI };
+}
+
+/**
+ * The frame of the pivot on the globe: its lat / lng and its east, north and up in the earth (unit vectors, see
+ * latLngToUnit). Positions in it are world units relative to the pivot, x east, y up, z south, as the 3D map has them.
+ */
+export class GlobeFrame {
+  public lat = 0;
+  public lng = 0;
+  public east: Vec3 = [0, 1, 0];
+  public north: Vec3 = [0, 0, 1];
+  public up: Vec3 = [1, 0, 0];
+
+  public set(lat: number, lng: number): void {
+    this.lat = Math.max(-89.9, Math.min(89.9, lat));
+    this.lng = ((lng + 180) % 360 + 360) % 360 - 180;
+    const phi = this.lat * Math.PI / 180, lambda = this.lng * Math.PI / 180;
+    this.up = latLngToUnit(this.lat, this.lng);
+    this.east = [-Math.sin(lambda), Math.cos(lambda), 0];
+    this.north = [-Math.sin(phi) * Math.cos(lambda), -Math.sin(phi) * Math.sin(lambda), Math.cos(phi)];
+  }
+
+  /** The point of the globe (radius r, world units) at the unit vector v of the earth, relative to the pivot. */
+  public unitToLocal(v: Vec3, r: number): Vec3 {
+    const d = (a: Vec3) => v[0] * a[0] + v[1] * a[1] + v[2] * a[2];
+    return [d(this.east) * r, (d(this.up) - 1) * r, -d(this.north) * r];
+  }
+
+  /** The unit vector of the earth through the point p of the frame (relative to the pivot) of a globe of radius r. */
+  public localToUnit(p: Vec3, r: number): Vec3 {
+    const x = p[0], y = p[1] + r, z = p[2];
+    const l = Math.hypot(x, y, z);
+    const e = this.east, n = this.north, u = this.up;
+    return [(x * e[0] + y * u[0] - z * n[0]) / l, (x * e[1] + y * u[1] - z * n[1]) / l, (x * e[2] + y * u[2] - z * n[2]) / l];
+  }
+
+  /**
+   * Turns the globe under the pivot so that the earth's unit vector `from` (under the cursor now) goes to `to` (what
+   * the drag grabbed): the pivot turns the other way.
+   */
+  public rotate(from: Vec3, to: Vec3): void {
+    const ax = from[1] * to[2] - from[2] * to[1], ay = from[2] * to[0] - from[0] * to[2], az = from[0] * to[1] - from[1] * to[0];
+    const s = Math.hypot(ax, ay, az);
+    if (s < 1e-15) return;
+    const c = from[0] * to[0] + from[1] * to[1] + from[2] * to[2];
+    // the turn from `from` to `to`, applied to the pivot (Rodrigues): the camera moves toward what it grabbed
+    const angle = Math.atan2(s, c);
+    const k: Vec3 = [ax / s, ay / s, az / s];
+    const p = this.up;
+    const cos = Math.cos(angle), sin = Math.sin(angle);
+    const kp = k[0] * p[0] + k[1] * p[1] + k[2] * p[2];
+    const cross: Vec3 = [k[1] * p[2] - k[2] * p[1], k[2] * p[0] - k[0] * p[2], k[0] * p[1] - k[1] * p[0]];
+    const r = [0, 1, 2].map((i) => p[i] * cos + cross[i] * sin + k[i] * kp * (1 - cos)) as Vec3;
+    const { lat, lng } = unitToLatLng(r);
+    this.set(lat, lng);
+  }
+}
+
+/** The air of the globe (its haze and glow, see farMapComposite.wgsl) by the camera distance: none near the ground. */
+export function farAtmosphere(distance: number, projection: MapProjection): number {
+  const r = globeRadius(projection);
+  return smoothstep(r * .004, r * .08, distance);
 }

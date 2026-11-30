@@ -50,6 +50,12 @@ export default class MapCamera extends PivotCamera {
    */
   public pickPoint: ((origin: Vector3, direction: Vector3) => Vector3 | null) | null = null;
 
+  /**
+   * Pans instead of the drag of the ground plane, when set: called with the cursor (NDC) on the first frame of a drag
+   * past the dead zone (start) and on the frames after it.
+   */
+  public customPan: ((screenPosition: Vector2, start: boolean) => void) | null = null;
+
   // Ctrl state
   private ctrlDown: boolean = false;
   private wasRotating: boolean = false;
@@ -185,10 +191,12 @@ export default class MapCamera extends PivotCamera {
             // Crossed the dead-zone: start panning from here so the camera
             // doesn't jump by the accumulated jitter.
             this.panThresholdPassed = true;
-            this.startPan(screenPosition);
+            if (this.customPan) this.customPan(screenPosition, true);
+            else this.startPan(screenPosition);
           }
         } else {
-          this.pan(screenPosition);
+          if (this.customPan) this.customPan(screenPosition, false);
+          else this.pan(screenPosition);
         }
       } else {
         this.panning = false;
