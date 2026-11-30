@@ -80,6 +80,20 @@ export default class AirplaneController {
     return this._active;
   }
 
+  /** The heading of the plane, radians: 0 flies north, positive turns left (see place). */
+  public get heading(): number {
+    return this.yaw;
+  }
+
+  public set heading(yaw: number) {
+    this.yaw = yaw;
+  }
+
+  /** The look down of the camera, radians (negative). */
+  public get viewPitch(): number {
+    return this.pitch;
+  }
+
   /**
    * Starts flying from the current orbit view, in its direction. It starts at the exact orbit camera pose (height and
    * pitch), update() eases those into the flight range, so there is no jump.

@@ -6,8 +6,10 @@
 //   npm run video -- --shots tokyo,london   only these shots again, then joined with the ones recorded before
 //   npm run video -- --stills               no video: 6 stills per shot in video/out/stills (--stills=12 for 12)
 //   npm run video -- --join                 only joins the recorded shots again (another order or crf)
+//   npm run video -- --from niceViewShots   the video of niceViewShots.mjs instead (with the options above)
 //
-// A shot is recorded lossless to video/out/shots/<name>.mp4, the join encodes them once. Needs ffmpeg on the path.
+// A shot is recorded lossless to video/out/shots/<name>.mp4 (video/out/<video.name>/ for a video with a name), the join
+// encodes them once into video/out/raytracedMap.mp4 (<video.name>.mp4). Needs ffmpeg on the path.
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
@@ -15,17 +17,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import puppeteer from 'puppeteer-core';
 import { createServer } from 'vite';
-import { shots as allShots, video } from './shots.mjs';
 
 const TIMES_OF_DAY = ['sunrise', 'morning', 'noon', 'afternoon', 'sunset'];
 // RGB to the limited range BT.709 of HD video, and says so in the file: without it the colors shift
 const COLOR_FILTER = 'scale=in_range=pc:out_range=tv:out_color_matrix=bt709:flags=accurate_rnd+full_chroma_int,format=yuv420p';
 const COLOR_TAGS = ['-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv'];
-
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const outDir = path.join(root, 'video', 'out');
-const shotsDir = path.join(outDir, 'shots');
-const stillsDir = path.join(outDir, 'stills');
 
 const args = process.argv.slice(2);
 const option = (name) => {
@@ -34,6 +30,12 @@ const option = (name) => {
   const next = args[args.indexOf(arg) + 1];
   return arg.includes('=') ? arg.slice(arg.indexOf('=') + 1) : next && !next.startsWith('--') ? next : '';
 };
+const { shots: allShots, video } = await import(`./${(option('from') || 'shots').replace(/\.mjs$/, '')}.mjs`);
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const outDir = path.join(root, 'video', 'out');
+const shotsDir = path.join(outDir, video.name ?? 'shots');
+const stillsDir = path.join(outDir, 'stills');
 const stills = option('stills') !== undefined ? parseInt(option('stills')) || 6 : 0;
 const joinOnly = option('join') !== undefined;
 const names = option('shots') ? option('shots').split(',') : null;
@@ -116,14 +118,16 @@ async function openApp(url) {
 }
 
 async function record(page, shot) {
-  const timeOfDay = TIMES_OF_DAY.indexOf(shot.timeOfDay);
-  if (timeOfDay < 0) throw new Error(`${shot.name}: no timeOfDay ${shot.timeOfDay}`);
+  // a shot from a view of the URL has the time of day of the view
+  const timeOfDayName = shot.timeOfDay ?? (shot.view && new URLSearchParams(shot.view).get('time'));
+  const timeOfDay = TIMES_OF_DAY.indexOf(timeOfDayName);
+  if (timeOfDay < 0) throw new Error(`${shot.name}: no timeOfDay ${timeOfDayName}`);
   const frames = Math.round(shot.seconds * video.fps);
   const start = Date.now();
   process.stdout.write(`${shot.name}: loading`);
   const waited = await page.evaluate(
-    (s, leadIn) => window.__mapWorldVideo.loadShot(s, leadIn),
-    { ...shot, params: { ...shot.params, timeOfDay } }, video.leadIn,
+    (s, leadIn, cut) => s.view ? window.__mapWorldVideo.loadView(s, cut) : window.__mapWorldVideo.loadShot(s, leadIn),
+    { ...shot, params: { ...shot.params, timeOfDay } }, video.leadIn, video.cut,
   );
   if (waited < 0) process.stdout.write(' (the map did not settle, recording anyway)');
 
@@ -183,7 +187,7 @@ async function join() {
   if (files.length === 0) return;
   const list = path.join(shotsDir, 'list.txt');
   fs.writeFileSync(list, files.map(shot => `file '${shot.name}.mp4'\n`).join(''));
-  const out = path.join(outDir, 'raytracedMap.mp4');
+  const out = path.join(outDir, `${video.name ?? 'raytracedMap'}.mp4`);
   await runFfmpeg([
     '-f', 'concat', '-safe', '0', '-i', list,
     '-c:v', 'libx264', '-preset', 'slow', '-crf', String(video.crf), '-profile:v', 'high', '-pix_fmt', 'yuv420p',
