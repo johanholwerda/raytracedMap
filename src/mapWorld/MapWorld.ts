@@ -252,25 +252,27 @@ export default class MapWorld {
     const place = await this.mapManager.pickRandomPlace(this.camera.pivot.position);
     LogGL.log(`[MapWorld] random location: ${place.label}`);
     this.ui.showLocationTitle(place.title, place.building);
-    // another time of day too (the callback applies it, the GUI follows); the map centers on the place when the flight
+    // another time of day too, at the top of the flight: high over the globe, where the change of the light doesn't show
+    // on the 3D map (the param's callback applies it, the GUI follows). The map centers on the place when the flight
     // comes down, which sets the sun angles for its latitude
     let timeOfDay = randomTimeOfDay();
     for (let i = 0; i < 8 && timeOfDay === this.timeOfDay.value; i++) timeOfDay = randomTimeOfDay();
-    this.timeOfDay.setValue(timeOfDay);
-    this.flyTo(place.lat, place.lng);
+    this.flyTo(place.lat, place.lng, timeOfDay);
   }
 
   /**
    * Flies the camera to a place (MapCameraRig.flyTo): out of the 3D map onto the globe, over it and down, landing on the
-   * view a place starts with, the yaw not into the sun (at the latitude of the place).
+   * view a place starts with, the yaw not into the sun (at the latitude of the place). timeOfDay: the time of day it
+   * switches to at the top of the flight, where the 3D map isn't drawn (the yaw is turned away from its sun).
    */
-  private flyTo(lat: number, lng: number): void {
+  private flyTo(lat: number, lng: number, timeOfDay?: TimeOfDay): void {
     // the elevation of the place, while the camera is on its way
     if (this.mapManager.elevationEnabled) this.mapManager.elevation.preload(lat, lng);
-    const settings = timeOfDaySettings[this.timeOfDay.value as TimeOfDay];
+    const settings = timeOfDaySettings[timeOfDay ?? this.timeOfDay.value as TimeOfDay];
     const { angleX, angleY } = timeOfDaySunAngles(settings, lat);
     const yaw = yawAwayFromSun(CAMERA_PITCH_START, this.camera.rotationController.eulerXY.y, angleX, angleY, RANDOM_MIN_SUN_ANGLE);
-    this.cameraRig.flyTo(lat, lng, { pitch: CAMERA_PITCH_START, yaw, distance: CAMERA_DISTANCE_START });
+    this.cameraRig.flyTo(lat, lng, { pitch: CAMERA_PITCH_START, yaw, distance: CAMERA_DISTANCE_START },
+      timeOfDay === undefined ? undefined : () => this.timeOfDay.setValue(timeOfDay));
   }
 
   /** The video mode: what MapWorldVideo needs of the map, the streaming and the plane. */

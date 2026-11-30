@@ -146,8 +146,10 @@ export default class MapCameraRig {
    * over the globe and down, the way flown while high, in log of the distance (flyTo of a slippy map). From the 3D map
    * it first goes up out of it, down again the map centers on the place (MapWorld.updateFarBand). A short way from
    * the 3D map stays in it. Ends at the place, or when the user turns the wheel or presses on the map.
+   * onTop: called at the top of the flight, on the globe, where a change of the light doesn't show on the 3D map (at
+   * once for a way that stays in the 3D map; not when the flight ends before its top)
    */
-  public flyTo(lat: number, lng: number, view: CameraView): void {
+  public flyTo(lat: number, lng: number, view: CameraView, onTop?: () => void): void {
     if (this.airplane.active) this.toggleAirplane();
     const rotation = this.camera.rotationController;
     const from = latLngToUnit(this.globe.lat, this.globe.lng), to = latLngToUnit(lat, lng);
@@ -167,8 +169,9 @@ export default class MapCameraRig {
     const yaw1 = yaw0 + Math.atan2(Math.sin(view.yaw - yaw0), Math.cos(view.yaw - yaw0));
     this.flight = {
       from, to, inMap, fromWorld: [pivot.x, pivot.z], toWorld: [target.x, target.z], d0, peak, d1,
-      yaw0, yaw1, pitch0: rotation.eulerXY.x, pitch1: view.pitch, seconds, t: 0,
+      yaw0, yaw1, pitch0: rotation.eulerXY.x, pitch1: view.pitch, seconds, t: 0, onTop: inMap ? undefined : onTop,
     };
+    if (inMap) onTop?.();
     this.zoomAnchor = null;
   }
 
@@ -185,6 +188,10 @@ export default class MapCameraRig {
     }
     f.t = Math.min(f.t + Math.min(this.renderer.time.dt, .1) / f.seconds, 1);
     const s = f.t;
+    if (s >= .5 && f.onTop) {
+      f.onTop();
+      f.onTop = undefined;
+    }
     const ease = (x: number) => x * x * (3 - 2 * x);
     const lnD = s < .5
       ? Math.log(f.d0) + (Math.log(f.peak) - Math.log(f.d0)) * ease(s * 2)
@@ -529,6 +536,7 @@ export default class MapCameraRig {
 type Flight = {
   from: Vec3; to: Vec3; inMap: boolean; fromWorld: [number, number]; toWorld: [number, number];
   d0: number; peak: number; d1: number; yaw0: number; yaw1: number; pitch0: number; pitch1: number; seconds: number; t: number;
+  onTop?: () => void;
 };
 
 /**
