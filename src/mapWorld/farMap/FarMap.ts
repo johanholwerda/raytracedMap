@@ -35,9 +35,15 @@ const BUILDINGS_ZOOM_MIN = 13;
 const DEM_ZOOM_MAX = 12;
 /** The levels always wanted: the whole world at a few tiles, under everything that isn't loaded yet. */
 const BASE_LEVEL_MAX = 2;
-// The atlas: slots of TILE_TEXELS. 512 (128 MB) on desktop, 256 on phones
+// The atlas: slots of TILE_TEXELS. 1024 (256 MB) on desktop, 256 (64 MB) on phones. With 512 a view of the globe tilted
+// toward the horizon needed more tiles than fit, and took coarser ones (see lodBias)
 const ATLAS_WIDTH = isMobile() ? 4096 : 8192;
-const ATLAS_HEIGHT = 4096;
+const ATLAS_HEIGHT = isMobile() ? 4096 : 8192;
+// The tiles of the place a flight goes to (see update): the one it is in at the levels from above the base ones to
+// the band's (DESTINATION_LEVEL_MAX), and from DESTINATION_RING_LEVEL on the 8 around it too, which the view of the
+// band spans
+const DESTINATION_LEVEL_MAX = 16;
+const DESTINATION_RING_LEVEL = 14;
 // The pixels the level of detail is chosen for at most: a larger screen gets texels of more than a pixel. The tiles in
 // view (with their parents and grandparents, see update) have to fit the atlas with room to spare
 const PIXEL_BUDGET = isMobile() ? 1280 * 720 : 2560 * 1440;
@@ -309,8 +315,11 @@ export default class FarMap {
   /**
    * The tiles of the view of the camera on the globe (selectTiles), what is asked of the workers, what is baked, and
    * the table the composite finds them in. Returns whether what draw shows changed: new tiles.
+   * destination: where a flight goes (MapCameraRig.destination): its tiles are asked for and baked first, after the
+   * base levels, coarse before fine (the way the camera comes down), so they are there when it arrives.
    */
-  public update(camera: MapCamera, globe: GlobeFrame, canvasWidth: number, canvasHeight: number): boolean {
+  public update(camera: MapCamera, globe: GlobeFrame, canvasWidth: number, canvasHeight: number,
+    destination: { lat: number; lng: number } | null = null): boolean {
     this.frame++;
     this.setView(camera, globe, canvasWidth, canvasHeight);
     const leaves = this.selectTiles();
@@ -333,7 +342,13 @@ export default class FarMap {
         if (!known || known[3] > d) wanted.set(k, [z - up, x >> up, y >> up, d]);
       }
     }
-    const order = [...wanted.values()].sort((a, b) => a[0] - b[0] || a[3] - b[3]);
+    let order = [...wanted.values()].sort((a, b) => a[0] - b[0] || a[3] - b[3]);
+    if (destination) {
+      const first = this.destinationTiles(destination.lat, destination.lng);
+      const keys = new Set(first.map(([z, x, y]) => key(z, x, y)));
+      order = [...order.filter((t) => t[0] <= BASE_LEVEL_MAX), ...first,
+        ...order.filter((t) => t[0] > BASE_LEVEL_MAX && !keys.has(key(t[0], t[1], t[2])))];
+    }
     for (const [z, x, y] of order) {
       const entry = this.entries.get(key(z, x, y));
       if (entry) entry.used = this.frame;
@@ -353,6 +368,24 @@ export default class FarMap {
     this.evictSources();
     this.writeHash();
     return this.baked > 0;
+  }
+
+  /** The tiles of the place a flight goes to, coarse before fine (see DESTINATION_LEVEL_MAX). z, x, y and 0. */
+  private destinationTiles(lat: number, lng: number): [number, number, number, number][] {
+    const tiles: [number, number, number, number][] = [];
+    const rad = Math.max(Math.min(lat, 85.05), -85.05) * Math.PI / 180;
+    const mx = (lng + 180) / 360, my = (1 - Math.asinh(Math.tan(rad)) / Math.PI) / 2;
+    for (let z = BASE_LEVEL_MAX + 1; z <= DESTINATION_LEVEL_MAX; z++) {
+      const n = 1 << z;
+      const cx = Math.floor(mx * n), cy = Math.floor(my * n);
+      const ring = z >= DESTINATION_RING_LEVEL ? 1 : 0;
+      for (let dy = -ring; dy <= ring; dy++) {
+        const y = cy + dy;
+        if (y < 0 || y >= n) continue;
+        for (let dx = -ring; dx <= ring; dx++) tiles.push([z, ((cx + dx) % n + n) % n, y, 0]);
+      }
+    }
+    return tiles;
   }
 
   /** The camera of this frame relative to the pivot on the globe, for selectTiles, draw and project. */

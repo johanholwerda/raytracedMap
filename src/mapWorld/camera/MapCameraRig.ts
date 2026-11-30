@@ -141,6 +141,11 @@ export default class MapCameraRig {
     return this.flight !== null;
   }
 
+  /** Where the flight under way goes, null without one. */
+  public get destination(): { lat: number; lng: number } | null {
+    return this.flight ? { lat: this.flight.lat, lng: this.flight.lng } : null;
+  }
+
   /**
    * Flies the camera to lat / lng, landing on the view (the pitch and the yaw of the 3D map there, the distance): up,
    * over the globe and down, the way flown while high, in log of the distance (flyTo of a slippy map). From the 3D map
@@ -169,7 +174,7 @@ export default class MapCameraRig {
     const yaw1 = yaw0 + Math.atan2(Math.sin(view.yaw - yaw0), Math.cos(view.yaw - yaw0));
     this.flight = {
       from, to, inMap, fromWorld: [pivot.x, pivot.z], toWorld: [target.x, target.z], d0, peak, d1,
-      yaw0, yaw1, pitch0: rotation.eulerXY.x, pitch1: view.pitch, seconds, t: 0, onTop: inMap ? undefined : onTop,
+      lat, lng, yaw0, yaw1, pitch0: rotation.eulerXY.x, pitch1: view.pitch, seconds, t: 0, onTop: inMap ? undefined : onTop,
     };
     if (inMap) onTop?.();
     this.zoomAnchor = null;
@@ -534,7 +539,7 @@ export default class MapCameraRig {
 
 /** A flight of MapCameraRig.flyTo: the way (unit vectors of the earth, or world xz in the 3D map), the distances, the rotation and the progress (0 to 1). */
 type Flight = {
-  from: Vec3; to: Vec3; inMap: boolean; fromWorld: [number, number]; toWorld: [number, number];
+  from: Vec3; to: Vec3; lat: number; lng: number; inMap: boolean; fromWorld: [number, number]; toWorld: [number, number];
   d0: number; peak: number; d1: number; yaw0: number; yaw1: number; pitch0: number; pitch1: number; seconds: number; t: number;
   onTop?: () => void;
 };

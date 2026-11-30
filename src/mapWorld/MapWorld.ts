@@ -576,7 +576,7 @@ export default class MapWorld {
     }
     const farMap = this.farMap;
     farMap.setShading(this.mapRenderer.farShading);
-    const changed = farMap.update(this.camera, this.cameraRig.globe, canvas.width, canvas.height);
+    const changed = farMap.update(this.camera, this.cameraRig.globe, canvas.width, canvas.height, this.cameraRig.destination);
     if (fade > 0 && (drew3D || changed || this.camera.changed || fade !== this.farDrawnFade)) {
       farMap.draw(fade, farFogStrength(this.camera.distance), farAtmosphere(this.camera.distance, this.mapManager.projection));
       this.farDrawnFade = fade;
