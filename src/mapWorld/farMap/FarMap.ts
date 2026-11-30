@@ -493,11 +493,14 @@ export default class FarMap {
     return true;
   }
 
-  /** A free slot, else the one of the tile used longest ago that isn't wanted in this frame. -1 for none. */
+  /**
+   * A free slot, else the one of the tile used longest ago that isn't wanted in this frame nor shown in the last (an
+   * ancestor in place of a tile not baked yet, see writeCells). -1 for none.
+   */
   private takeSlot(): number {
     const free = this.freeSlots.pop();
     if (free !== undefined) return free;
-    let oldestKey: string | null = null, oldest = this.frame;
+    let oldestKey: string | null = null, oldest = this.frame - 1;
     for (const [k, entry] of this.entries) {
       if (entry.used < oldest) {
         oldest = entry.used;
@@ -543,6 +546,8 @@ export default class FarMap {
             for (let up = 0; up <= ups; up++) {
               const entry = this.entries.get(key(g.level - up, x >> up, y >> up));
               if (!entry) continue;
+              // shown: not a slot for another tile (takeSlot)
+              entry.used = this.frame;
               const mask = (1 << up) - 1;
               value = (entry.slot | (up << 12) | ((x & mask) << 16) | ((y & mask) << 24)) >>> 0;
               break;

@@ -77,8 +77,11 @@ export default class MapWorld {
   private urlSync?: MapUrlSync;
   private picker!: BuildingPicker;
   private ui!: MapWorldUI;
-  // the map from far above, past the band of farMapCoords.ts
-  private farMap!: FarMap;
+  // the map from far above, past the band of farMapCoords.ts. Made the first time the camera reaches the band: its atlas
+  // (128 MB) and workers cost nothing on a page that is never zoomed out
+  private farMap: FarMap | null = null;
+  // the farMapTiles param: the edges of its tiles drawn
+  private farTiles?: ParamBool;
   // the fade of the far map by the camera distance (farBandFade) in the last frame, see updateFarBand
   private farBandFade: number = 0;
   // the far map is held over the 3D map while its tiles load: 1 when the camera comes back from the far map, down to 0
@@ -188,7 +191,6 @@ export default class MapWorld {
       this.cameraRig.updateFarPlane(distance);
       map.tileStreamer.setViewDistanceMax(distance);
     };
-    this.farMap = new FarMap(this.renderer, map.projection, map.tileService, this.mapRenderer.sky, this.mapRenderer.geometry.farPalette);
     // Click-to-select buildings; the address comes from Nominatim.
     this.picker = new BuildingPicker(this.renderer, canvasParent, () => this.mapRenderer.markDirty());
 
@@ -334,8 +336,8 @@ export default class MapWorld {
     } });
     this.cap60 = paramGroup.addParamBool('cap60fps', isMobile());
     // the edges of the tiles of the far map, see FarMap
-    const farTiles = paramGroup.addParamBool('farMapTiles', false, { callback: () => {
-      this.farMap.debugTiles = farTiles.value;
+    const farTiles = this.farTiles = paramGroup.addParamBool('farMapTiles', false, { callback: () => {
+      if (this.farMap) this.farMap.debugTiles = farTiles.value;
       this.farDrawnFade = -1;
     } });
     this.logDrawInfo = paramGroup.addParamBool('logDrawInfo', false);
@@ -538,10 +540,16 @@ export default class MapWorld {
       return;
     }
     const canvas = this.renderer.canvas;
-    this.farMap.setShading(this.mapRenderer.farShading);
-    const changed = this.farMap.update(this.camera, canvas.width, canvas.height);
+    if (!this.farMap) {
+      const map = this.mapManager;
+      this.farMap = new FarMap(this.renderer, map.projection, map.tileService, this.mapRenderer.sky, this.mapRenderer.geometry.farPalette);
+      this.farMap.debugTiles = this.farTiles?.value === true;
+    }
+    const farMap = this.farMap;
+    farMap.setShading(this.mapRenderer.farShading);
+    const changed = farMap.update(this.camera, canvas.width, canvas.height);
     if (fade > 0 && (drew3D || changed || this.camera.changed || fade !== this.farDrawnFade)) {
-      this.farMap.draw(this.camera, fade, farFogStrength(this.camera.distance));
+      farMap.draw(this.camera, fade, farFogStrength(this.camera.distance));
       this.farDrawnFade = fade;
     } else if (fade <= 0) {
       this.farDrawnFade = -1;
