@@ -206,6 +206,8 @@ export default class Renderer {
     this.options.requiredFeatures.push('subgroups');
     //@builtin(primitive_index) for debug views, see shaderDefines. A capability only: no cost for the shaders without it
     this.options.requiredFeatures.push('primitive-index');
+    //BC compressed textures (desktop GPUs), for what compresses its textures when the device has it
+    this.options.requiredFeatures.push('texture-compression-bc');
 
     this.options.requiredFeatures = this.checkRequiredFeaturesAgainstAdapterFeatures(adapter, this.options.requiredFeatures);
 
