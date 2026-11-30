@@ -13,8 +13,10 @@
 override WORK_GROUP_SIZE_X: u32;
 override WORK_GROUP_SIZE_Y: u32;
 override CELL_SIZE: u32;
-//the threads of a workgroup of trace_main
-override TRACE_GROUP_SIZE: u32;
+//TRACE_GROUP_SIZE, the threads of a workgroup of trace_main, is a define (SkyVisibilityLightmap.ts), not an override:
+//WebKit of Safari 26 (iOS 26.6) can't make a pipeline of a module with a workgroup array sized by an override that its
+//entry point doesn't use (pathSums, sunSums in claim_main): without the value it "failed to evaluate override
+//expression", with it the library fails, see PipelineConstants.valuesFor
 //the texels hold the sun visibility too, see the top
 override LIGHTMAP_SUN: bool = false;
 

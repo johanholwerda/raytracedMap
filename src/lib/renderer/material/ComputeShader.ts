@@ -56,7 +56,7 @@ export default class ComputeShader extends ShaderBase {
       compute: {
         module: this.shaderModule,
         entryPoint: this.kernel,
-        constants: this.constants.values,
+        constants: this.constants.valuesFor(this.kernel),
       },
     };
   }

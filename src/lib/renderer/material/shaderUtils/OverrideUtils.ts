@@ -55,6 +55,52 @@ export default class OverrideUtils {
     return overrides;
   }
 
+  //the names of the overrides an entry point uses (WGSL's "statically accessed"): in its attributes (workgroup_size) and
+  //body, and through what those reach: the functions it calls, the module-scope vars it uses (a workgroup array sized by
+  //an override, a private var initialized from one) and the initializers of the overrides. By identifier, so a local
+  //named like an override counts as well. undefined when there is no such function
+  public static getUsedOverrides(shaderCode: string, entryPoint: string): Set<string> | undefined {
+    const masked = WGSLUtils.maskComments(shaderCode);
+
+    //the top-level declarations by name, each with its attributes: an item ends at a ";" or a "}" at depth 0
+    const declarations = new Map<string, string>();
+    const overrides = new Set<string>();
+    const head = /^\s*(?:@\w+\s*(?:\([^()]*(?:\([^()]*\)[^()]*)*\))?\s*)*(fn|override|var|const|struct|alias)\b(?:\s*<[^<>]*>)?\s+([A-Za-z_]\w*)/;
+    let start = 0;
+    let depth = 0;
+    for (let i = 0; i < masked.length; i++) {
+      const c = masked[i];
+      if (c === '{') depth++;
+      else if (c === '}') depth--;
+      if ((c === '}' || c === ';') && depth === 0) {
+        const text = masked.slice(start, i + 1);
+        const match = text.match(head);
+        if (match) {
+          declarations.set(match[2], text);
+          if (match[1] === 'override') overrides.add(match[2]);
+        }
+        start = i + 1;
+      }
+    }
+
+    const entry = declarations.get(entryPoint);
+    if (entry === undefined) return undefined;
+    const used = new Set<string>();
+    const visited = new Set<string>([entryPoint]);
+    const queue = [entry];
+    while (queue.length) {
+      for (const [identifier] of queue.pop()!.matchAll(/\b[A-Za-z_]\w*/g)) {
+        if (visited.has(identifier)) continue;
+        const declaration = declarations.get(identifier);
+        if (declaration === undefined) continue;
+        visited.add(identifier);
+        if (overrides.has(identifier)) used.add(identifier);
+        queue.push(declaration);
+      }
+    }
+    return used;
+  }
+
   //"true", "1.5", "1e+3", "2u", "0x2Au", "-3i", ... → the value and the type it implies. undefined for an expression
   private static parseLiteral(literal: string): { value: boolean | number, type: OverrideType } | undefined {
     if (literal === 'true' || literal === 'false') {
@@ -78,10 +124,12 @@ export default class OverrideUtils {
   }
 }
 
-//the values of the overrides of one shader module. one set is passed to every stage: the pipeline accepts
-//overrides that a stage doesn't use, so there is no need to know which stage uses which
+//the values of the overrides of one shader module. Every stage gets the ones it uses, see valuesFor
 export class PipelineConstants {
   private overridesByName: Map<string, OverrideInfo> = new Map();
+  private readonly shaderCode: string;
+  //per entry point the keys of the overrides it uses, undefined when it wasn't found (it then gets them all)
+  private usedKeys: Map<string, Set<string> | undefined> = new Map();
   //what the pipeline is created with, keyed by OverrideInfo.key: the values that were set (and with defaultToZero the
   //overrides without a default). the others are left out, so the shader computes them (e.g. "override SCALE = BASE * 2.0;")
   //(a bool is passed as 1 / 0)
@@ -90,6 +138,7 @@ export class PipelineConstants {
   //defaultToZero: overrides without a default start at 0 / false, so the pipeline can be created before they are set.
   //without it the pipeline fails until they are set, so a forgotten count is a validation error instead of 0
   public constructor(shaderCode: string, defaultToZero: boolean) {
+    this.shaderCode = shaderCode;
     for (const override of OverrideUtils.getOverrides(shaderCode)) {
       this.overridesByName.set(override.name, override);
       if (!override.hasDefault && defaultToZero) {
@@ -123,6 +172,24 @@ export class PipelineConstants {
       this.values[override.key] = Number(value);
     }
     return true;
+  }
+
+  //the values for the stage of one entry point: only the overrides it uses. The WebGPU spec lets a stage take the others
+  //too, but WebKit of Safari 26 (iOS 26.6) doesn't: with a constant for an override the stage doesn't use, its Metal
+  //library fails ("Compute library failed creation", "Vertex library failed creation" when the vertex stage gets the
+  //ones of the fragment stage). Newer WebKit (iOS 27.2) and Chrome take them
+  public valuesFor(entryPoint: string): Record<string, number> {
+    if (!this.usedKeys.has(entryPoint)) {
+      const used = OverrideUtils.getUsedOverrides(this.shaderCode, entryPoint);
+      this.usedKeys.set(entryPoint, used && new Set([...used].map(name => this.overridesByName.get(name)!.key)));
+    }
+    const keys = this.usedKeys.get(entryPoint);
+    if (!keys) return this.values;
+    const values: Record<string, number> = {};
+    for (const key in this.values) {
+      if (keys.has(key)) values[key] = this.values[key];
+    }
+    return values;
   }
 
   //identifies the values, e.g. to cache pipelines by: the same values give the same key, whatever order they were set in
