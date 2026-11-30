@@ -67,7 +67,7 @@ export default class MapGeometry {
    * blur where it is more than a pixel, see AtlasView) are baked into it, the gBuffer draws only their ground. 0: none
    */
   public atlasTexelPixels = 1;
-  private readonly groundAtlas: GroundAtlas;
+  public readonly groundAtlas: GroundAtlas;
   // the ground of the tiles in the groundAtlas
   private groundAtlasMaterial: VertexFragmentShader;
   private readonly atlasScratch = new Vector2();
@@ -352,6 +352,11 @@ export default class MapGeometry {
   /** The tiles in the groundAtlas, and the ones baked into it in the last prepareGBuffer. */
   public get atlasStats(): { tiles: number; baked: number } {
     return { tiles: this.groundAtlas.entries.size, baked: this.groundAtlas.baked };
+  }
+
+  /** The palette index of the ground (a texel of 0 in the groundAtlas), see MapGBuffer.paletteBuffer. */
+  public get groundPaletteIndex(): number {
+    return this.gBuffer.materialIndex(this.groundGBufferMaterial);
   }
 
   /**

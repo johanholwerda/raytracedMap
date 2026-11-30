@@ -16,6 +16,7 @@ import { TREE_CROWN_COLORS, TREE_TRUNK_COLOR } from '../map/worldTrees';
 import CarTraffic from '../cars/CarTraffic';
 import type { MapWorldFrameState } from '../debug/MapWorldBench';
 import WallAtlasView from '../debug/WallAtlasView';
+import LayerAtlasView from '../debug/LayerAtlasView';
 import {
   DRAW_MODES, DrawMode, type QualitySettings, SHADOW_VIEWS, ShadowMode, SKY_VISIBILITY_VIEWS, type TimeOfDaySettings,
 } from '../MapWorldSettings';
@@ -97,6 +98,7 @@ export default class MapRenderer {
   private gBuffer: MapGBuffer;
   private deferred: DeferredShading;
   private wallAtlasView: WallAtlasView;
+  private layerAtlasView: LayerAtlasView;
   private forwardPath: ForwardPath;
   private post: PostProcess;
   // The shaded gBuffer of this frame (jittered), the TAA resolves it. A static view stops being drawn once the TAA
@@ -175,6 +177,7 @@ export default class MapRenderer {
 
     this.sun = new SunShadows(renderer);
     this.wallAtlasView = new WallAtlasView(renderer);
+    this.layerAtlasView = new LayerAtlasView(renderer, this.geometry.groundAtlas, this.gBuffer.paletteBuffer, this.geometry.groundPaletteIndex);
     for (const material of this.materials) this.sun.bindResources(material);
     // the hills for the ray traced sun shadows, which trace only the buildings and the trees
     for (const material of [...this.deferred.materials, ...this.traffic.materials, ...this.water.materials]) {
@@ -410,6 +413,11 @@ export default class MapRenderer {
       this.sun.drawView(this.projection.metersToNorm);
     } else if (mode === DrawMode.WallAtlas) {
       this.wallAtlasView.draw(frame.lastCityTile, this.projection.metersToNorm);
+    } else if (mode === DrawMode.LayerAtlas) {
+      // the atlas for the camera, as the gBuffer would take it, in place of the scene
+      const blur = this.tiltShift.active ? this.tiltShift.getBlur(this.camera) : { slope: 0, max: 0 };
+      this.geometry.prepareGBuffer(this.camera, blur, this.gBuffer.target.height);
+      this.layerAtlasView.draw();
     } else if (this.forward && !this.showGeometryView) {
       this.drawForward(frame, dirty || frame.cameraMoving || frame.tilesLoading || frame.cityTilesChanged || !shadowsSettled);
     } else {
@@ -634,6 +642,7 @@ export default class MapRenderer {
     this.sun.destruct();
     this.sky.destruct();
     this.wallAtlasView.destruct();
+    this.layerAtlasView.destruct();
     this.sceneColorRT.destruct();
     this.forwardPath.destruct();
   }

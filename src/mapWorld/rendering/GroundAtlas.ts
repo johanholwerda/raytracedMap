@@ -69,6 +69,8 @@ export default class GroundAtlas {
   // the tiles in the atlas, by key
   public readonly entries = new Map<string, Entry>();
   private readonly free: AtlasSlot[][];
+  /** Every slot, free or not, largest first (the layerAtlas drawMode, see LayerAtlasView). */
+  public readonly slots: AtlasSlot[] = [];
   // a tile is baked into this (the size of the largest slot), cleared, and copied into its slot: a pass into the atlas
   // itself loaded and stored all 16 MB of it on a tiled GPU (0.26 ms a frame on a Galaxy S23 while the camera turned)
   private readonly scratch: RenderTexture;
@@ -96,6 +98,7 @@ export default class GroundAtlas {
       const perRow = ATLAS_SIZE / size;
       for (let i = 0; i < count; i++) slots.push({ x: (i % perRow) * size, y: y + Math.floor(i / perRow) * size, size, tier });
       y += Math.ceil(count / perRow) * size;
+      this.slots.push(...slots);
       // taken from the end: the first ones first
       return slots.reverse();
     });

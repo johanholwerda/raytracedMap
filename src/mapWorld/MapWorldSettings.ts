@@ -291,6 +291,8 @@ export enum DrawMode {
   WallAtlas,
   // every triangle of the map in a random color, straight to the screen, see MapGeometry.drawTriangles
   Triangles,
+  // the ground atlas of the far tiles, their layers in their colors, see LayerAtlasView
+  LayerAtlas,
 }
 
 // The options of the drawMode param, label to DrawMode. Without ShadowMap and ShadowMapCascades
@@ -306,6 +308,7 @@ export const DRAW_MODES: Record<string, DrawMode> = {
   'lightmap converging': DrawMode.LightmapConverging,
   'shadows': DrawMode.Shadows,
   'wall atlas': DrawMode.WallAtlas,
+  'layer atlas': DrawMode.LayerAtlas,
 };
 
 // The view of the sky visibility lightmap per draw mode, the others shade with it.
