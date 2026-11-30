@@ -3,6 +3,9 @@
 // 2 x 2 of the albedo pass. The normal is of the elevation tile: the gradient of its heights at its 4 pixels around the
 // texel, bilinear between them (as the 3D ground interpolates its vertex normals). Water is lit with the normal up. The
 // light: the sun on the normal, and the open sky (no buildings, no lightmap: its visibility is that of the open sky).
+// Further out the light turns neutral (by neutral): a high sun from the north west in a clear sky, whatever the time of
+// day, as the 3D map has it at noon (neutralSunLight, neutralSH0 to 8, worked out by FarMap). Between them the light of
+// the time of day is brighter (boost: times the exposure), where the fog of the 3D map no longer lightens it.
 // Mixed by mapStyle with the map style: the colors of the layers on a map (mapColors of the albedo pass, with the
 // borders), shaded by the hills as on a map, from the north west whatever the time of day.
 // Needs toneMap.wgsl and skyAtmosphere.wgsl (getSkyLight, toDisplay), with the uniforms and skyBuffer they read.
@@ -50,6 +53,23 @@ struct Uniforms {
   relief : f32,
   // 0: lit like the 3D map, 1: the map style
   mapStyle : f32,
+  // the neutral light: its part, its sun (toward it, and its light), its sky, its exposure and sky light scale
+  neutral : f32,
+  neutralLightDirection : vec3<f32>,
+  neutralSunLight : vec3<f32>,
+  neutralSH0 : vec3<f32>,
+  neutralSH1 : vec3<f32>,
+  neutralSH2 : vec3<f32>,
+  neutralSH3 : vec3<f32>,
+  neutralSH4 : vec3<f32>,
+  neutralSH5 : vec3<f32>,
+  neutralSH6 : vec3<f32>,
+  neutralSH7 : vec3<f32>,
+  neutralSH8 : vec3<f32>,
+  neutralExposure : f32,
+  neutralSkyLight : f32,
+  // the exposure of the light of the time of day times this
+  boost : f32,
   // the map style of the land without a layer, as it goes on the screen
   mapGround : vec3<f32>,
 }
@@ -67,6 +87,20 @@ const DEM_BORDERED = 258;
 const MAP_LIGHT = vec3<f32>(-.5, .7071, -.5);
 // how much the hills darken and lighten the map style
 const MAP_RELIEF = .6;
+
+// getSkyLight of skyAtmosphere.wgsl, of the neutral sky
+fn getNeutralSkyLight(n : vec3<f32>) -> vec3<f32> {
+  var c = uniforms.neutralSH0 * .282095;
+  c += uniforms.neutralSH1 * (.488603 * n.y);
+  c += uniforms.neutralSH2 * (.488603 * n.z);
+  c += uniforms.neutralSH3 * (.488603 * n.x);
+  c += uniforms.neutralSH4 * (1.092548 * n.x * n.y);
+  c += uniforms.neutralSH5 * (1.092548 * n.y * n.z);
+  c += uniforms.neutralSH6 * (.315392 * (3. * n.z * n.z - 1.));
+  c += uniforms.neutralSH7 * (1.092548 * n.x * n.z);
+  c += uniforms.neutralSH8 * (.546274 * (n.x * n.x - n.y * n.y));
+  return max(c, vec3(0.));
+}
 
 @vertex
 fn vs_main(input : VertexInput) -> VertexOutput {
@@ -125,7 +159,12 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
 
   let l = uniforms.lightDirection;
   let c = albedo * (uniforms.sunLight * max(dot(n, l), 0.) + getSkyLight(n) * uniforms.skyLight);
-  let lit = toDisplay(c, uniforms.exposure, uniforms.contrast, uniforms.toneMap > .5);
+  var lit = toDisplay(c, uniforms.exposure * uniforms.boost, uniforms.contrast, uniforms.toneMap > .5);
+  if (uniforms.neutral > 0.) {
+    let ln = uniforms.neutralLightDirection;
+    let cn = albedo * (uniforms.neutralSunLight * max(dot(n, ln), 0.) + getNeutralSkyLight(n) * uniforms.neutralSkyLight);
+    lit = mix(lit, toDisplay(cn, uniforms.neutralExposure, uniforms.contrast, uniforms.toneMap > .5), uniforms.neutral);
+  }
   // the map style: its colors (the land where there was no vector tile), the hills shaded as flat is 1
   let mapColor = map.rgb + uniforms.mapGround * (1. - sum.a);
   let shade = mix(1., max(dot(n, MAP_LIGHT), 0.) / MAP_LIGHT.y, MAP_RELIEF);

@@ -19,6 +19,7 @@ import { EARTH_CIRCUMFERENCE_M, globeRadius, latLngToUnit, type GlobeFrame, type
 import FarMapWorkers from './FarMapWorkers';
 import { DEM_BORDERED, DEM_SIZE, GROUND_LAYER, ROOF_LAYER } from './farMapWorker';
 import { WORLD_LAYER_KEYS } from '../map/worldGeometryCore';
+import { computeSky } from '../rendering/sky/atmosphere';
 import albedoShader from './farTileAlbedo.wgsl?raw';
 import borderShader from './farTileBorder.wgsl?raw';
 import shadeShader from './farTileShade.wgsl?raw';
@@ -93,6 +94,33 @@ const MAP_STATE_BORDER = '#b8a5be';
 function hexColor(hex: string): Vector3 {
   const v = parseInt(hex.slice(1), 16);
   return new Vector3((v >> 16 & 255) / 255, (v >> 8 & 255) / 255, (v & 255) / 255);
+}
+
+/*
+The light of the tiles: of the time of day near the 3D map (where they have to match it), from NEUTRAL_FROM out to
+NEUTRAL_TO a neutral one (lightLevels): a high sun from the north west (the way the map style shades the hills) in the
+sky of noon, the time of day no longer showing. In between, from BOOST_FROM out to BOOST_TO, the light of the time of
+day is brighter, up to BOOST_MAX times the exposure: past the band the fog of the 3D map that lightens it is gone.
+ */
+const NEUTRAL_FROM = 15;
+const NEUTRAL_TO = 11;
+const BOOST_FROM = 15;
+const BOOST_TO = 13;
+const BOOST_MAX = 1.6;
+// the neutral light: its sun's elevation (radians) and its sky (timeOfDaySettings of noon)
+const NEUTRAL_SUN_ELEVATION = 1;
+const NEUTRAL_SKY = { haze: 2.2, sunIntensity: 1, skyBrightness: 15 };
+const NEUTRAL_EXPOSURE = 1.6;
+const NEUTRAL_SKY_LIGHT = 1.8;
+
+function smoothRamp(from: number, to: number, level: number): number {
+  const t = Math.min(Math.max((from - level) / (from - to), 0), 1);
+  return t * t * (3 - 2 * t);
+}
+
+/** The part of the neutral light and the boost of the exposure of a tile of the level, see NEUTRAL_FROM. */
+function lightLevels(level: number): { neutral: number; boost: number } {
+  return { neutral: smoothRamp(NEUTRAL_FROM, NEUTRAL_TO, level), boost: 1 + (BOOST_MAX - 1) * smoothRamp(BOOST_FROM, BOOST_TO, level) };
 }
 
 /** The part of the map style in a tile of the level (fractional: the zoom of the view), 0 to 1. */
@@ -274,6 +302,17 @@ export default class FarMap {
     this.shadeMaterial.setTexture('mapTexture', this.albedoTarget.getView(1));
     this.shadeMaterial.setFloat('groundIndex', palette.ground);
     this.shadeMaterial.setVector3('mapGround', hexColor(MAP_GROUND));
+    // the neutral light, from the north west
+    const e = NEUTRAL_SUN_ELEVATION, h = Math.cos(e) * Math.SQRT1_2;
+    const neutralSky = computeSky(-h, Math.sin(e), -h, NEUTRAL_SKY);
+    this.shadeMaterial.setVector3('neutralLightDirection', new Vector3(-h, Math.sin(e), -h));
+    this.shadeMaterial.setVector3('neutralSunLight', new Vector3(...neutralSky.sunLight));
+    for (let k = 0; k < 9; k++) {
+      const s = neutralSky.sh;
+      this.shadeMaterial.setVector3('neutralSH' + k, new Vector3(s[k * 3], s[k * 3 + 1], s[k * 3 + 2]));
+    }
+    this.shadeMaterial.setFloat('neutralExposure', NEUTRAL_EXPOSURE);
+    this.shadeMaterial.setFloat('neutralSkyLight', NEUTRAL_SKY_LIGHT);
     sky.bind(this.shadeMaterial);
 
     this.compositeMaterial = new VertexFragmentShader(renderer, 'farMapComposite', compositeShader, { includes: [toneMap, skyAtmosphere] });
@@ -656,6 +695,9 @@ export default class FarMap {
     m.setFloat('demScale', demScale);
     m.setFloat('relief', 1 + Math.max(RELIEF_LEVEL - z, 0) * RELIEF_PER_LEVEL);
     m.setFloat('mapStyle', mapStyleWeight(z));
+    const light = lightLevels(z);
+    m.setFloat('neutral', light.neutral);
+    m.setFloat('boost', light.boost);
     m.setFloat('demPixelMeters', EARTH_CIRCUMFERENCE_M / (DEM_SIZE * Math.pow(2, z - shift)));
     m.setFloat('mercatorY', y / Math.pow(2, z));
     m.setFloat('mercatorYStep', 1 / (TILE_TEXELS * Math.pow(2, z)));
