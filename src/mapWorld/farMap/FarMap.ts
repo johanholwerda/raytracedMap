@@ -16,8 +16,10 @@ import type MapProjection from '../map/MapProjection';
 import type OpenFreeMapTileService from '../map/OpenFreeMapTileService';
 import { mercatorScale, worldToMercator } from './farMapCoords';
 import FarMapWorkers from './FarMapWorkers';
-import { DEM_BORDERED, DEM_SIZE, ROOF_LAYER } from './farMapWorker';
+import { DEM_BORDERED, DEM_SIZE, GROUND_LAYER, ROOF_LAYER } from './farMapWorker';
+import { WORLD_LAYER_KEYS } from '../map/worldGeometryCore';
 import albedoShader from './farTileAlbedo.wgsl?raw';
+import borderShader from './farTileBorder.wgsl?raw';
 import shadeShader from './farTileShade.wgsl?raw';
 import compositeShader from './farMapComposite.wgsl?raw';
 
@@ -60,6 +62,34 @@ const RELIEF_PER_LEVEL = .5;
 // the cell of a grid without a tile, see farMapComposite.wgsl
 const NO_TILE = 0xffffffff;
 
+/*
+The map style: zoomed out far the tiles turn from the colors of the 3D map (hard to tell a city from the fields from
+far above) into those of a map, with the borders of the countries and states and the cities in the colors of their
+built-up areas (FarMapLabels names them). By the level of the tile: the 3D map's colors from MAP_STYLE_FROM in, the map
+style from MAP_STYLE_TO out, between them mixed (and the 2 levels the composite mixes make it gradual).
+ */
+const MAP_STYLE_FROM = 11;
+const MAP_STYLE_TO = 8;
+// the colors of the layers in the map style (#rrggbb, as they go on the screen), the land without a layer, the borders
+const MAP_COLORS: Record<string, string> = {
+  urban: '#d9c3a8', farmland: '#eceed3', sand: '#f1e4c0', green: '#cde4b1', forest: '#b2cf9b', glacier: '#e9f2f5',
+  water: '#9fc5de', waterways: '#9fc5de', roads: '#fbfaf7', railways: '#cfcac4', paths: '#fbfaf7', roof: '#d2c0aa',
+};
+const MAP_GROUND = '#efebe2';
+const MAP_COUNTRY_BORDER = '#8a6c94';
+const MAP_STATE_BORDER = '#b8a5be';
+
+function hexColor(hex: string): Vector3 {
+  const v = parseInt(hex.slice(1), 16);
+  return new Vector3((v >> 16 & 255) / 255, (v >> 8 & 255) / 255, (v & 255) / 255);
+}
+
+/** The part of the map style in a tile of the level (fractional: the zoom of the view), 0 to 1. */
+export function mapStyleWeight(level: number): number {
+  const t = Math.min(Math.max((MAP_STYLE_FROM - level) / (MAP_STYLE_FROM - MAP_STYLE_TO), 0), 1);
+  return t * t * (3 - 2 * t);
+}
+
 /** The shading the tiles are baked with: what the deferred shading of the 3D map has (see MapRenderer.farShading). */
 export type FarMapShading = {
   lightDirection: Vector3;
@@ -85,7 +115,7 @@ export type FarMapPalette = { buffer: GPUBuffer; layers: number[]; ground: numbe
 /** A tile of the pyramid in the atlas. version: the bakeVersion it was baked with. */
 type Entry = { slot: number; version: number; used: number };
 /** A vector tile: its mesh, or empty (the server has none: an ancestor's is drawn instead). */
-type VectorSource = { state: 'loading' | 'ready' | 'empty' | 'failed'; mesh: Mesh | null; used: number; failedAt: number };
+type VectorSource = { state: 'loading' | 'ready' | 'empty' | 'failed'; mesh: Mesh | null; borders: Mesh | null; used: number; failedAt: number };
 /** An elevation tile: its heights (null: none there, flat). */
 type DemSource = { state: 'loading' | 'ready' | 'failed'; texture: Texture2D | null; used: number; failedAt: number };
 /** A level drawn this frame: its tiles from the corner (x0, y0), w x h, the pivot in tile units from that corner. */
@@ -128,6 +158,9 @@ export default class FarMap {
   private readonly albedoTarget: RenderTexture;
   private readonly shadeTarget: RenderTexture;
   private readonly albedoMaterial: VertexFragmentShader;
+  private readonly borderMaterial: VertexFragmentShader;
+  // per layer of the vertices its color in the map style
+  private readonly mapColors: GPUBuffer;
   private readonly shadeMaterial: VertexFragmentShader;
   private readonly compositeMaterial: VertexFragmentShader;
   // per layer of the vertices (WORLD_LAYERS, then the roofs): its palette index, water, on. For the levels with
@@ -151,6 +184,8 @@ export default class FarMap {
   private frame = 0;
   private grids: LevelGrid[] = [];
   private levelBlend = 0;
+  /** The level the view is at, fractional: the coarser of the 2 levels drawn plus the part of the finer one. */
+  public zoom = 0;
   /** The tiles baked in the last update. */
   public baked = 0;
   /** The edges of the tiles drawn, see farMapComposite.wgsl. */
@@ -162,12 +197,12 @@ export default class FarMap {
     sky: MapSky, private palette: FarMapPalette) {
     this.atlas = new RenderTexture(renderer, ATLAS_WIDTH, ATLAS_HEIGHT, { formats: ['rgba8unorm'], depth: false });
     for (let i = this.slotCount - 1; i >= 0; i--) this.freeSlots.push(i);
-    this.albedoTarget = new RenderTexture(renderer, TILE_TEXELS * 2, TILE_TEXELS * 2, { formats: ['rgba8unorm', 'r8unorm'], depth: false });
+    this.albedoTarget = new RenderTexture(renderer, TILE_TEXELS * 2, TILE_TEXELS * 2, { formats: ['rgba8unorm', 'rgba8unorm'], depth: false });
     this.shadeTarget = new RenderTexture(renderer, TILE_TEXELS, TILE_TEXELS, { formats: ['rgba8unorm'], depth: false });
     this.flatDem = new Texture2D(renderer, 1, 1, { format: 'r32float' });
     this.flatDem.setData(new Float32Array(1), 1, 1);
 
-    const layerCount = ROOF_LAYER + 1;
+    const layerCount = GROUND_LAYER + 1;
     this.layerInfoNear = renderer.createBuffer(layerCount * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, false, 'farLayerInfoNear');
     this.layerInfoFar = renderer.createBuffer(layerCount * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, false, 'farLayerInfoFar');
     this.cellBuffer = renderer.createBuffer(this.cells.byteLength, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, false, 'farCells');
@@ -177,14 +212,32 @@ export default class FarMap {
     this.albedoMaterial.depthWriteEnabled = false;
     this.albedoMaterial.depthCompare = 'always';
     this.albedoMaterial.setBuffer('materialPalette', palette.buffer);
+    const mapColors = new Float32Array(layerCount * 4);
+    WORLD_LAYER_KEYS.forEach((key, i) => mapColors.set([...hexColor(MAP_COLORS[key]).array, 1], i * 4));
+    mapColors.set([...hexColor(MAP_COLORS.roof).array, 1], ROOF_LAYER * 4);
+    mapColors.set([...hexColor(MAP_GROUND).array, 1], GROUND_LAYER * 4);
+    this.mapColors = renderer.createBuffer(mapColors.byteLength, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, false, 'farMapColors');
+    renderer.writeBuffer(this.mapColors, mapColors);
+    this.albedoMaterial.setBuffer('mapColors', this.mapColors);
+
+    // only the rgb of the map style
+    this.borderMaterial = new VertexFragmentShader(renderer, 'farTileBorder', borderShader);
+    this.borderMaterial.cullMode = 'none';
+    this.borderMaterial.depthWriteEnabled = false;
+    this.borderMaterial.depthCompare = 'always';
+    this.borderMaterial.setTargetWriteMask(0, 0);
+    this.borderMaterial.setTargetWriteMask(1, GPUColorWrite.RED | GPUColorWrite.GREEN | GPUColorWrite.BLUE);
+    this.borderMaterial.setVector3('countryColor', hexColor(MAP_COUNTRY_BORDER));
+    this.borderMaterial.setVector3('stateColor', hexColor(MAP_STATE_BORDER));
 
     this.shadeMaterial = new VertexFragmentShader(renderer, 'farTileShade', shadeShader, { includes: [toneMap, skyAtmosphere] });
     this.shadeMaterial.depthWriteEnabled = false;
     this.shadeMaterial.depthCompare = 'always';
     this.shadeMaterial.setBuffer('materialPalette', palette.buffer);
     this.shadeMaterial.setTexture('albedoTexture', this.albedoTarget.getView(0));
-    this.shadeMaterial.setTexture('waterTexture', this.albedoTarget.getView(1));
+    this.shadeMaterial.setTexture('mapTexture', this.albedoTarget.getView(1));
     this.shadeMaterial.setFloat('groundIndex', palette.ground);
+    this.shadeMaterial.setVector3('mapGround', hexColor(MAP_GROUND));
     sky.bind(this.shadeMaterial);
 
     this.compositeMaterial = new VertexFragmentShader(renderer, 'farMapComposite', compositeShader, { includes: [toneMap, skyAtmosphere] });
@@ -226,12 +279,13 @@ export default class FarMap {
     // the layers: near the levels with buildings (roofs), far the ones below them (urban areas always)
     const p = this.palette;
     const info = (urban: boolean) => {
-      const data = new Uint32Array(ROOF_LAYER + 1);
+      const data = new Uint32Array(GROUND_LAYER + 1);
       p.layers.forEach((index, i) => {
         const on = shading.layers[i] || (urban && i === 0);
         data[i] = index | (p.water.includes(i) ? 1 << 16 : 0) | (on ? 1 << 17 : 0);
       });
       data[ROOF_LAYER] = p.roof | (1 << 17);
+      data[GROUND_LAYER] = p.ground | (1 << 17);
       return data;
     };
     this.renderer.writeBuffer(this.layerInfoNear, info(false));
@@ -263,6 +317,7 @@ export default class FarMap {
       const z = Math.min(Math.max(zoom, 0), LEVEL_MAX);
       const l0 = Math.min(Math.floor(z), LEVEL_MAX - 1);
       this.levelBlend = Math.min(z - l0, 1);
+      this.zoom = l0 + this.levelBlend;
       grids = [l0, l0 + 1].map((level) => {
         const scale = Math.pow(2, level) / worldUnitsPerTileAt0;
         const px = pivotX * Math.pow(2, level), py = pivotY * Math.pow(2, level);
@@ -393,7 +448,7 @@ export default class FarMap {
   private requestVector(z: number, x: number, y: number): void {
     if (this.workers.inFlight >= IN_FLIGHT_MAX) return;
     const k = key(z, x, y);
-    const source: VectorSource = { state: 'loading', mesh: null, used: this.frame, failedAt: 0 };
+    const source: VectorSource = { state: 'loading', mesh: null, borders: null, used: this.frame, failedAt: 0 };
     this.vectors.set(k, source);
     const url = this.tileService.tileUrl({ z, x, y });
     void this.workers.run({ type: 'vector', url, z, x, y, buildings: z >= BUILDINGS_ZOOM_MIN }).then((reply) => {
@@ -407,10 +462,14 @@ export default class FarMap {
         source.state = reply.empty ? 'empty' : 'ready';
         return;
       }
-      const mesh = new Mesh(this.renderer);
-      mesh.setAttribute('position', 3, reply.vertices);
-      mesh.setIndices(reply.indices, 'uint32');
-      source.mesh = mesh;
+      const mesh = (vertices: Float32Array, indices: Uint32Array) => {
+        const m = new Mesh(this.renderer);
+        m.setAttribute('position', 3, vertices);
+        m.setIndices(indices, 'uint32');
+        return m;
+      };
+      source.mesh = mesh(reply.vertices, reply.indices);
+      if (reply.borderIndices.length) source.borders = mesh(reply.borderVertices, reply.borderIndices);
       source.state = 'ready';
     });
   }
@@ -466,6 +525,10 @@ export default class FarMap {
       this.albedoMaterial.setVector4('transform', this.transform);
       this.albedoMaterial.setBuffer('layerInfo', z >= BUILDINGS_ZOOM_MIN ? this.layerInfoNear : this.layerInfoFar);
       renderer.draw(source.mesh, this.albedoMaterial);
+      if (source.borders && mapStyleWeight(z) > 0) {
+        this.borderMaterial.setVector4('transform', this.transform);
+        renderer.draw(source.borders, this.borderMaterial);
+      }
     }
 
     // the light
@@ -480,6 +543,7 @@ export default class FarMap {
     m.setVector2('demOffset', this.demOffset.setValues((x & mask) * DEM_SIZE * demScale, (y & mask) * DEM_SIZE * demScale));
     m.setFloat('demScale', demScale);
     m.setFloat('relief', 1 + Math.max(RELIEF_LEVEL - z, 0) * RELIEF_PER_LEVEL);
+    m.setFloat('mapStyle', mapStyleWeight(z));
     m.setFloat('demPixelMeters', EARTH_CIRCUMFERENCE_M / (DEM_SIZE * Math.pow(2, z - shift)));
     m.setFloat('mercatorY', y / Math.pow(2, z));
     m.setFloat('mercatorYStep', 1 / (TILE_TEXELS * Math.pow(2, z)));
@@ -523,7 +587,10 @@ export default class FarMap {
         map.delete(done[i][0]);
       }
     };
-    evict(this.vectors, VECTOR_CACHE_MAX, (s) => s.mesh && this.renderer.destroyAfterSubmit({ destroy: () => s.mesh!.destruct() }));
+    evict(this.vectors, VECTOR_CACHE_MAX, (s) => {
+      if (s.mesh) this.renderer.destroyAfterSubmit({ destroy: () => s.mesh!.destruct() });
+      if (s.borders) this.renderer.destroyAfterSubmit({ destroy: () => s.borders!.destruct() });
+    });
     evict(this.dems, DEM_CACHE_MAX, (s) => s.texture && this.renderer.destroyAfterSubmit({ destroy: () => s.texture!.destruct() }));
   }
 
@@ -595,7 +662,10 @@ export default class FarMap {
 
   public destruct(): void {
     this.workers.destroy();
-    for (const s of this.vectors.values()) s.mesh?.destruct();
+    for (const s of this.vectors.values()) {
+      s.mesh?.destruct();
+      s.borders?.destruct();
+    }
     for (const s of this.dems.values()) s.texture?.destruct();
     this.atlas.destruct();
     this.albedoTarget.destruct();
@@ -605,6 +675,8 @@ export default class FarMap {
     this.layerInfoFar.destroy();
     this.cellBuffer.destroy();
     this.albedoMaterial.destruct();
+    this.borderMaterial.destruct();
+    this.mapColors.destroy();
     this.shadeMaterial.destruct();
     this.compositeMaterial.destruct();
   }

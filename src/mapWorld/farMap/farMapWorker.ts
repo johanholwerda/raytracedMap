@@ -10,15 +10,26 @@ The far map's worker (see FarMap): what a tile of the far map is baked from, off
 several jobs at once (the fetches are what they wait for).
 
 - vector: an OpenMapTiles tile (OpenFreeMap) as flat triangles in tile units (0 to 1, y down), x, y and the layer per
-  vertex, the layers bottom first: WORLD_LAYER_KEYS, then the roofs of the buildings (ROOF_LAYER). The same classes as
-  the 3D map (classifyFill, classifyLine of worldGeometryCore.ts), the lines as ribbons of their width in meters. Not
-  draped on the ground: from above the heights don't matter.
+  vertex, the layers bottom first: a quad over the tile (GROUND_LAYER), WORLD_LAYER_KEYS, then the roofs of the
+  buildings (ROOF_LAYER). The same classes as the 3D map (classifyFill, classifyLine of worldGeometryCore.ts), the lines
+  as ribbons of their width in meters. Not draped on the ground: from above the heights don't matter. And apart from
+  those the borders of the countries and the states (not the ones at sea), for the map style only: ribbons
+  BORDER_TEXELS wide at the level of the tile, the layer BORDER_COUNTRY or BORDER_STATE.
 - dem: a terrarium elevation tile (the same source as ElevationService) as heights in m, with a border of 1 pixel from
   its neighbours, for the normals at its edges.
  */
 
 /** The layer of the roofs: after the ground layers. */
 export const ROOF_LAYER = WORLD_LAYER_KEYS.length;
+/** The quad under the layers: the ground without one. */
+export const GROUND_LAYER = ROOF_LAYER + 1;
+/** The layers of the borders, in their own mesh. */
+export const BORDER_COUNTRY = 0;
+export const BORDER_STATE = 1;
+// the width of a border in texels of the tile (TILE_TEXELS across), by its layer, and the zoom the states start at
+const BORDER_TEXELS = [2.4, 1.3];
+const STATE_BORDER_ZOOM_MIN = 4;
+const TILE_TEXELS = 256;
 /** The pixels of an elevation tile across. */
 export const DEM_SIZE = 256;
 /** The heights of a dem job across: the tile and a pixel of its neighbours on each side. */
@@ -34,11 +45,12 @@ export type FarWorkerRequest =
   | { type: 'dem'; id: number; z: number; x: number; y: number };
 
 /**
- * vector: vertices x, y, layer (floats), triangles in layer order. empty: the server has no tile there.
+ * vector: vertices x, y, layer (floats), triangles in layer order; the borders the same. empty: the server has no tile
+ * there.
  * dem: DEM_BORDERED^2 heights (m, row 0 the north border), null where there is no elevation tile (the sea).
  */
 export type FarWorkerReply =
-  | { id: number; type: 'vector'; vertices: Float32Array; indices: Uint32Array; empty: boolean }
+  | { id: number; type: 'vector'; vertices: Float32Array; indices: Uint32Array; borderVertices: Float32Array; borderIndices: Uint32Array; empty: boolean }
   | { id: number; type: 'dem'; heights: Float32Array | null }
   | { id: number; type: 'error'; error: string };
 
@@ -81,10 +93,38 @@ const features = new TileFeatures();
 features.projector = unitProjector;
 const triangles = new Triangles();
 
-function buildVector(bytes: Uint8Array, z: number, y: number, buildings: boolean): { vertices: Float32Array; indices: Uint32Array } {
+/** The meshes of LayerMesh (in the order of the array, the index the layer) as vertices x, y, layer and triangles. */
+function pack(layers: LayerMesh[], order: number[]): { vertices: Float32Array; indices: Uint32Array } {
+  let vertexCount = 0, indexCount = 0;
+  for (const l of layers) {
+    vertexCount += l.points.length / 2;
+    indexCount += l.indices.length;
+  }
+  const vertices = new Float32Array(vertexCount * 3);
+  const indices = new Uint32Array(indexCount);
+  let v = 0, o = 0;
+  for (const layer of order) {
+    const l = layers[layer];
+    const first = v;
+    for (let k = 0; k < l.points.length; k += 2) {
+      vertices[v * 3] = l.points[k];
+      vertices[v * 3 + 1] = l.points[k + 1];
+      vertices[v * 3 + 2] = layer;
+      v++;
+    }
+    for (const index of l.indices) indices[o++] = first + index;
+  }
+  return { vertices, indices };
+}
+
+function buildVector(bytes: Uint8Array, z: number, y: number, buildings: boolean):
+  { vertices: Float32Array; indices: Uint32Array; borderVertices: Float32Array; borderIndices: Uint32Array } {
   const vt = new VectorTile(new PbfReader(bytes));
   const layers: LayerMesh[] = [];
-  for (let i = 0; i <= ROOF_LAYER; i++) layers.push(new LayerMesh());
+  for (let i = 0; i <= GROUND_LAYER; i++) layers.push(new LayerMesh());
+  const ground = layers[GROUND_LAYER];
+  ground.points.push(0, 0, 1, 0, 1, 1, 0, 1);
+  ground.indices.push(0, 1, 2, 0, 2, 3);
   const layerIndex = new Map(WORLD_LAYER_KEYS.map((key, i) => [key, i]));
   const rings = features.rings;
 
@@ -154,41 +194,56 @@ function buildVector(bytes: Uint8Array, z: number, y: number, buildings: boolean
     }
   }
 
-  let vertexCount = 0, indexCount = 0;
-  for (const l of layers) {
-    vertexCount += l.points.length / 2;
-    indexCount += l.indices.length;
-  }
-  const vertices = new Float32Array(vertexCount * 3);
-  const indices = new Uint32Array(indexCount);
-  let v = 0, o = 0;
-  layers.forEach((l, layer) => {
-    const first = v;
-    for (let k = 0; k < l.points.length; k += 2) {
-      vertices[v * 3] = l.points[k];
-      vertices[v * 3 + 1] = l.points[k + 1];
-      vertices[v * 3 + 2] = layer;
-      v++;
+  // the borders: states under the countries
+  const borders = [new LayerMesh(), new LayerMesh()];
+  const boundary = vt.layers.boundary;
+  if (boundary) {
+    const extent = boundary.extent || 4096;
+    for (let i = 0; i < boundary.length; i++) {
+      const f = boundary.feature(i);
+      if (f.type !== 2) continue;
+      const p = f.properties as Props;
+      if (Number(p.maritime) === 1) continue;
+      const level = Number(p.admin_level);
+      const layer = level === 2 ? BORDER_COUNTRY : level === 4 && z >= STATE_BORDER_ZOOM_MIN ? BORDER_STATE : -1;
+      if (layer < 0) continue;
+      const halfW = BORDER_TEXELS[layer] * .5 / TILE_TEXELS;
+      readRings(f, rings);
+      for (let r = 0; r < rings.ringCount; r++) {
+        if (rings.ringLength(r) < 2) continue;
+        // not clipped to the tile: a ribbon cut at the edge of the tile would end short of the next tile's
+        const s = rings.ringStart(r), n = rings.ringLength(r);
+        const line = new Float64Array(n * 2);
+        for (let k = 0; k < n * 2; k++) line[k] = rings.points[s * 2 + k] / extent;
+        addRibbon(borders[layer], line, n, halfW);
+      }
     }
-    for (const index of l.indices) indices[o++] = first + index;
-  });
-  return { vertices, indices };
+  }
+
+  const order = [GROUND_LAYER];
+  for (let i = 0; i <= ROOF_LAYER; i++) order.push(i);
+  const packed = pack(layers, order);
+  const border = pack(borders, [BORDER_STATE, BORDER_COUNTRY]);
+  return { ...packed, borderVertices: border.vertices, borderIndices: border.indices };
 }
 
 async function vectorJob(job: Extract<FarWorkerRequest, { type: 'vector' }>): Promise<void> {
   const response = await fetch(job.url);
+  const empty = () => ctx.postMessage({ id: job.id, type: 'vector', vertices: new Float32Array(0), indices: new Uint32Array(0),
+    borderVertices: new Float32Array(0), borderIndices: new Uint32Array(0), empty: true });
   if (response.status === 404 || response.status === 204) {
-    ctx.postMessage({ id: job.id, type: 'vector', vertices: new Float32Array(0), indices: new Uint32Array(0), empty: true });
+    empty();
     return;
   }
   if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
   const bytes = new Uint8Array(await response.arrayBuffer());
   if (bytes.length === 0) {
-    ctx.postMessage({ id: job.id, type: 'vector', vertices: new Float32Array(0), indices: new Uint32Array(0), empty: true });
+    empty();
     return;
   }
-  const { vertices, indices } = buildVector(bytes, job.z, job.y, job.buildings);
-  ctx.postMessage({ id: job.id, type: 'vector', vertices, indices, empty: false }, [vertices.buffer, indices.buffer]);
+  const { vertices, indices, borderVertices, borderIndices } = buildVector(bytes, job.z, job.y, job.buildings);
+  ctx.postMessage({ id: job.id, type: 'vector', vertices, indices, borderVertices, borderIndices, empty: false },
+    [vertices.buffer, indices.buffer, borderVertices.buffer, borderIndices.buffer]);
 }
 
 // --- elevation -----------------------------------------------------------------
