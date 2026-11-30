@@ -6,12 +6,12 @@ import Vector2 from 'webGPU-framework/renderer/math/Vector2';
 import Vector3 from 'webGPU-framework/renderer/math/Vector3';
 import cameraRay from '../shaders/cameraRay.wgsl?raw';
 import MapGBuffer from '../deferred/MapGBuffer';
-import shader from './skyVisibilityHalfRes.wgsl?raw';
+import shader from './lightmapResolveHalfRes.wgsl?raw';
 
 /**
- * The sky visibility lightmap at half resolution (skyVisibilityHalfRes.wgsl): the lookup of getLightmapLighting for 1
+ * The sky visibility lightmap at half resolution (lightmapResolveHalfRes.wgsl): the lookup of getLightmapLighting for 1
  * pixel per 2 x 2 block of the gBuffer, into an rg32uint target of the visibility and a key of the surface point. With
- * the sun in the lightmap (SkyVisibilityLightmap.setSun) the sun visibility too, in the same lookup. The
+ * the sun in the lightmap (VirtualLightmap.setSun) the sun visibility too, in the same lookup. The
  * deferred shading blends the samples around a pixel that are on its surface point (getHalfResLighting in
  * deferredShading.wgsl). A lightmap texel covers several pixels (about 3 at texelsPerPixel .3), so the samples are
  * closer together than the texels.
@@ -20,7 +20,7 @@ import shader from './skyVisibilityHalfRes.wgsl?raw';
  * bilinear: the naive alternative, without the surface test. The visibility alone into an r16float target (filtered),
  * which the shading samples bilinearly across the surfaces (HALF_RES_BILINEAR in both shaders).
  */
-export default class SkyVisibilityHalfRes {
+export default class LightmapResolveHalfRes {
   private renderer: Renderer;
   public readonly material: VertexFragmentShader;
   public readonly target: RenderTexture;
@@ -28,11 +28,11 @@ export default class SkyVisibilityHalfRes {
   public readonly bilinearMaterial: VertexFragmentShader;
   public readonly filteredTarget: RenderTexture;
   private readonly sampler: GPUSampler;
-  //the bilinear upsample instead of the surface test, set by SkyVisibilityLightmap (LightmapResolution.HalfBilinear)
+  //the bilinear upsample instead of the surface test, set by VirtualLightmap (LightmapResolution.HalfBilinear)
   public bilinear = false;
   private frame = 0;
   private readonly depthParams = new Vector2();
-  //toward the sun, while the lightmap has it (the LIGHTMAP_SUN constant of the materials): see SkyVisibilityLightmap.setSun
+  //toward the sun, while the lightmap has it (the LIGHTMAP_SUN constant of the materials): see VirtualLightmap.setSun
   public readonly sunDirection = new Vector3(0, 1, 0);
 
   constructor(renderer: Renderer, includes: string[]) {
@@ -48,12 +48,12 @@ export default class SkyVisibilityHalfRes {
       m.setConstant('LEVEL2_PRIOR', false);
       return m;
     };
-    this.material = create('skyVisibilityHalfRes', false);
-    this.bilinearMaterial = create('skyVisibilityHalfResBilinear', true);
+    this.material = create('lightmapResolveHalfRes', false);
+    this.bilinearMaterial = create('lightmapResolveHalfResBilinear', true);
     this.target = new RenderTexture(renderer, 1, 1, { formats: ['rg32uint'], sampleCount: 1, sizeMultiplier: .5 });
     // the sky and the sun visibility
     this.filteredTarget = new RenderTexture(renderer, 1, 1, { formats: ['rg16float'], sampleCount: 1, sizeMultiplier: .5 });
-    this.sampler = renderer.device.createSampler({ magFilter: 'linear', minFilter: 'linear', label: 'skyVisibilityHalfRes' });
+    this.sampler = renderer.device.createSampler({ magFilter: 'linear', minFilter: 'linear', label: 'lightmapResolveHalfRes' });
   }
 
   //the materials of the pass, both read the lightmap
@@ -61,7 +61,7 @@ export default class SkyVisibilityHalfRes {
     return [this.material, this.bilinearMaterial];
   }
 
-  /** The nearest texel instead of the 4 around the point (NEAREST_TEXEL in skyVisibilityResolve.wgsl), set by SkyVisibilityLightmap (halfResNearest). */
+  /** The nearest texel instead of the 4 around the point (NEAREST_TEXEL in skyVisibilityResolve.wgsl), set by VirtualLightmap (halfResNearest). */
   public set nearest(nearest: boolean) {
     for (const m of this.materials) m.setConstant('NEAREST_TEXEL', nearest);
   }
@@ -71,7 +71,7 @@ export default class SkyVisibilityHalfRes {
     return this.target.views[0];
   }
 
-  /** The samples of the gBuffer of this frame. After SkyVisibilityLightmap.setResolveUniforms, which sets the lightmap's. */
+  /** The samples of the gBuffer of this frame. After VirtualLightmap.setResolveUniforms, which sets the lightmap's. */
   public draw(camera: Camera, gBuffer: MapGBuffer): void {
     const size = gBuffer.target.size;
     const target = this.bilinear ? this.filteredTarget : this.target;

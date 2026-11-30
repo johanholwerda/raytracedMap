@@ -4,7 +4,7 @@ import VertexFragmentShader from 'webGPU-framework/renderer/material/VertexFragm
 import Camera from 'webGPU-framework/renderer/camera/Camera';
 import Vector2 from 'webGPU-framework/renderer/math/Vector2';
 import cameraRay from '../shaders/cameraRay.wgsl?raw';
-import cityLightmapSurface from '../skyVisibilityLightmap/cityLightmapSurface.wgsl?raw';
+import cityLightmapSurface from '../virtualLightmap/cityLightmapSurface.wgsl?raw';
 import terrainSun from '../sun/terrainSun.wgsl?raw';
 import snow from '../shaders/snow.wgsl?raw';
 import type { SnowParams } from '../../map/snowLine';

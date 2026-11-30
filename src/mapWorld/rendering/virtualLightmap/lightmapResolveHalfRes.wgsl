@@ -1,4 +1,4 @@
-// The sky visibility lightmap at half resolution, see SkyVisibilityHalfRes.ts: 1 sample per 2 x 2 pixels of the gBuffer,
+// The sky visibility lightmap at half resolution, see LightmapResolveHalfRes.ts: 1 sample per 2 x 2 pixels of the gBuffer,
 // at the top left pixel of the block. The lookup (getLightmapLighting: hash table probes and texel loads, for 1 to 3
 // levels) is the most expensive part of the deferred shading; the shading blends these samples instead
 // (getHalfResLighting in deferredShading.wgsl). With LIGHTMAP_SUN also the sun visibility of the texels (the shadows of
@@ -9,10 +9,10 @@
 // With HALF_RES_BILINEAR, rg16float, which the shading samples bilinearly (getHalfResLightingBilinear): the sky
 // visibility, that of an open sky (n.y * .5 + .5, as the shading's) while the texels have no paths yet, 1 on the sky,
 // and the sun visibility, 1 without paths (also where it faces away: it would darken the edges of the lit faces)
-// Needs the includes of the lightmap resolve (SkyVisibilityLightmap.resolveIncludes), its uniforms are set with the
-// deferred shading's (SkyVisibilityLightmap.setResolveUniforms)
+// Needs the includes of the lightmap resolve (VirtualLightmap.resolveIncludes), its uniforms are set with the
+// deferred shading's (VirtualLightmap.setResolveUniforms)
 
-// the texels hold the sun visibility too, see SkyVisibilityLightmap.setSun
+// the texels hold the sun visibility too, see VirtualLightmap.setSun
 override LIGHTMAP_SUN : bool = false;
 
 struct Uniforms {
@@ -24,7 +24,7 @@ struct Uniforms {
   resolution : vec2<f32>,
   // for the noise of stochasticLevel
   frame : f32,
-  // set with the other resolve materials, see SkyVisibilityLightmap.setResolveUniforms. Not all are used here
+  // set with the other resolve materials, see VirtualLightmap.setResolveUniforms. Not all are used here
   lightmapEnabled : u32,
   stochasticLevel : u32,
   pixelSize : f32,
@@ -49,7 +49,7 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> uniforms : Uniforms;
 @group(0) @binding(1) var<storage, read> tileBuffer : array<u32>;
-// the sky visibility lightmap: 1 word per texel, see SkyVisibilityLightmap
+// the sky visibility lightmap: 1 word per texel, see VirtualLightmap
 @group(0) @binding(2) var<storage, read> lightingBuffer : array<u32>;
 // the gBuffer: its 2 targets and its depth, see mapGBufferPacking.wgsl
 @group(0) @binding(3) var gBufferTexture : texture_2d<u32>;

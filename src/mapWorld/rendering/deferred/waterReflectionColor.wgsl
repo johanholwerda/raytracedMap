@@ -13,7 +13,7 @@
 // many times brighter than any face (a channel near 1 is at the end of the tone map), and at the part of it the
 // water takes it came out as a saturated color: far woods in the water were bright blue under an afternoon sky.
 // For the deferred shading (a ray per water pixel) and the reduced pass (waterReflectionHalfRes.wgsl, a ray per block).
-// Needs cityTraceDistance.wgsl, the lightmap resolve (SkyVisibilityLightmap.resolveIncludes, with its uniforms and
+// Needs cityTraceDistance.wgsl, the lightmap resolve (VirtualLightmap.resolveIncludes, with its uniforms and
 // bindings), skyAtmosphere.wgsl (with skyBuffer) and the uniforms distanceFog, skyLight, sunLight, lightDirection,
 // shadowStrength (see deferredShading.wgsl),
 // reflectionUnseen, reflectionBuildingAlbedo, reflectionTreeAlbedo (see getUnseenReflectionColor) and
@@ -87,7 +87,7 @@ fn getReflectionLightmap(s : CityHitSurface, p : vec3<f32>, n : vec3<f32>, sun :
 // the hit where it has texels there (REFLECTION_LIGHTMAP), else getUnseenReflectionColor: then only the face of the
 // hit is worked out, not where it is on the charts. Of 2 walls that coincide there (hit.tie) the one the lightmap has
 // the texels of: the one the screen shows. With the part of the hit the fog leaves in its a, see shadeReflectionHit.
-// sun: the texels of the lightmap hold the sun visibility too (see SkyVisibilityLightmap.setSun), else the sun is not
+// sun: the texels of the lightmap hold the sun visibility too (see VirtualLightmap.setSun), else the sun is not
 // shadowed
 fn getReflectionHitColor(ro : vec3<f32>, rd : vec3<f32>, hit : CityHit, sun : bool) -> vec4<f32> {
   var face = getCityHitFace(ro, rd, hit);

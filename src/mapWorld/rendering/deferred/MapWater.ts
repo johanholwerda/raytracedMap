@@ -224,7 +224,7 @@ export default class MapWater {
   /**
    * Before the shading: the passes of the reflections, and their params into the shading.
    * @param rotate the traced pixel of the blocks rotates, for the TAA to average (in a static view only)
-   * @param lightmapReadable the lightmap has its buffers (SkyVisibilityLightmap.readable): what the rays hit can be lit by it
+   * @param lightmapReadable the lightmap has its buffers (VirtualLightmap.readable): what the rays hit can be lit by it
    */
   public draw(frame: WaterFrame, camera: Camera, gBuffer: MapGBuffer, metersToNorm: number, rotate: boolean, lightmapReadable: boolean): void {
     const { reflections, reflectBuildings, rippling } = frame;

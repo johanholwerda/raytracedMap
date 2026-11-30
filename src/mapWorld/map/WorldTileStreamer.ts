@@ -45,7 +45,7 @@ export type WorldTileStreamerTargets = {
   camera: MapCamera;
   layers: LayerRuntime[];
   meshBounds: Map<Mesh, AABox>;
-  /** Gets the ray tracing data of the building tiles that come and go, see SkyVisibilityLightmap. */
+  /** Gets the ray tracing data of the building tiles that come and go, see VirtualLightmap. */
   cityScene?: CityScene;
   /** Gets the road center lines of the terrain tiles that come and go, see CarTraffic. */
   roads?: RoadTileSink;
@@ -1023,7 +1023,7 @@ export default class WorldTileStreamer {
       if (result.vertexCount > 0) {
         mesh = new Mesh(this.renderer);
         // The layout of the vertex buffer the worker interleaved (WorldBuildingResult.interleaved): the quantized
-        // position, and the lightmap chart per vertex, read by the materials that declare it (see SkyVisibilityLightmap)
+        // position, and the lightmap chart per vertex, read by the materials that declare it (see VirtualLightmap)
         mesh.setAttribute('position', 4, new Uint16Array(0));
         mesh.setAttribute('lightmap', 2, new Float32Array(0));
         const vertexBuffer = this.renderer.device.createBuffer({

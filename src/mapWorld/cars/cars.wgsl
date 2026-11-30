@@ -61,7 +61,7 @@ struct Uniforms {
   VSMBleedThreshold : f32,
   varianceMin : f32,
   shadowDebug : u32,
-  // the sky visibility lightmap, see SkyVisibilityLightmap.setResolveUniforms
+  // the sky visibility lightmap, see VirtualLightmap.setResolveUniforms
   lightmapEnabled : u32,
   stochasticLevel : u32,
   pixelSize : f32,

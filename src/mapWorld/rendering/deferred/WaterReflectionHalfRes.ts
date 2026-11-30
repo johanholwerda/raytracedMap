@@ -4,7 +4,7 @@ import VertexFragmentShader from 'webGPU-framework/renderer/material/VertexFragm
 import Camera from 'webGPU-framework/renderer/camera/Camera';
 import Vector2 from 'webGPU-framework/renderer/math/Vector2';
 import cameraRay from '../shaders/cameraRay.wgsl?raw';
-import skyVisibilityTrace from '../skyVisibilityLightmap/skyVisibilityTrace.wgsl?raw';
+import skyVisibilityTrace from '../virtualLightmap/skyVisibilityTrace.wgsl?raw';
 import cityTraceDistance from './cityTraceDistance.wgsl?raw';
 import CityScene from '../../city/CityScene';
 import WaterRippleTexture from './waterRipples/WaterRippleTexture';
@@ -12,7 +12,7 @@ import MapGBuffer from './MapGBuffer';
 import waterReflection from './waterReflection.wgsl?raw';
 import waterReflectionColor from './waterReflectionColor.wgsl?raw';
 import shader from './waterReflectionHalfRes.wgsl?raw';
-import SkyVisibilityLightmap from '../skyVisibilityLightmap/SkyVisibilityLightmap';
+import VirtualLightmap from '../virtualLightmap/VirtualLightmap';
 import toneMap from 'webGPU-framework/shaders/toneMap.wgsl?raw';
 import skyAtmosphere from '../sky/skyAtmosphere.wgsl?raw';
 
@@ -26,7 +26,7 @@ import skyAtmosphere from '../sky/skyAtmosphere.wgsl?raw';
  * RTX 3080). This pass takes .7 ms for half of them and .4 for a quarter: a ray costs about 1.4x as much here as in the
  * shading, whose other work overlaps with it.
  * The colors of what the rays hit, lit by the lightmap there (waterReflectionColor.wgsl), go into the samples too,
- * which the shading blends with the same weights. The material reads the lightmap: SkyVisibilityLightmap.addResolveMaterial.
+ * which the shading blends with the same weights. The material reads the lightmap: VirtualLightmap.addResolveMaterial.
  * The traced pixel of the blocks rotates per frame (rotate, with the TAA): its history averages them, which in a static
  * view is every pixel traced. Without it the sample is always the first pixel of the block.
  */
@@ -48,7 +48,7 @@ export default class WaterReflectionHalfRes {
   constructor(renderer: Renderer) {
     this.renderer = renderer;
     this.material = new VertexFragmentShader(renderer, 'waterReflectionHalfRes', shader, {
-      includes: [cameraRay, ...SkyVisibilityLightmap.resolveIncludes, toneMap, skyAtmosphere, waterReflection, waterReflectionColor, skyVisibilityTrace, cityTraceDistance],
+      includes: [cameraRay, ...VirtualLightmap.resolveIncludes, toneMap, skyAtmosphere, waterReflection, waterReflectionColor, skyVisibilityTrace, cityTraceDistance],
       defines: CityScene.traceDefines,
     });
     this.material.depthWriteEnabled = false;
@@ -129,7 +129,7 @@ export default class WaterReflectionHalfRes {
    * DeferredShading.setWaterReflections takes them. rotate: another pixel of the blocks every frame, for a TAA to average.
    * colors and lit: the colors of what the rays hit, lit by the lightmap (REFLECTION_COLORS and REFLECTION_LIGHTMAP,
    * see DeferredShading.setReflectionColors). After
-   * SkyVisibilityLightmap.setResolveUniforms, which sets the lightmap's.
+   * VirtualLightmap.setResolveUniforms, which sets the lightmap's.
    */
   public draw(camera: Camera, gBuffer: MapGBuffer, waterMaterials: number, rippleTile: number, rotate: boolean, colors: boolean, lit: boolean): void {
     const size = gBuffer.target.size;

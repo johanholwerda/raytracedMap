@@ -1,10 +1,10 @@
-//the update of the sky visibility lightmap: claim_main, select_main and trace_main, see SkyVisibilityLightmap.ts.
+//the update of the sky visibility lightmap: claim_main, select_main and trace_main, see VirtualLightmap.ts.
 //updateCityLightmap.wgsl with albedo 0: a ray that hits a surface adds nothing, so a texel holds the part of the sky its
 //point sees, cosine weighted (1 on an open roof, .5 on an open wall). The shading multiplies it by the sky color. So
 //there is no light that changes, no cached lighting at a ray hit, no sun ray, and 1 any hit ray per path at most.
 //LIGHTMAP_SUN: the texels hold the sun visibility too, in the second half of lightingBuffer (getSunTexelOffset): of the
 //sampleCount rays of a cell that traces, sunSampleCount go to points on the disc of the sun instead of the sky (see
-//trace_main). It depends on the sun, so the host clears that half when the sun moves (SkyVisibilityLightmap.setSun). The
+//trace_main). It depends on the sun, so the host clears that half when the sun moves (VirtualLightmap.setSun). The
 //claims go by the fewer paths of the 2
 //PACKED_TEXELS: a texel is 1 word of ray counts instead, with the sun in it too, see skyVisibilityTexel.wgsl and
 //addPackedBatch
@@ -13,7 +13,7 @@
 override WORK_GROUP_SIZE_X: u32;
 override WORK_GROUP_SIZE_Y: u32;
 override CELL_SIZE: u32;
-//TRACE_GROUP_SIZE, the threads of a workgroup of trace_main, is a define (SkyVisibilityLightmap.ts), not an override:
+//TRACE_GROUP_SIZE, the threads of a workgroup of trace_main, is a define (VirtualLightmap.ts), not an override:
 //WebKit of Safari 26 (iOS 26.6) can't make a pipeline of a module with a workgroup array sized by an override that its
 //entry point doesn't use (pathSums, sunSums in claim_main): without the value it "failed to evaluate override
 //expression", with it the library fails, see PipelineConstants.valuesFor
@@ -27,7 +27,7 @@ struct Uniforms {
 	viewProjection : mat4x4<f32>,
 	cameraPosition : vec3<f32>,
 	frame : u32,
-	//the world size of a reference pixel at distance 1 (1920 x 1080 pixel count, see SkyVisibilityLightmap.getPixelScale)
+	//the world size of a reference pixel at distance 1 (1920 x 1080 pixel count, see VirtualLightmap.getPixelScale)
 	pixelSize : f32,
 	//screen pixels per reference pixel along a side
 	pixelScale : f32,
@@ -706,7 +706,7 @@ fn setPackedTexelStale(index: u32, sky: bool, sun: bool) -> bool {
 }
 
 //PACKED_TEXELS: the sky rays (x) and the sun rays (y) a texel takes at most. accumulationMax (the host keeps it at most
-//PACKED_ACCUMULATION_MAX and a multiple of PACKED_SUN_SCALE, see SkyVisibilityLightmap.getAccumulationMax), so both fit
+//PACKED_ACCUMULATION_MAX and a multiple of PACKED_SUN_SCALE, see VirtualLightmap.getAccumulationMax), so both fit
 //their field
 fn getPackedCaps() -> vec2<u32> {
 	let skyCap = u32(uniforms.accumulationMax);
@@ -949,7 +949,7 @@ fn select_main(
 	if(won){
 		//over traceCellsMax in the previous frame: a random part of the winners is left out first, see updateVirtualLightmap.wgsl
 		atomicAdd(&selectWins, 1u);
-		//the ones that still look noisy: the host keeps drawing while there are many, see SkyVisibilityLightmap.readBack
+		//the ones that still look noisy: the host keeps drawing while there are many, see VirtualLightmap.readBack
 		if(getTexelCount(texelIndex) < uniforms.convergedPaths){
 			atomicAdd(&selectNoisy, 1u);
 		}
@@ -1198,7 +1198,7 @@ fn trace_main(
 	}
 }
 
-//PACKED_TEXELS: the sun moved, the sun fields of every texel are cleared (SkyVisibilityLightmap.setSun). Without it the
+//PACKED_TEXELS: the sun moved, the sun fields of every texel are cleared (VirtualLightmap.setSun). Without it the
 //host clears the sun half of lightingBuffer. 1 thread per texel, the texels as a LIGHTMAP_SIZE x LIGHTMAP_SIZE grid
 @compute @workgroup_size(WORK_GROUP_SIZE_X, WORK_GROUP_SIZE_Y, 1)
 fn clear_sun_main(@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>) {

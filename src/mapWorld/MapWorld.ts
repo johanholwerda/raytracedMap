@@ -144,7 +144,7 @@ export default class MapWorld {
     // No MSAA: the TAA anti-aliases with the camera jitter.
     // On desktop the adapter's storage binding limit (the Renderer lowers the request to it), for lightmaps over 4096
     // (very high quality). Phones keep the default 128 MiB: their lightmap falls back to 4096, see getFittingSize of
-    // SkyVisibilityLightmap. CityScene stays at its 128 MiB whatever the limit
+    // VirtualLightmap. CityScene stays at its 128 MiB whatever the limit
     const requiredLimits: Record<string, GPUSize64> = isMobile() ? {} : { maxStorageBufferBindingSize: 2 ** 32 };
     await this.renderer.init(canvasParent, { sampleCount: 1, pixelRatio: -1, requiredLimits });
     if (!this.renderer.device) {

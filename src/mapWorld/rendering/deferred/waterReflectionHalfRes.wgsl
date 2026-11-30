@@ -10,11 +10,11 @@
 // packReflectionColor) times the part of the hit the fog leaves, 0 without one. Without REFLECTION_COLORS the target is
 // r32uint, which keeps the x only.
 // 1 target: the shading has a texture less to bind, it has the 16 sampled textures a stage has by default
-// Needs cameraRay.wgsl, the includes of the lightmap resolve (SkyVisibilityLightmap.resolveIncludes, its uniforms are set
-// with the deferred shading's: SkyVisibilityLightmap.setResolveUniforms), toneMap.wgsl, skyAtmosphere.wgsl,
+// Needs cameraRay.wgsl, the includes of the lightmap resolve (VirtualLightmap.resolveIncludes, its uniforms are set
+// with the deferred shading's: VirtualLightmap.setResolveUniforms), toneMap.wgsl, skyAtmosphere.wgsl,
 // waterReflection.wgsl, waterReflectionColor.wgsl, skyVisibilityTrace.wgsl and cityTraceDistance.wgsl
 
-// the texels hold the sun visibility too, see SkyVisibilityLightmap.setSun
+// the texels hold the sun visibility too, see VirtualLightmap.setSun
 override LIGHTMAP_SUN : bool = false;
 
 struct Uniforms {
@@ -59,7 +59,7 @@ struct Uniforms {
   reflectionLevelBias : f32,
   reflectionBuildingAlbedo : vec3<f32>,
   reflectionTreeAlbedo : vec3<f32>,
-  // the lightmap, set with the other resolve materials, see SkyVisibilityLightmap.setResolveUniforms. Not all are used
+  // the lightmap, set with the other resolve materials, see VirtualLightmap.setResolveUniforms. Not all are used
   lightmapEnabled : u32,
   lightmapHalfRes : u32,
   stochasticLevel : u32,
@@ -90,7 +90,7 @@ override WATER_RIPPLES : bool = false;
 // the ripples of the water, see WaterRippleTexture.ts
 @group(0) @binding(4) var rippleTexture : texture_2d<f32>;
 @group(0) @binding(5) var rippleSampler : sampler;
-// the sky visibility lightmap, see SkyVisibilityLightmap
+// the sky visibility lightmap, see VirtualLightmap
 @group(0) @binding(6) var<storage, read> tileBuffer : array<u32>;
 @group(0) @binding(7) var<storage, read> lightingBuffer : array<u32>;
 // the sky of the atmosphere: its light on what the rays hit, see skyAtmosphere.wgsl

@@ -993,7 +993,7 @@ export function buildBuildings(
  * number[] with a closure that pushed them, each vertex took 6 numbers on the heap for its arguments: 10 MB of garbage
  * per tile, and passed to a method 3 MB still: buildBuildings writes them in place after reserve), kept from tile to
  * tile (reset, see GridMesh for why). positions: x, y, z (engine space) and the id per vertex, as doubles: interleaveVertices rounds them. lightmap:
- * per vertex the lightmap chart, see SkyVisibilityLightmap: (atlas u, atlas v) of the start of a wall, (roof chart, -1)
+ * per vertex the lightmap chart, see VirtualLightmap: (atlas u, atlas v) of the start of a wall, (roof chart, -1)
  * on a roof (see getRoofChart). The tile of the wall atlas is the same for all, see wallTile.
  */
 class BuildingVertices {

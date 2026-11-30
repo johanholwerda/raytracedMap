@@ -6,12 +6,12 @@ import cameraRay from '../shaders/cameraRay.wgsl?raw';
 import toneMap from 'webGPU-framework/shaders/toneMap.wgsl?raw';
 import r2 from 'webGPU-framework/shaders/r2.wgsl?raw';
 import Texture2D from 'webGPU-framework/renderer/texture/Texture2D';
-import SkyVisibilityLightmap from '../skyVisibilityLightmap/SkyVisibilityLightmap';
-import SkyVisibilityHalfRes from '../skyVisibilityLightmap/SkyVisibilityHalfRes';
+import VirtualLightmap from '../virtualLightmap/VirtualLightmap';
+import LightmapResolveHalfRes from '../virtualLightmap/LightmapResolveHalfRes';
 import MapGBuffer from './MapGBuffer';
 import Vector2 from 'webGPU-framework/renderer/math/Vector2';
 import shader from './deferredShading.wgsl?raw';
-import skyVisibilityTrace from '../skyVisibilityLightmap/skyVisibilityTrace.wgsl?raw';
+import skyVisibilityTrace from '../virtualLightmap/skyVisibilityTrace.wgsl?raw';
 import cityTraceDistance from './cityTraceDistance.wgsl?raw';
 import CityScene from '../../city/CityScene';
 import WaterRippleTexture from './waterRipples/WaterRippleTexture';
@@ -29,7 +29,7 @@ import skyAtmosphere from '../sky/skyAtmosphere.wgsl?raw';
 /**
  * Shades the gBuffer of MapWorld into the scene color, once per pixel: see deferredShading.wgsl. The materials take
  * the shading params (sky, sun, fog, shadows) by name and read the sky visibility lightmap
- * (SkyVisibilityLightmap.addResolveMaterial).
+ * (VirtualLightmap.addResolveMaterial).
  * The water reflections trace the city of the lightmap (CityScene), mirrored on the ripples of WaterRippleTexture, see
  * setWaterReflections: a ray per water pixel here, or the rays of WaterReflectionHalfRes. What they hit is lit by the
  * lightmap there, see setReflectionColors. The sun shadows are the VSM cascades of SunShadows, or rays traced against the same city (per pixel
@@ -48,7 +48,7 @@ export default class DeferredShading {
   constructor(renderer: Renderer) {
     this.renderer = renderer;
     this.material = new VertexFragmentShader(renderer, 'mapDeferredShading', shader, {
-      includes: [toneMap, skyAtmosphere, r2, cameraRay, ...SkyVisibilityLightmap.resolveIncludes, waterReflection, waterReflectionColor, skyVisibilityTrace, cityTraceDistance, terrainSun,
+      includes: [toneMap, skyAtmosphere, r2, cameraRay, ...VirtualLightmap.resolveIncludes, waterReflection, waterReflectionColor, skyVisibilityTrace, cityTraceDistance, terrainSun,
         terrainReflection, terrainHorizonLookup],
       defines: CityScene.traceDefines,
       // about 600 ms to compile on a cold shader cache: the first frames are empty instead of stalled
@@ -181,7 +181,7 @@ export default class DeferredShading {
    * The buildings and trees in the water in their colors, lit by the lightmap where the rays hit them
    * (REFLECTION_COLORS, see waterReflectionColor.wgsl), else they only darken it. For the ray per water pixel here, and
    * the colors of the samples of WaterReflectionHalfRes (setWaterReflections), which it blends. lit: lit by the
-   * lightmap (REFLECTION_LIGHTMAP), which then has to be readable (SkyVisibilityLightmap.readable), else all in the
+   * lightmap (REFLECTION_LIGHTMAP), which then has to be readable (VirtualLightmap.readable), else all in the
    * color of a face the lightmap has no texels of.
    */
   public setReflectionColors(enabled: boolean, lit: boolean): void {
@@ -193,9 +193,9 @@ export default class DeferredShading {
 
   /**
    * The camera of the gBuffer (jittered): its matrices reconstruct the positions. halfRes: the samples of the lightmap
-   * at half resolution, drawn before when the shading reads them (SkyVisibilityLightmap.halfResActive)
+   * at half resolution, drawn before when the shading reads them (VirtualLightmap.halfResActive)
    */
-  public draw(camera: Camera, gBuffer: MapGBuffer, destination: RenderTexture, halfRes: SkyVisibilityHalfRes): void {
+  public draw(camera: Camera, gBuffer: MapGBuffer, destination: RenderTexture, halfRes: LightmapResolveHalfRes): void {
     const m = this.material;
     halfRes.bindShading(m);
     m.setMatrix('inverseProjection', camera.projectionMatrix.inverse);
