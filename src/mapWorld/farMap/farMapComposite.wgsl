@@ -2,10 +2,8 @@
 // 3D map at the pivot (see farMapCoords.ts), in the frame of the pivot: x east, y up, z south. The ray of a pixel hits
 // it, the hit is a lat / lng, a point of the tile pyramid. Its level follows the size of the pixel there (as
 // FarMap.selectTiles picks the tiles): the 2 levels around it are looked up in the hash table of the tiles in the atlas
-// and mixed, each falling back to its nearest ancestor in the atlas. The borders of the map style (the alpha of the
-// tiles, see FarMap's MAP_COUNTRY_BORDER) over that, but not those of a fallback: its borders are as many times wider as
-// it is coarser, from 1 level coarser than the pixel wants they fade out. Missed rays see space, with the air of the
-// earth around the globe; on the globe the air hazes its rim (atmosphere).
+// and mixed, each falling back to its nearest ancestor in the atlas. Missed rays see space, with the air of the earth
+// around the globe; on the globe the air hazes its rim (atmosphere).
 // Everything relative to the pivot: the hit, its lat / lng and its tile against the pivot's, with formulas that keep
 // small differences small (at the levels of the band a texel is under a meter, a 1e-7 of the earth).
 // The distance fog of the 3D map over it (getFog of deferredShading.wgsl, without the end at viewDistanceMax), times
@@ -48,8 +46,6 @@ struct Uniforms {
   spaceColor : vec3<f32>,
   northPoleColor : vec3<f32>,
   southPoleColor : vec3<f32>,
-  // the color of a country border, as it goes on the screen
-  borderColor : vec3<f32>,
   // the haze of the air on the globe and the glow around it, 0 to 1 (none near the ground)
   atmosphere : f32,
   // 1: the edges of the tiles drawn
@@ -115,16 +111,9 @@ fn findTile(z : u32, x : u32, y : u32) -> i32 {
   return -1;
 }
 
-// A tile's texel: its color, and in alpha how much of the color of a country border goes over it; the level of the
-// tile, -1 where none is
-struct TileSample {
-  color : vec4<f32>,
-  level : f32,
-}
-
-// The texel at the point a (whole tiles of LEVEL_MAX, x wrapped) + f (the part of a tile) at the level, or of its
-// nearest ancestor in the atlas
-fn sampleLevel(level : i32, a : vec2<i32>, f : vec2<f32>) -> TileSample {
+// The color at the point a (whole tiles of LEVEL_MAX, x wrapped) + f (the part of a tile) at the level, or of its
+// nearest ancestor in the atlas; alpha 0 where none is
+fn sampleLevel(level : i32, a : vec2<i32>, f : vec2<f32>) -> vec4<f32> {
   for (var z = level; z >= 0; z--) {
     let shift = u32(LEVEL_MAX - z);
     let tile = a >> vec2(shift);
@@ -137,20 +126,14 @@ fn sampleLevel(level : i32, a : vec2<i32>, f : vec2<f32>) -> TileSample {
     let corner = vec2<f32>(f32(u32(slot) % u32(uniforms.slotsPerRow)), f32(u32(slot) / u32(uniforms.slotsPerRow))) * TILE_TEXELS;
     // inside the slot: the filter doesn't reach into the next one
     let texel = corner + clamp(inTile * TILE_TEXELS, vec2(.5), vec2(TILE_TEXELS - .5));
-    var c = textureSampleLevel(atlas, atlasSampler, texel / uniforms.atlasSize, 0.);
+    var c = textureSampleLevel(atlas, atlasSampler, texel / uniforms.atlasSize, 0.).rgb;
     if (uniforms.debugTiles > 0.) {
       let edge = min(min(inTile.x, inTile.y), min(1. - inTile.x, 1. - inTile.y)) * TILE_TEXELS;
-      c = select(c, vec4(mix(c.rgb, vec3(1., 0., 0.), .7), 0.), edge < 1.5);
+      c = select(c, mix(c, vec3(1., 0., 0.), .7), edge < 1.5);
     }
-    return TileSample(c, f32(z));
+    return vec4(c, 1.);
   }
-  return TileSample(vec4(0.), -1.);
-}
-
-// How much of the borders of a texel from a tile of the level goes on the screen where the pixel wants the level
-// wanted (fractional): all up to 1 level coarser, none from 2 levels coarser
-fn borderWeight(s : TileSample, wanted : f32) -> f32 {
-  return s.color.a * clamp(2. - (wanted - s.level), 0., 1.);
+  return vec4(0.);
 }
 
 @fragment
@@ -213,15 +196,12 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
     let level = clamp(log2(EARTH_CIRCUMFERENCE_M * cos(lat) / (TILE_TEXELS * texelMeters)), 0., f32(LEVEL_MAX));
     let l0 = min(i32(floor(level)), LEVEL_MAX - 1);
     let blend = level - f32(l0);
-    let s0 = sampleLevel(l0, a, f);
-    let s1 = sampleLevel(l0 + 1, a, f);
-    color = mix(s0.color.rgb, s1.color.rgb, blend);
-    var border = mix(borderWeight(s0, level), borderWeight(s1, level), blend);
-    if (s0.level < 0.) {
-      color = select(uniforms.spaceColor, s1.color.rgb, s1.level >= 0.);
-      border = select(0., borderWeight(s1, level), s1.level >= 0.);
+    let c0 = sampleLevel(l0, a, f);
+    let c1 = sampleLevel(l0 + 1, a, f);
+    color = mix(c0.rgb, c1.rgb, blend);
+    if (c0.a == 0.) {
+      color = select(uniforms.spaceColor, c1.rgb, c1.a > 0.);
     }
-    color = mix(color, uniforms.borderColor, border);
   }
   // the air over the rim of the globe, more the more slant the view through it
   let mu = clamp(dot(n, -rd), 0., 1.);

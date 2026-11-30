@@ -6,9 +6,8 @@
 // Further out the light turns neutral (by neutral): a high sun from the north west in a clear sky, whatever the time of
 // day, as the 3D map has it at noon (neutralSunLight, neutralSH0 to 8, worked out by FarMap). Between them the light of
 // the time of day is brighter (boost: times the exposure), where the fog of the 3D map no longer lightens it.
-// Mixed by mapStyle with the map style: the colors of the layers on a map (mapColors of the albedo pass), shaded by
-// the hills as on a map, from the north west whatever the time of day. In alpha the borders of the map style (the
-// border pass, times mapStyle): not in the color, the composite draws them (farMapComposite.wgsl).
+// Mixed by mapStyle with the map style: the colors of the layers on a map (mapColors of the albedo pass, with the
+// borders), shaded by the hills as on a map, from the north west whatever the time of day.
 // Needs toneMap.wgsl and skyAtmosphere.wgsl (getSkyLight, toDisplay), with the uniforms and skyBuffer they read.
 
 struct VertexInput {
@@ -82,8 +81,6 @@ struct Uniforms {
 @group(0) @binding(3) var demTexture : texture_2d<f32>;
 @group(0) @binding(4) var<storage, read> materialPalette : array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read> skyBuffer : array<vec4<f32>>;
-// how much of the color of a country border goes over the texel (farTileBorder.wgsl)
-@group(0) @binding(6) var borderTexture : texture_2d<f32>;
 
 const DEM_BORDERED = 258;
 // toward the light of the hill shading of the map style: from the north west, 45 degrees up (x east, z south)
@@ -130,16 +127,13 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
   // the 2 x 2 of the albedo pass
   var sum = vec4<f32>(0.);
   var map = vec4<f32>(0.);
-  var border = 0.;
   for (var k = 0; k < 4; k++) {
     let p = texel * 2 + vec2(k & 1, k >> 1);
     sum += textureLoad(albedoTexture, p, 0);
     map += textureLoad(mapTexture, p, 0);
-    border += textureLoad(borderTexture, p, 0).r;
   }
   sum *= .25;
   map *= .25;
-  border *= .25;
   let water = map.a;
   let ground = materialPalette[u32(uniforms.groundIndex)].rgb;
   let albedoSample = sum.rgb + ground * (1. - sum.a);
@@ -175,5 +169,5 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
   let mapColor = map.rgb + uniforms.mapGround * (1. - sum.a);
   let shade = mix(1., max(dot(n, MAP_LIGHT), 0.) / MAP_LIGHT.y, MAP_RELIEF);
   let styled = clamp(mapColor * shade, vec3(0.), vec3(1.));
-  return vec4<f32>(mix(lit, styled, uniforms.mapStyle), border * uniforms.mapStyle);
+  return vec4<f32>(mix(lit, styled, uniforms.mapStyle), 1.);
 }

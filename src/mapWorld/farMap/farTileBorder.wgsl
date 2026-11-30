@@ -1,8 +1,5 @@
-// A tile of the far map, the borders after the layers (see FarMap.bake): only into the third target, how much of the
-// color of a country border goes over the texel there: 1 for the countries, stateOpacity for the states (over the land
-// of the map style that is about the color of a state border). States first, countries over them. Like
-// farTileAlbedo.wgsl. Not in the color of the tile: the composite puts them over it, and leaves them out where the
-// tile is much coarser than the screen wants (an ancestor in place of a tile not baked yet), see farMapComposite.wgsl.
+// A tile of the far map, the borders after the layers (see FarMap.bake): only into the map style (the second target,
+// its rgb: the pipeline masks the albedo and the water flag), states first, countries over them. Like farTileAlbedo.wgsl.
 
 struct VertexInput {
   // x, y in the source tile, the layer (BORDER_COUNTRY or BORDER_STATE of farMapWorker.ts)
@@ -14,10 +11,16 @@ struct VertexOutput {
   @location(0) @interpolate(flat) layer : u32,
 };
 
+struct FragmentOutput {
+  @location(0) albedo : vec4<f32>,
+  @location(1) map : vec4<f32>,
+};
+
 struct Uniforms {
   // the corner of the tile in the source tile, and the tile's size in the source tile's units
   transform : vec4<f32>,
-  stateOpacity : f32,
+  countryColor : vec3<f32>,
+  stateColor : vec3<f32>,
 };
 
 @group(0) @binding(0) var<uniform> uniforms : Uniforms;
@@ -32,6 +35,9 @@ fn vs_main(input : VertexInput) -> VertexOutput {
 }
 
 @fragment
-fn fs_main(input : VertexOutput) -> @location(2) vec4<f32> {
-  return vec4<f32>(select(uniforms.stateOpacity, 1., input.layer == 0u), 0., 0., 0.);
+fn fs_main(input : VertexOutput) -> FragmentOutput {
+  var output : FragmentOutput;
+  output.albedo = vec4<f32>(0.);
+  output.map = vec4<f32>(select(uniforms.stateColor, uniforms.countryColor, input.layer == 0u), 0.);
+  return output;
 }
