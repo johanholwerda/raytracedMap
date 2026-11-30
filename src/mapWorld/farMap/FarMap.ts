@@ -49,7 +49,7 @@ const ATLAS_HEIGHT = isMobile() ? 4096 : 8192;
 const DESTINATION_LEVEL_MAX = 16;
 const DESTINATION_RING_LEVEL = 14;
 // The pixels the level of detail is chosen for at most: a larger screen gets texels of more than a pixel. The tiles in
-// view (with their parents and grandparents, see update) have to fit the atlas with room to spare
+// view (with their ancestors, see update) have to fit the atlas with room to spare
 const PIXEL_BUDGET = isMobile() ? 1280 * 720 : 2560 * 1440;
 // the part of the slots the tiles in view may take: the rest keeps tiles out of view, the parents and the base levels
 const VIEW_SLOTS = .6;
@@ -60,6 +60,12 @@ const HASH_PROBES = 16;
 // the jobs of the workers under way at most, and the tiles baked per frame at most
 const IN_FLIGHT_MAX = 16;
 const BAKES_PER_FRAME = 8;
+// A tile in view whose sources aren't loaded yet is baked from those of its nearest ancestors that are, the parts of
+// them it covers (a stand-in), and baked again when its own are there. Each level has its own look (the light and the
+// map style, see lightLevels and mapStyleWeight): an ancestor shown in its place instead had the look of a level
+// coarser, the tiles still loading stood out from the others in another tint. These stand-ins per frame at most: 32
+// took 2 to 4.6 ms of the GPU (RTX 3080), for half a second after a jump
+const STAND_INS_PER_FRAME = isMobile() ? 8 : 32;
 // the vector tiles (meshes) and elevation tiles (textures) kept at most
 const VECTOR_CACHE_MAX = 64;
 const DEM_CACHE_MAX = 48;
@@ -151,8 +157,14 @@ export type FarMapShading = {
  */
 export type FarMapPalette = { buffer: GPUBuffer; layers: number[]; ground: number; roof: number; water: number[] };
 
-/** A tile of the pyramid in the atlas. version: the bakeVersion it was baked with. */
-type Entry = { slot: number; version: number; used: number };
+/**
+ * A tile of the pyramid in the atlas. version: the bakeVersion it was baked with. stand-in: baked from the sources of
+ * ancestors while its own load (see update), the levels of the vector and elevation tiles it was baked from; null when
+ * baked from its own.
+ */
+type Entry = { slot: number; version: number; used: number; standIn: { vector: number; dem: number } | null };
+/** The sources a tile is baked from: the vector tile and the elevation tile (z, x, y), null for none (flat). */
+type Sources = { vector: [number, number, number]; dem: [number, number, number] | null };
 /** A vector tile: its mesh, or empty (the server has none: an ancestor's is drawn instead). */
 type VectorSource = { state: 'loading' | 'ready' | 'empty' | 'failed'; mesh: Mesh | null; borders: Mesh | null; used: number; failedAt: number };
 /** An elevation tile: its heights (null: none there, flat). */
@@ -185,7 +197,9 @@ function hashTile(z: number, x: number, y: number): number {
  * as the pixels of the screen (PIXEL_BUDGET) allow, whatever the distance and the tilt: under the camera fine ones,
  * toward the horizon coarse ones, far out a tile covers a continent. The composite finds them in a hash table (per
  * pixel the 2 levels around the size of the pixel, mixed as trilinear filtering mixes 2 mips); a tile that isn't baked
- * yet shows its nearest ancestor that is, so a new view starts blurry and sharpens. The 3 coarsest levels are always kept.
+ * yet shows its nearest ancestor that is. A tile whose sources aren't loaded yet is baked from those of its ancestors
+ * (a stand-in, see STAND_INS_PER_FRAME): with the look of its own level, so a new view starts blurry and sharpens. The
+ * 3 coarsest levels are always kept.
  *
  * A tile is baked from a vector tile of OpenFreeMap (up to z14, the finer levels bake a part of it) and an elevation tile
  * (terrarium, up to z12): fetched and built in the workers (farMapWorker.ts), kept as a mesh and a texture for the
@@ -394,11 +408,14 @@ export default class FarMap {
       const n = 1 << z;
       for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) wanted.set(key(z, x, y), [z, x, y, 0]);
     }
+    // all the ancestors: a tile not loaded yet is baked from the nearest one's sources (see STAND_INS_PER_FRAME), and
+    // they are few. Up to one wanted at a distance as near already: so are its ancestors
     for (const [z, x, y, d] of leaves) {
-      for (let up = 0; up <= 2 && z - up > BASE_LEVEL_MAX; up++) {
+      for (let up = 0; z - up > BASE_LEVEL_MAX; up++) {
         const k = key(z - up, x >> up, y >> up);
         const known = wanted.get(k);
-        if (!known || known[3] > d) wanted.set(k, [z - up, x >> up, y >> up, d]);
+        if (known && known[3] <= d) break;
+        wanted.set(k, [z - up, x >> up, y >> up, d]);
       }
     }
     let order = [...wanted.values()].sort((a, b) => a[3] - b[3] || a[0] - b[0]);
@@ -414,16 +431,33 @@ export default class FarMap {
     }
 
     this.baked = 0;
-    // first the tiles that have none, then the ones baked with another shading
+    let standIns = 0;
+    // first the tiles that have none or a stand-in, from their own sources, else a stand-in from those of ancestors
+    // (one from nearer ancestors than the one it has); then the ones baked with another shading
     for (const pass of [0, 1]) {
       for (const [z, x, y] of order) {
         const entry = this.entries.get(key(z, x, y));
-        if (pass === 0 ? entry !== undefined : !entry || entry.version === this.bakeVersion) continue;
-        if (!this.prepare(z, x, y)) continue;
-        if (this.baked >= BAKES_PER_FRAME) continue;
-        if (this.bake(z, x, y)) this.baked++;
+        if (pass === 0 ? entry !== undefined && !entry.standIn : !entry || entry.version === this.bakeVersion) continue;
+        const ready = this.prepare(z, x, y);
+        if (ready && this.baked < BAKES_PER_FRAME) {
+          if (this.bake(z, x, y, this.sources(z, x, y)!, false)) this.baked++;
+          continue;
+        }
+        if (pass === 1 || standIns >= STAND_INS_PER_FRAME) continue;
+        // out of bakes: one with its own sources, as a stand-in would be
+        if (ready) {
+          if (this.bake(z, x, y, this.sources(z, x, y)!, false)) standIns++;
+          continue;
+        }
+        const sources = this.sources(z, x, y);
+        if (!sources) continue;
+        const was = entry?.standIn;
+        const dem = sources.dem ? sources.dem[0] : -1;
+        if (was && entry.version === this.bakeVersion && sources.vector[0] <= was.vector && dem <= was.dem) continue;
+        if (this.bake(z, x, y, sources, true)) standIns++;
       }
     }
+    this.baked += standIns;
     this.evictSources();
     this.writeHash();
     return this.baked > 0;
@@ -598,6 +632,34 @@ export default class FarMap {
     return ready;
   }
 
+  /**
+   * The sources tile z/x/y is baked from: of the vector tiles its own (or the ancestor's at VECTOR_ZOOM_MAX) or the
+   * nearest loaded ancestor's (over the empty ones), of the elevation tiles likewise, null for none (flat). Null when
+   * no vector tile is there: no stand-in. Marks them used: the ancestors of the tiles that wait for theirs stay.
+   */
+  private sources(z: number, x: number, y: number): Sources | null {
+    let [vz, vx, vy] = this.vectorSource(z, x, y);
+    for (;; vz--, vx >>= 1, vy >>= 1) {
+      const source = this.vectors.get(key(vz, vx, vy));
+      if (source?.state === 'ready') {
+        source.used = this.frame;
+        break;
+      }
+      if (vz === 0) return null;
+    }
+    let dem: [number, number, number] | null = null;
+    for (let dz = Math.min(z, DEM_ZOOM_MAX); dz >= 0; dz--) {
+      const shift = z - dz;
+      const source = this.dems.get(key(dz, x >> shift, y >> shift));
+      if (source?.state === 'ready') {
+        source.used = this.frame;
+        dem = [dz, x >> shift, y >> shift];
+        break;
+      }
+    }
+    return { vector: [vz, vx, vy], dem };
+  }
+
   private requestVector(z: number, x: number, y: number): void {
     if (this.workers.inFlight >= IN_FLIGHT_MAX) return;
     const k = key(z, x, y);
@@ -648,29 +710,28 @@ export default class FarMap {
     });
   }
 
-  /** Bakes tile z/x/y into its slot (prepare said its sources are there). False when no slot is free. */
-  private bake(z: number, x: number, y: number): boolean {
+  /**
+   * Bakes tile z/x/y into its slot from the sources (see sources). standIn: those of ancestors (see update), without
+   * the borders (drawn from an ancestor they would be as many times wider). False when no slot is free.
+   */
+  private bake(z: number, x: number, y: number, sources: Sources, standIn: boolean): boolean {
     const k = key(z, x, y);
     let entry = this.entries.get(k);
     if (!entry) {
       const slot = this.takeSlot();
       if (slot < 0) return false;
-      entry = { slot, version: 0, used: this.frame };
+      entry = { slot, version: 0, used: this.frame, standIn: null };
       this.entries.set(k, entry);
     }
     entry.version = this.bakeVersion;
+    entry.standIn = standIn ? { vector: sources.vector[0], dem: sources.dem ? sources.dem[0] : -1 } : null;
     const renderer = this.renderer;
 
     // the layers
     renderer.startRenderPass(this.albedoTarget, { colorClear: true, clearColor: this.clearColor, depthClear: false }, 0, 'farTileAlbedo');
-    let [vz, vx, vy] = this.vectorSource(z, x, y);
-    let source = this.vectors.get(key(vz, vx, vy));
-    while (source?.state === 'empty' && vz > 0) {
-      vz--; vx >>= 1; vy >>= 1;
-      source = this.vectors.get(key(vz, vx, vy));
-    }
-    if (source?.mesh) {
-      source.used = this.frame;
+    const [vz, vx, vy] = sources.vector;
+    const source = this.vectors.get(key(vz, vx, vy))!;
+    if (source.mesh) {
       const levels = z - vz;
       const size = Math.pow(2, -levels);
       const mask = (1 << levels) - 1;
@@ -678,21 +739,20 @@ export default class FarMap {
       this.albedoMaterial.setVector4('transform', this.transform);
       this.albedoMaterial.setBuffer('layerInfo', z >= BUILDINGS_ZOOM_MIN ? this.layerInfoNear : this.layerInfoFar);
       renderer.draw(source.mesh, this.albedoMaterial);
-      if (source.borders && mapStyleWeight(z) > 0) {
+      if (!standIn && source.borders && mapStyleWeight(z) > 0) {
         this.borderMaterial.setVector4('transform', this.transform);
         renderer.draw(source.borders, this.borderMaterial);
       }
     }
 
     // the light
-    const shift = Math.max(z - DEM_ZOOM_MAX, 0);
-    const dem = this.dems.get(key(z - shift, x >> shift, y >> shift))!;
-    dem.used = this.frame;
+    const shift = sources.dem ? z - sources.dem[0] : 0;
+    const dem = sources.dem ? this.dems.get(key(...sources.dem))! : null;
     const m = this.shadeMaterial;
     const demScale = Math.pow(2, -shift);
     const mask = (1 << shift) - 1;
-    m.setTexture('demTexture', dem.texture ?? this.flatDem);
-    m.setFloat('demValid', dem.texture ? 1 : 0);
+    m.setTexture('demTexture', dem?.texture ?? this.flatDem);
+    m.setFloat('demValid', dem?.texture ? 1 : 0);
     m.setVector2('demOffset', this.demOffset.setValues((x & mask) * DEM_SIZE * demScale, (y & mask) * DEM_SIZE * demScale));
     m.setFloat('demScale', demScale);
     m.setFloat('relief', 1 + Math.max(RELIEF_LEVEL - z, 0) * RELIEF_PER_LEVEL);
@@ -750,7 +810,9 @@ export default class FarMap {
   private evictSources(): void {
     const evict = <T extends { state: string; used: number }>(map: Map<string, T>, max: number, destroy: (source: T) => void) => {
       if (map.size <= max) return;
-      const done = [...map.entries()].filter(([, s]) => s.state !== 'loading' && s.used < this.frame).sort((a, b) => a[1].used - b[1].used);
+      // not those of the base levels: the stand-ins of last resort (see STAND_INS_PER_FRAME)
+      const done = [...map.entries()].filter(([k, s]) => s.state !== 'loading' && s.used < this.frame &&
+        parseInt(k) > BASE_LEVEL_MAX).sort((a, b) => a[1].used - b[1].used);
       for (let i = 0; i < done.length && map.size > max; i++) {
         destroy(done[i][1]);
         map.delete(done[i][0]);
