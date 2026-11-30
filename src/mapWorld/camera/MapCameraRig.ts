@@ -9,7 +9,9 @@ import type { ShadowMapAhead } from '../rendering/sun/ShadowMap';
 import type { UrlCamera } from '../MapUrlSync';
 import AirplaneController from './AirplaneController';
 import OrbitKeyRotation from './OrbitKeyRotation';
-import { farBand, farBandPitch, farDistanceMax, farTilt, GlobeFrame, globeRadius, PITCH_DOWN, type Vec3 } from '../farMap/farMapCoords';
+import {
+  FAR_BAND_END, farBand, farBandPitch, farDistanceMax, farTilt, GlobeFrame, globeRadius, latLngToUnit, PITCH_DOWN, unitToLatLng, type Vec3,
+} from '../farMap/farMapCoords';
 
 // 1 / seconds: how fast the orbit pivot eases to the ground under it, and how close (m) it snaps onto it, see followGround
 const PIVOT_GROUND_RATE = 6;
@@ -24,9 +26,21 @@ const CAMERA_DISTANCE_MAX = 1e5;
 // million times the distance of the band)
 const ZOOM_STEP = 1.05;
 const FAR_ZOOM_STEP = 1.15;
-// what it starts with: the pitch and the distance (the yaw is 0), and its lens
-const CAMERA_PITCH_START = -.7;
-const CAMERA_DISTANCE_START = 1;
+// what it starts with: the pitch and the distance (the yaw is 0), and its lens. Also where a flight lands (flyTo)
+export const CAMERA_PITCH_START = -.7;
+export const CAMERA_DISTANCE_START = 1;
+// A flight (flyTo): its seconds at least and at most, and per doubling of the distance up and down; the distance at its
+// top in world units per world unit of the way, and at least so high that the way is flown on the globe: the middle of
+// the climb (in log) past 1.5 times the band's end. A way shorter than FLIGHT_GLOBE_MIN (world units) from the 3D map
+// stays in it
+const FLIGHT_SECONDS_MIN = 1.5;
+const FLIGHT_SECONDS_MAX = 6;
+const FLIGHT_SECONDS_PER_DOUBLING = .35;
+const FLIGHT_PEAK_PER_UNIT = .8;
+const FLIGHT_GLOBE_MIN = 2;
+// the parts of the flight the way is flown in (between them, while high)
+const FLIGHT_WAY_START = .25;
+const FLIGHT_WAY_END = .75;
 export const CAMERA_FOV = 1;
 export const CAMERA_NEAR = .01;
 // The orbit camera stays this far (m) above the ground under it and around it, see keepAboveGround. At least
@@ -82,6 +96,11 @@ export default class MapCameraRig {
   // what the drag of the globe grabbed (a unit vector of the earth), null: nothing yet
   private grabbed: Vec3 | null = null;
   private readonly globePan = (screen: Vector2, start: boolean) => this.panGlobe(screen, start);
+  // a flight to a place, see flyTo
+  private flight: Flight | null = null;
+  // the zoom of the globe view toward the cursor: what was under it at the wheel step (a unit vector of the earth) and
+  // where the cursor was (NDC), kept there while the zoom eases (see keepZoomAnchor)
+  private zoomAnchor: { unit: Vec3; screen: Vector2 } | null = null;
 
   /**
    * @param flatGround whether the elevation is off: the ground is flat at 0, the height field empty
@@ -107,6 +126,110 @@ export default class MapCameraRig {
     this.airplane = new AirplaneController(renderer, this.camera);
     this.airplane.ground = (x, z) => this.heightField.heightAt(x, z);
     this.orbitKeys = new OrbitKeyRotation(renderer, this.camera);
+    // the wheel: ends a flight, and in the globe view zooms toward what is under the cursor
+    renderer.mouseListener.addWheelEvent(() => {
+      this.flight = null;
+      if (!this.far) return;
+      const screen = renderer.mouseListener.screenPosition.clone();
+      const unit = this.globeHit(screen);
+      this.zoomAnchor = unit ? { unit, screen } : null;
+    });
+  }
+
+  /** Whether a flight (flyTo) is under way. */
+  public get flying(): boolean {
+    return this.flight !== null;
+  }
+
+  /**
+   * Flies the camera to lat / lng, landing on the view (the pitch and the yaw of the 3D map there, the distance): up,
+   * over the globe and down, the way flown while high, in log of the distance (flyTo of a slippy map). From the 3D map
+   * it first goes up out of it, down again the map centers on the place (MapWorld.updateFarBand). A short way from
+   * the 3D map stays in it. Ends at the place, or when the user turns the wheel or presses on the map.
+   */
+  public flyTo(lat: number, lng: number, view: CameraView): void {
+    if (this.airplane.active) this.toggleAirplane();
+    const rotation = this.camera.rotationController;
+    const from = latLngToUnit(this.globe.lat, this.globe.lng), to = latLngToUnit(lat, lng);
+    const r = globeRadius(this.projection);
+    const way = Math.acos(Math.max(-1, Math.min(1, from[0] * to[0] + from[1] * to[1] + from[2] * to[2]))) * r;
+    const d0 = this.camera.distance, d1 = view.distance;
+    const inMap = !this.far && way < FLIGHT_GLOBE_MIN;
+    // high enough for the way to be flown on the globe: the middle of the climb (in log) past the return of the tilt
+    const globe = Math.max(FAR_BAND_END * 4, (FAR_BAND_END * 1.5) ** 2 / Math.min(d0, d1));
+    const peak = Math.min(Math.max(d0, d1, way * FLIGHT_PEAK_PER_UNIT, inMap ? 0 : globe), farDistanceMax(this.projection));
+    const doublings = Math.log2(peak / d0) + Math.log2(peak / d1);
+    const seconds = Math.min(Math.max(FLIGHT_SECONDS_MIN + doublings * FLIGHT_SECONDS_PER_DOUBLING, FLIGHT_SECONDS_MIN), FLIGHT_SECONDS_MAX);
+    const pivot = this.camera.pivot.position;
+    const target = this.projection.latLngToWorld(lat, lng);
+    // the yaw the short way round
+    const yaw0 = rotation.eulerXY.y;
+    const yaw1 = yaw0 + Math.atan2(Math.sin(view.yaw - yaw0), Math.cos(view.yaw - yaw0));
+    this.flight = {
+      from, to, inMap, fromWorld: [pivot.x, pivot.z], toWorld: [target.x, target.z], d0, peak, d1,
+      yaw0, yaw1, pitch0: rotation.eulerXY.x, pitch1: view.pitch, seconds, t: 0,
+    };
+    this.zoomAnchor = null;
+  }
+
+  /**
+   * The flight of this frame, before the camera's update: the distance, the pivot (on the globe, or in the 3D map for a
+   * way that stays in it) and the rotation. The pitch of the 3D map is the one it lands with.
+   */
+  private stepFlight(): void {
+    const f = this.flight!;
+    // pressed on the map: the user takes over
+    if (this.renderer.mouseListener.mouseDown) {
+      this.flight = null;
+      return;
+    }
+    f.t = Math.min(f.t + Math.min(this.renderer.time.dt, .1) / f.seconds, 1);
+    const s = f.t;
+    const ease = (x: number) => x * x * (3 - 2 * x);
+    const lnD = s < .5
+      ? Math.log(f.d0) + (Math.log(f.peak) - Math.log(f.d0)) * ease(s * 2)
+      : Math.log(f.peak) + (Math.log(f.d1) - Math.log(f.peak)) * ease(s * 2 - 1);
+    this.camera.distance = Math.exp(lnD);
+    const u = f.inMap ? ease(s) : ease(Math.min(Math.max((s - FLIGHT_WAY_START) / (FLIGHT_WAY_END - FLIGHT_WAY_START), 0), 1));
+    if (f.inMap) {
+      this.camera.pivot.setPositionValues(f.fromWorld[0] + (f.toWorld[0] - f.fromWorld[0]) * u, this.camera.pivot.position.y,
+        f.fromWorld[1] + (f.toWorld[1] - f.fromWorld[1]) * u);
+    } else if (this.far) {
+      // along the great circle
+      const omega = Math.acos(Math.max(-1, Math.min(1, f.from[0] * f.to[0] + f.from[1] * f.to[1] + f.from[2] * f.to[2])));
+      const so = Math.sin(omega);
+      const a = so > 1e-9 ? Math.sin((1 - u) * omega) / so : 1 - u, b = so > 1e-9 ? Math.sin(u * omega) / so : u;
+      const { lat, lng } = unitToLatLng([0, 1, 2].map((i) => f.from[i] * a + f.to[i] * b) as Vec3);
+      this.globe.set(lat, lng);
+      const world = this.projection.latLngToWorld(lat, lng);
+      this.camera.pivot.setPositionValues(world.x, 0, world.z);
+    }
+    // the globe view looks straight down on the way, the 3D map lands with its pitch
+    const rotation = this.camera.rotationController;
+    const yaw = f.yaw0 + (f.yaw1 - f.yaw0) * u;
+    const pitch = this.far ? PITCH_DOWN : f.inMap ? f.pitch0 + (f.pitch1 - f.pitch0) * u : rotation.eulerXY.x;
+    rotation.eulerXY = new Vector2(pitch, yaw);
+    rotation.resetSpeed();
+    this.pitch3D = f.pitch1;
+    if (f.t >= 1) this.flight = null;
+  }
+
+  /**
+   * The zoom of the globe view toward the cursor: while it eases, the globe turns so that what was under the cursor at
+   * the wheel step stays under it (as panGlobe keeps what a drag grabbed).
+   */
+  private keepZoomAnchor(): void {
+    const anchor = this.zoomAnchor;
+    if (!anchor) return;
+    if (!this.far || !this.camera.zooming) {
+      this.zoomAnchor = null;
+      return;
+    }
+    const hit = this.globeHit(anchor.screen);
+    if (!hit) return;
+    this.globe.rotate(hit, anchor.unit);
+    const world = this.projection.latLngToWorld(this.globe.lat, this.globe.lng);
+    this.camera.pivot.setPositionValues(world.x, 0, world.z);
   }
 
   /** The pitch, yaw and distance of the URL (the pivot is at its lat/lng already, the projection is centered there). */
@@ -126,19 +249,8 @@ export default class MapCameraRig {
     const euler = this.camera.rotationController.eulerXY;
     const pitch = plane ? this.airplane.viewPitch : euler.x;
     const yaw = plane ? this.airplane.heading : euler.y;
-    // The camera looks along (-sin yaw cos pitch, sin pitch, -cos yaw cos pitch), the sun is at (sin angleY cos angleX,
-    // sin angleX, cos angleY cos angleX): with d the yaw from looking straight at the sun (yaw = angleY + PI),
-    // cos(angle) = cos pitch cos angleX cos d + sin pitch sin angleX.
-    const horizontal = Math.cos(pitch) * Math.cos(sunAngleX);
-    if (horizontal < 1e-6) return;
-    const cosDMax = (Math.cos(minAngle) - Math.sin(pitch) * Math.sin(sunAngleX)) / horizontal;
-    if (cosDMax >= 1) return;
-    const dMin = Math.acos(Math.max(cosDMax, -1));
-    const toSun = sunAngleY + Math.PI;
-    const d = Math.atan2(Math.sin(yaw - toSun), Math.cos(yaw - toSun));
-    if (Math.abs(d) >= dMin) return;
-    // the turn the shortest way, the yaw kept near the one it was (no wrap)
-    const newYaw = yaw + (d < 0 ? -dMin : dMin) - d;
+    const newYaw = yawAwayFromSun(pitch, yaw, sunAngleX, sunAngleY, minAngle);
+    if (newYaw === yaw) return;
     if (plane) this.airplane.heading = newYaw;
     else {
       this.camera.rotationController.resetSpeed();
@@ -175,6 +287,7 @@ export default class MapCameraRig {
     } else {
       // in the band the keys don't rotate, and what the mouse or the fingers turn of the rotation is undone after the
       // update: back below the band the camera has the pitch and the yaw it had going into it
+      if (this.flight) this.stepFlight();
       const rotation = this.camera.rotationController;
       const locked = this.band > 0 && !this.far;
       const euler = locked ? rotation.eulerXY.clone() : null;
@@ -189,6 +302,7 @@ export default class MapCameraRig {
         rotation.eulerXY = euler;
         rotation.resetSpeed();
       }
+      this.keepZoomAnchor();
       this.updateFarMode();
       // eases out the bank left over from airplane mode
       this.airplane.settle();
@@ -255,6 +369,7 @@ export default class MapCameraRig {
    */
   private panGlobe(screen: Vector2, start: boolean): void {
     const hit = this.globeHit(screen);
+    this.zoomAnchor = null;
     if (start || !this.grabbed) {
       this.grabbed = hit;
       return;
@@ -408,4 +523,30 @@ export default class MapCameraRig {
   destruct(): void {
     this.orbitKeys.destruct();
   }
+}
+
+/** A flight of MapCameraRig.flyTo: the way (unit vectors of the earth, or world xz in the 3D map), the distances, the rotation and the progress (0 to 1). */
+type Flight = {
+  from: Vec3; to: Vec3; inMap: boolean; fromWorld: [number, number]; toWorld: [number, number];
+  d0: number; peak: number; d1: number; yaw0: number; yaw1: number; pitch0: number; pitch1: number; seconds: number; t: number;
+};
+
+/**
+ * The yaw nearest to yaw at which the view (pitch, yaw) is at least minAngle (radians) away from the direction to the
+ * sun (angleX elevation, angleY heading, see timeOfDaySunAngles): yaw itself when it already is.
+ */
+export function yawAwayFromSun(pitch: number, yaw: number, sunAngleX: number, sunAngleY: number, minAngle: number): number {
+  // The camera looks along (-sin yaw cos pitch, sin pitch, -cos yaw cos pitch), the sun is at (sin angleY cos angleX,
+  // sin angleX, cos angleY cos angleX): with d the yaw from looking straight at the sun (yaw = angleY + PI),
+  // cos(angle) = cos pitch cos angleX cos d + sin pitch sin angleX.
+  const horizontal = Math.cos(pitch) * Math.cos(sunAngleX);
+  if (horizontal < 1e-6) return yaw;
+  const cosDMax = (Math.cos(minAngle) - Math.sin(pitch) * Math.sin(sunAngleX)) / horizontal;
+  if (cosDMax >= 1) return yaw;
+  const dMin = Math.acos(Math.max(cosDMax, -1));
+  const toSun = sunAngleY + Math.PI;
+  const d = Math.atan2(Math.sin(yaw - toSun), Math.cos(yaw - toSun));
+  if (Math.abs(d) >= dMin) return yaw;
+  // the turn the shortest way, the yaw kept near the one it was (no wrap)
+  return yaw + (d < 0 ? -dMin : dMin) - d;
 }

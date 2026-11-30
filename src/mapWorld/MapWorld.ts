@@ -13,7 +13,7 @@ import { KEY_P } from 'webGPU-framework/utils/input/Key';
 import { saveCanvasToDisk } from 'webGPU-framework/utils/image/ImageUtils';
 import type { LatLngBounds } from './map/geo';
 import MapManager from './map/MapManager';
-import MapCameraRig from './camera/MapCameraRig';
+import MapCameraRig, { CAMERA_DISTANCE_START, CAMERA_PITCH_START, yawAwayFromSun } from './camera/MapCameraRig';
 import MapRenderer from './rendering/MapRenderer';
 import MapUrlSync from './MapUrlSync';
 import MapWorldBench from './debug/MapWorldBench';
@@ -207,7 +207,7 @@ export default class MapWorld {
       onGoToPlace: (place) => {
         LogGL.log(`[MapWorld] search: ${place.title} (${place.lat.toFixed(5)}, ${place.lng.toFixed(5)})`);
         this.ui.showLocationTitle(place.title, place.subtitle);
-        void this.loadFromBounds(map.boundsAround(place.lat, place.lng));
+        this.flyTo(place.lat, place.lng);
       },
     });
 
@@ -252,14 +252,25 @@ export default class MapWorld {
     const place = await this.mapManager.pickRandomPlace(this.camera.pivot.position);
     LogGL.log(`[MapWorld] random location: ${place.label}`);
     this.ui.showLocationTitle(place.title, place.building);
-    // another time of day too (the callback applies it, the GUI follows); loadFromBounds then sets the sun angles for the new latitude
+    // another time of day too (the callback applies it, the GUI follows); the map centers on the place when the flight
+    // comes down, which sets the sun angles for its latitude
     let timeOfDay = randomTimeOfDay();
     for (let i = 0; i < 8 && timeOfDay === this.timeOfDay.value; i++) timeOfDay = randomTimeOfDay();
     this.timeOfDay.setValue(timeOfDay);
-    await this.loadFromBounds(this.boundsAround(place.lat, place.lng));
-    // not into the sun: the camera turns its yaw away from it, at the new latitude
-    const { angleX, angleY } = this.sunAngles();
-    this.cameraRig.turnAwayFromSun(angleX, angleY, RANDOM_MIN_SUN_ANGLE);
+    this.flyTo(place.lat, place.lng);
+  }
+
+  /**
+   * Flies the camera to a place (MapCameraRig.flyTo): out of the 3D map onto the globe, over it and down, landing on the
+   * view a place starts with, the yaw not into the sun (at the latitude of the place).
+   */
+  private flyTo(lat: number, lng: number): void {
+    // the elevation of the place, while the camera is on its way
+    if (this.mapManager.elevationEnabled) this.mapManager.elevation.preload(lat, lng);
+    const settings = timeOfDaySettings[this.timeOfDay.value as TimeOfDay];
+    const { angleX, angleY } = timeOfDaySunAngles(settings, lat);
+    const yaw = yawAwayFromSun(CAMERA_PITCH_START, this.camera.rotationController.eulerXY.y, angleX, angleY, RANDOM_MIN_SUN_ANGLE);
+    this.cameraRig.flyTo(lat, lng, { pitch: CAMERA_PITCH_START, yaw, distance: CAMERA_DISTANCE_START });
   }
 
   /** The video mode: what MapWorldVideo needs of the map, the streaming and the plane. */
@@ -552,7 +563,14 @@ export default class MapWorld {
       this.farMap = new FarMap(this.renderer, map.projection, map.tileService, this.mapRenderer.sky, this.mapRenderer.geometry.farPalette);
       this.farMap.debugTiles = this.farTiles?.value === true;
       // not in a video or a bench: their frames are the canvas
-      if (!this.video && !this.bench) this.farLabels = new FarMapLabels(this.canvasParent);
+      // a click on a city flies to it
+      if (!this.video && !this.bench) {
+        this.farLabels = new FarMapLabels(this.canvasParent, this.renderer.canvas, (city) => {
+          LogGL.log(`[MapWorld] city label: ${city.name}`);
+          this.ui.showLocationTitle(city.name, city.landmark || undefined);
+          this.flyTo(city.lat, city.lng);
+        });
+      }
     }
     const farMap = this.farMap;
     farMap.setShading(this.mapRenderer.farShading);

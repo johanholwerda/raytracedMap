@@ -18,14 +18,20 @@ const DOT = 5;
 const GAP = 4;
 
 type Label = { element: HTMLDivElement; text: HTMLSpanElement; city: City | null };
-type Box = { x0: number; y0: number; x1: number; y1: number };
+type Box = { x0: number; y0: number; x1: number; y1: number; city?: City };
+// a click: the pointer moved at most this many CSS px and was down at most this many ms
+const CLICK_MOVE_PX = 6;
+const CLICK_MS = 500;
+// the labels take clicks from this opacity on
+const CLICKABLE_OPACITY = .3;
 
 /**
  * The names of the cities on the far map in its map style (see mapStyleWeight of FarMap): DOM labels over the canvas,
  * the cities of worldCitiesData.ts (all over 100k inhabitants) at their place in the plane of the far map. The largest
  * first, a city whose label would overlap one already placed is left out: with the same view the same labels, panning
  * doesn't make them flicker. Placed again only when the camera or the opacity changed. They never take a pointer event:
- * a drag that starts on a label pans the map.
+ * a drag that starts on a label pans the map. A click on the canvas in the box of a label (a press that doesn't move)
+ * picks its city (onPick), the cursor is a pointer over them.
  */
 export default class FarMapLabels {
   private readonly container: HTMLDivElement;
@@ -34,9 +40,28 @@ export default class FarMapLabels {
   // what the labels were placed for, see update
   private placedVersion = -1;
   private placedOpacity = -1;
+  // the boxes of the labels on the screen (CSS px, relative to the container), with their cities
+  private boxes: Box[] = [];
+  private readonly abort = new AbortController();
   private cameraVersion = 0;
 
-  constructor(parent: HTMLElement) {
+  /** canvas: the clicks and the hovers; onPick: a label was clicked. */
+  constructor(parent: HTMLElement, private canvas: HTMLCanvasElement, private onPick: (city: City) => void) {
+    const signal = this.abort.signal;
+    let downX = 0, downY = 0, downTime = 0;
+    canvas.addEventListener('pointerdown', (e) => {
+      downX = e.clientX; downY = e.clientY; downTime = performance.now();
+    }, { signal });
+    canvas.addEventListener('pointerup', (e) => {
+      if (Math.hypot(e.clientX - downX, e.clientY - downY) > CLICK_MOVE_PX || performance.now() - downTime > CLICK_MS) return;
+      const city = this.cityAt(e.clientX, e.clientY);
+      if (city) this.onPick(city);
+    }, { signal });
+    canvas.addEventListener('pointermove', (e) => {
+      if (e.buttons) return;
+      const over = this.cityAt(e.clientX, e.clientY) !== null;
+      if (over !== (canvas.style.cursor === 'pointer')) canvas.style.cursor = over ? 'pointer' : '';
+    }, { signal });
     const container = this.container = document.createElement('div');
     Object.assign(container.style, {
       position: 'absolute', inset: '0', overflow: 'hidden', pointerEvents: 'none', zIndex: '2', display: 'none',
@@ -58,6 +83,8 @@ export default class FarMapLabels {
     if (opacity <= 0 || !this.cities) {
       this.container.style.display = 'none';
       this.placedOpacity = -1;
+      this.boxes = [];
+      if (this.canvas.style.cursor === 'pointer') this.canvas.style.cursor = '';
       return;
     }
     this.container.style.display = '';
@@ -86,7 +113,7 @@ export default class FarMapLabels {
       const box = { x0: sx - DOT / 2 - PADDING, y0: sy - style.size * .7 - PADDING, x1: sx + DOT / 2 + GAP + textWidth + PADDING, y1: sy + style.size * .7 + PADDING };
       if (box.x1 > width) continue;
       if (placed.some((b) => b.x0 < box.x1 && box.x0 < b.x1 && b.y0 < box.y1 && box.y0 < b.y1)) continue;
-      placed.push(box);
+      placed.push({ ...box, city });
       const label = this.label(used++);
       if (label.city !== city) {
         label.city = city;
@@ -97,6 +124,7 @@ export default class FarMapLabels {
       label.element.style.display = 'flex';
       label.element.style.transform = `translate(${(sx - DOT / 2).toFixed(1)}px, ${sy.toFixed(1)}px)`;
     }
+    this.boxes = placed;
     for (let i = used; i < this.labels.length; i++) {
       this.labels[i].element.style.display = 'none';
       this.labels[i].city = null;
@@ -127,7 +155,18 @@ export default class FarMapLabels {
     return label;
   }
 
+  /** The city of the label at the client position, null for none (or the labels too faint to click). */
+  private cityAt(clientX: number, clientY: number): City | null {
+    if (this.placedOpacity < CLICKABLE_OPACITY) return null;
+    const rect = this.container.getBoundingClientRect();
+    const x = clientX - rect.left, y = clientY - rect.top;
+    // the boxes have the padding around them: the label itself
+    const box = this.boxes.find((b) => x >= b.x0 + PADDING && x <= b.x1 - PADDING && y >= b.y0 + PADDING && y <= b.y1 - PADDING);
+    return box?.city ?? null;
+  }
+
   public destruct(): void {
+    this.abort.abort();
     this.container.remove();
   }
 }
