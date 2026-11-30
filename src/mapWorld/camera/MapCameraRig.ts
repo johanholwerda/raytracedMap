@@ -159,9 +159,12 @@ export default class MapCameraRig {
     const way = Math.acos(Math.max(-1, Math.min(1, from[0] * to[0] + from[1] * to[1] + from[2] * to[2]))) * r;
     const d0 = this.camera.distance, d1 = view.distance;
     const inMap = !this.far && way < FLIGHT_GLOBE_MIN;
-    // high enough for the way to be flown on the globe: the middle of the climb (in log) past the return of the tilt
+    // from the globe view to a place in sight: it comes to the center of the screen, the way is in view already
+    const sight = this.far ? this.sightStart(to) : null;
+    // high enough for the way to be flown on the globe (not for a place in sight: going up would push it to the center
+    // first, the globe would wait and then rush after it): the middle of the climb (in log) past the return of the tilt
     const globe = Math.max(FAR_BAND_END * 4, (FAR_BAND_END * 1.5) ** 2 / Math.min(d0, d1));
-    const peak = Math.min(Math.max(d0, d1, way * FLIGHT_PEAK_PER_UNIT, inMap ? 0 : globe), farDistanceMax(this.projection));
+    const peak = Math.min(Math.max(d0, d1, sight ? 0 : way * FLIGHT_PEAK_PER_UNIT, inMap ? 0 : globe), farDistanceMax(this.projection));
     const doublings = Math.log2(peak / d0) + Math.log2(peak / d1);
     const seconds = Math.min(Math.max(FLIGHT_SECONDS_MIN + doublings * FLIGHT_SECONDS_PER_DOUBLING, FLIGHT_SECONDS_MIN), FLIGHT_SECONDS_MAX);
     const pivot = this.camera.pivot.position;
@@ -172,6 +175,7 @@ export default class MapCameraRig {
     this.flight = {
       from, to, inMap, fromWorld: [pivot.x, pivot.z], toWorld: [target.x, target.z], d0, peak, d1,
       lat, lng, yaw0, yaw1, pitch0: rotation.eulerXY.x, pitch1: view.pitch, seconds, t: 0, onTop: inMap ? undefined : onTop,
+      farPitch0: this.far ? rotation.eulerXY.x : PITCH_DOWN, sight,
       // the part of the time going up: as much as its part of the way up and down (in log of the distance)
       top: doublings > 1e-9 ? Math.log2(peak / d0) / doublings : 0,
     };
@@ -182,16 +186,21 @@ export default class MapCameraRig {
   /**
    * The flight of this frame, before the camera's update: the distance, the pivot (on the globe, or in the 3D map for a
    * way that stays in it) and the rotation. The pitch of the 3D map is the one it lands with.
+   * A flight from the globe view to a place in sight keeps it in sight: returns it and its progress u to the center of
+   * the screen, the pivot follows from it after the update (keepInSight).
    */
-  private stepFlight(): void {
+  private stepFlight(): { sight: Sight; u: number } | null {
     const f = this.flight!;
     // pressed on the map: the user takes over
     if (this.renderer.mouseListener.mouseDown) {
       this.flight = null;
-      return;
+      return null;
     }
     f.t = Math.min(f.t + Math.min(this.renderer.time.dt, .1) / f.seconds, 1);
-    const s = f.t;
+    // to a place in sight (keepInSight) the time starts slower (as 2 t^2, at the end as t): at the start the place is
+    // near the horizon, where the way over the globe goes as the root of the way on the screen, the globe would jump
+    // into motion
+    const s = f.sight ? f.t * f.t * (2 - f.t) : f.t;
     if (s >= f.top && f.onTop) {
       f.onTop();
       f.onTop = undefined;
@@ -204,11 +213,15 @@ export default class MapCameraRig {
       : Math.log(f.peak) + (Math.log(f.d1) - Math.log(f.peak)) * ease(f.top < 1 ? (s - f.top) / (1 - f.top) : 1);
     const wayStart = f.top / 2, wayEnd = f.top + (1 - f.top) / 2;
     this.camera.distance = Math.exp(lnD);
-    const u = f.inMap ? ease(s) : ease(Math.min(Math.max((s - wayStart) / Math.max(wayEnd - wayStart, 1e-9), 0), 1));
+    // the place in sight: on its way to the center of the screen from the start, done halfway down
+    const sight = this.far ? f.sight : null;
+    const u = f.inMap ? ease(s)
+      : sight ? ease(Math.min(s / wayEnd, 1))
+        : ease(Math.min(Math.max((s - wayStart) / Math.max(wayEnd - wayStart, 1e-9), 0), 1));
     if (f.inMap) {
       this.camera.pivot.setPositionValues(f.fromWorld[0] + (f.toWorld[0] - f.fromWorld[0]) * u, this.camera.pivot.position.y,
         f.fromWorld[1] + (f.toWorld[1] - f.fromWorld[1]) * u);
-    } else if (this.far) {
+    } else if (this.far && !sight) {
       // along the great circle
       const omega = Math.acos(Math.max(-1, Math.min(1, f.from[0] * f.to[0] + f.from[1] * f.to[1] + f.from[2] * f.to[2])));
       const so = Math.sin(omega);
@@ -218,14 +231,91 @@ export default class MapCameraRig {
       const world = this.projection.latLngToWorld(lat, lng);
       this.camera.pivot.setPositionValues(world.x, 0, world.z);
     }
-    // the globe view looks straight down on the way, the 3D map lands with its pitch
+    // the globe view turns straight down on the way (from the tilt it started with, as the place comes to the center of
+    // the screen), the 3D map lands with its pitch
     const rotation = this.camera.rotationController;
     const yaw = f.yaw0 + (f.yaw1 - f.yaw0) * u;
-    const pitch = this.far ? PITCH_DOWN : f.inMap ? f.pitch0 + (f.pitch1 - f.pitch0) * u : rotation.eulerXY.x;
+    const pitch = this.far ? f.farPitch0 + (PITCH_DOWN - f.farPitch0) * u
+      : f.inMap ? f.pitch0 + (f.pitch1 - f.pitch0) * u : rotation.eulerXY.x;
     rotation.eulerXY = new Vector2(pitch, yaw);
     rotation.resetSpeed();
     this.pitch3D = f.pitch1;
     if (f.t >= 1) this.flight = null;
+    return sight ? { sight, u } : null;
+  }
+
+  /**
+   * A flight from the globe view to a place in sight (null where it isn't): where on the screen it is, as the line
+   * from the center through it and the part of the way to the horizon on that line (Infinity where the line doesn't
+   * reach it), see keepInSight.
+   */
+  private sightStart(unit: Vec3): Sight | null {
+    const screen = this.globeScreen(unit);
+    if (!screen) return null;
+    const length = Math.hypot(screen[0], screen[1]);
+    if (length < 1e-9) return { unit, x: 0, y: 0, length: 0, horizonPart: Infinity };
+    const x = screen[0] / length, y = screen[1] / length;
+    return { unit, x, y, length, horizonPart: length / this.horizonAlong(x, y) };
+  }
+
+  /**
+   * After the camera's update (its rotation and distance of this frame): the globe turns, the least it takes, so that
+   * the place of a flight at progress u (stepFlight) is no farther from the center of the screen than (1 - u) of where
+   * it was, and than (1 - u) of the part of the way to the horizon it was at (the horizon goes down the screen as the
+   * camera climbs: the place stays below it). Where the camera's own move brings it closer (going up) the pivot stays:
+   * it never moves away from the place. A few rounds: the frame of the pivot turns north up again.
+   */
+  private keepInSight(sight: Sight, u: number): void {
+    const now = this.globeScreen(sight.unit);
+    // its line from the center: where it is now, else the one it started on
+    const nowLength = now ? Math.hypot(now[0], now[1]) : 0;
+    const x = now && nowLength > 1e-9 ? now[0] / nowLength : sight.x, y = now && nowLength > 1e-9 ? now[1] / nowLength : sight.y;
+    let length = sight.length * (1 - u);
+    if (Number.isFinite(sight.horizonPart)) length = Math.min(length, sight.horizonPart * (1 - u) * this.horizonAlong(x, y));
+    if (now && nowLength <= length) return;
+    let screen = new Vector2(x * length, y * length);
+    let hit = this.globeHit(screen);
+    // past the horizon all the same (it is at the edge of what a ray hits): the center, the pivot, is on the globe
+    if (!hit) {
+      screen = new Vector2(0, 0);
+      hit = this.globeHit(screen);
+    }
+    const unit = sight.unit;
+    for (let i = 0; i < 3 && hit; i++) {
+      if (hit[0] * unit[0] + hit[1] * unit[1] + hit[2] * unit[2] > 1 - 1e-15) break;
+      this.globe.rotate(hit, unit);
+      hit = this.globeHit(screen);
+    }
+    const world = this.projection.latLngToWorld(this.globe.lat, this.globe.lng);
+    this.camera.pivot.setPositionValues(world.x, 0, world.z);
+  }
+
+  /** How far (NDC) from the center of the screen the horizon is on the line through (x, y) (a unit vector), Infinity where the line doesn't reach it. */
+  private horizonAlong(x: number, y: number): number {
+    let lo = 0, hi = 1e3;
+    if (this.globeHit(new Vector2(x * hi, y * hi))) return Infinity;
+    for (let i = 0; i < 40; i++) {
+      const mid = (lo + hi) * .5;
+      if (this.globeHit(new Vector2(x * mid, y * mid))) lo = mid;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  /** Where the unit vector of the earth is on the screen (NDC, past it outside -1 to 1), null behind the globe or the camera. */
+  private globeScreen(unit: Vec3): [number, number] | null {
+    const camera = this.camera;
+    const back = camera.worldForward, right = camera.worldRight, up = camera.worldUp;
+    const d = camera.distance, r = globeRadius(this.projection);
+    const p = this.globe.unitToLocal(unit, r);
+    // from the eye (relative to the pivot) to the point
+    const vx = p[0] - back.x * d, vy = p[1] - back.y * d, vz = p[2] - back.z * d;
+    // the side of the globe facing the eye: the normal at the point (from the center at (0, -r, 0)) against the view ray
+    if (p[0] * vx + (p[1] + r) * vy + p[2] * vz >= 0) return null;
+    const z = -(vx * back.x + vy * back.y + vz * back.z);
+    if (z <= 0) return null;
+    const tanHalf = Math.tan(camera.projection.FOV * .5), aspect = camera.projection.aspectRatio;
+    return [(vx * right.x + vy * right.y + vz * right.z) / (z * tanHalf * aspect), (vx * up.x + vy * up.y + vz * up.z) / (z * tanHalf)];
   }
 
   /**
@@ -301,7 +391,7 @@ export default class MapCameraRig {
     } else {
       // in the band the keys don't rotate, and what the mouse or the fingers turn of the rotation is undone after the
       // update: back below the band the camera has the pitch and the yaw it had going into it
-      if (this.flight) this.stepFlight();
+      const sight = this.flight ? this.stepFlight() : null;
       const rotation = this.camera.rotationController;
       const locked = this.band > 0 && !this.far;
       const euler = locked ? rotation.eulerXY.clone() : null;
@@ -316,6 +406,7 @@ export default class MapCameraRig {
         rotation.eulerXY = euler;
         rotation.resetSpeed();
       }
+      if (sight && this.far) this.keepInSight(sight.sight, sight.u);
       this.keepZoomAnchor();
       this.updateFarMode();
       // eases out the bank left over from airplane mode
@@ -545,8 +636,18 @@ type Flight = {
   d0: number; peak: number; d1: number; yaw0: number; yaw1: number; pitch0: number; pitch1: number; seconds: number; t: number;
   // the part of the time going up (to peak)
   top: number;
+  // the pitch of the globe view at the start (its tilt, eased down on the way), straight down for a flight from the 3D map
+  farPitch0: number;
+  // a flight from the globe view: where the place was on the screen, null where it wasn't in sight (see sightStart)
+  sight: Sight | null;
   onTop?: () => void;
 };
+
+/**
+ * The place of a flight (a unit vector of the earth) on the screen at its start: on the line (x, y) (a unit vector,
+ * NDC) from the center, length from it, the part horizonPart of the way to the horizon (Infinity: none on the line).
+ */
+type Sight = { unit: Vec3; x: number; y: number; length: number; horizonPart: number };
 
 /**
  * The yaw nearest to yaw at which the view (pitch, yaw) is at least minAngle (radians) away from the direction to the
