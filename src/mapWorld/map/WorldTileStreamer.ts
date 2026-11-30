@@ -180,13 +180,14 @@ export default class WorldTileStreamer {
   /**
    * The level of detail of the ground of a tile, see terrainLevel: from this distance from the eye (in tile sizes, the
    * terrainLod param) on at level 1, from TERRAIN_LOD_STEP times it on at level 2 (TERRAIN_LOD_MAX of terrainGrid.ts).
-   * At 1 (4K, RTX 3080): the view over the IJ in Amsterdam (44 tiles: 8 at level 0, 12 at 1, 24 at 2) had 6.0M indices
-   * of layers instead of 9.6M, its gBuffer pass took 0.41 ms instead of 0.48 ms, the image the same within its noise;
-   * San Francisco downtown 2.4M instead of 3.8M, 0.33 ms instead of 0.37 ms. A view close to the ground has the tiles in
-   * it at level 0.
+   * Since the far layers come from the ground atlas, the level no longer shows in the gBuffer pass (4K, RTX 3080,
+   * dist=1700 pitch=1.2): Amsterdam .296 ms with every tile at level 0, .294 at 1/2.5, .296 at 1.5/2; San Francisco
+   * .184 / .184 / .183. What the coarser levels still save: the worker time of the draped layers (level 2 is built
+   * flat, about 5.5 ms less per tile), and in Amsterdam the water reflections (.607 ms at level 0 against .54). A view
+   * close to the ground has the tiles in it at level 0.
    */
-  private static readonly TERRAIN_LOD_DISTANCE = 1;
-  private static readonly TERRAIN_LOD_STEP = 2.5;
+  private static readonly TERRAIN_LOD_DISTANCE = 1.5;
+  private static readonly TERRAIN_LOD_STEP = 2;
   // a tile keeps its level until its distance is this part past the threshold: the camera moving to and fro over it
   // doesn't build it again and again
   private static readonly TERRAIN_LOD_HYSTERESIS = .15;
