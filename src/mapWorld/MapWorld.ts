@@ -19,7 +19,8 @@ import MapUrlSync from './MapUrlSync';
 import MapWorldBench from './debug/MapWorldBench';
 import MapWorldVideo from './debug/MapWorldVideo';
 import BuildingPicker from './ui/BuildingPicker';
-import FarMap from './farMap/FarMap';
+import FarMap, { mapStyleWeight } from './farMap/FarMap';
+import FarMapLabels from './farMap/FarMapLabels';
 import { farBandFade, farFogStrength, farWorldToLatLng, RECENTER_DISTANCE } from './farMap/farMapCoords';
 import MapWorldUI from './ui/MapWorldUI';
 import {
@@ -80,6 +81,9 @@ export default class MapWorld {
   // the map from far above, past the band of farMapCoords.ts. Made the first time the camera reaches the band: its atlas
   // (128 MB) and workers cost nothing on a page that is never zoomed out
   private farMap: FarMap | null = null;
+  // the names of the cities on the far map in its map style, made with it
+  private farLabels: FarMapLabels | null = null;
+  private canvasParent!: HTMLElement;
   // the farMapTiles param: the edges of its tiles drawn
   private farTiles?: ParamBool;
   // the fade of the far map by the camera distance (farBandFade) in the last frame, see updateFarBand
@@ -148,6 +152,7 @@ export default class MapWorld {
   // false when WebGPU isn't available: the Renderer then shows its "WebGPU Not Supported" message and nothing else starts
   async start(canvasParent: HTMLElement, preloader: WebGPUPreLoader, uiVisible: boolean): Promise<boolean> {
     LogGL.ENABLED = true;
+    this.canvasParent = canvasParent;
 
     // router5 strips query params on start; bootstrap.ts keeps the original.
     const urlParams = new URLSearchParams(window.location.search || (window as any).__initialSearch || '');
@@ -537,6 +542,7 @@ export default class MapWorld {
   private drawFarMap(fade: number, drew3D: boolean): void {
     if (this.cameraRig.band <= 0 && fade <= 0) {
       this.farDrawnFade = -1;
+      this.farLabels?.update(this.camera, this.mapManager.projection, 0, false);
       return;
     }
     const canvas = this.renderer.canvas;
@@ -544,6 +550,8 @@ export default class MapWorld {
       const map = this.mapManager;
       this.farMap = new FarMap(this.renderer, map.projection, map.tileService, this.mapRenderer.sky, this.mapRenderer.geometry.farPalette);
       this.farMap.debugTiles = this.farTiles?.value === true;
+      // not in a video or a bench: their frames are the canvas
+      if (!this.video && !this.bench) this.farLabels = new FarMapLabels(this.canvasParent);
     }
     const farMap = this.farMap;
     farMap.setShading(this.mapRenderer.farShading);
@@ -555,6 +563,10 @@ export default class MapWorld {
       this.farDrawnFade = -1;
     }
     this.renderer.finish();
+    // the names fade in over the second half of the map style
+    this.camera.projection.resetJitter();
+    const labels = fade * Math.min(Math.max(mapStyleWeight(farMap.zoom) * 2 - 1, 0), 1);
+    this.farLabels?.update(this.camera, this.mapManager.projection, labels, this.camera.changed);
   }
 
   destruct(): void {
@@ -565,5 +577,6 @@ export default class MapWorld {
     this.mapManager.destruct();
     this.mapRenderer?.destruct();
     this.farMap?.destruct();
+    this.farLabels?.destruct();
   }
 }

@@ -106,3 +106,9 @@ export const FAR_ROLL_END = 9;
 export function farRoll(distance: number): number {
   return smoothstep(0, 1, Math.log(distance / FAR_BAND_END) / Math.log(FAR_ROLL_END / FAR_BAND_END));
 }
+
+/** The world xz of a lat / lng (degrees) in the plane of the far map, the inverse of farWorldToLatLng. x not wrapped. */
+export function latLngToFarWorld(projection: MapProjection, lat: number, lng: number): { x: number; z: number } {
+  const k = mercatorScale(projection);
+  return { x: k * (lng - projection.lngMid) * Math.PI / 180, z: -k * (latToPsi(lat) - latToPsi(projection.latMid)) };
+}
