@@ -24,7 +24,9 @@ export const NICE_VIEWS: string[] = [
   'lat=48.859109&lng=2.293544&dist=1288&pitch=-35.20&yaw=-25.59&time=sunrise',
   'lat=46.006274&lng=7.731999&dist=921&pitch=-20.54&yaw=-63.60&time=afternoon',
   'lat=3.144224&lng=101.697996&dist=1406&pitch=-29.92&yaw=35.95&time=sunset',
-  'lat=-33.919877&lng=18.423894&dist=830&pitch=-16.14&yaw=149.81&time=afternoon'
+  'lat=-33.919877&lng=18.423894&dist=830&pitch=-16.14&yaw=149.81&time=afternoon',
+  'lat=22.510936&lng=114.128048&dist=1352&pitch=-19.31&yaw=-102.41&time=sunrise',
+  'lat=22.447803&lng=114.169330&dist=1112&pitch=-20.83&yaw=-35.21&time=afternoon'
 ];
 
 export type NiceView = { lat: number; lng: number; dist: number; pitch: number; yaw: number; time?: string };
