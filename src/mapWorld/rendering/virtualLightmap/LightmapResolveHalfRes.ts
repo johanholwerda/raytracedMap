@@ -9,7 +9,7 @@ import MapGBuffer from '../deferred/MapGBuffer';
 import shader from './lightmapResolveHalfRes.wgsl?raw';
 
 /**
- * The sky visibility lightmap at half resolution (lightmapResolveHalfRes.wgsl): the lookup of getLightmapLighting for 1
+ * The virtual lightmap at half resolution (lightmapResolveHalfRes.wgsl): the lookup of getLightmapLighting for 1
  * pixel per 2 x 2 block of the gBuffer, into an rg32uint target of the visibility and a key of the surface point. With
  * the sun in the lightmap (VirtualLightmap.setSun) the sun visibility too, in the same lookup. The
  * deferred shading blends the samples around a pixel that are on its surface point (getHalfResLighting in

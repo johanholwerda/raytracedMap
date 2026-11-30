@@ -132,7 +132,7 @@ export default class MapWater {
     this.reflectTerrain = waterGroup.addParamBool('reflectTerrain', true, { callback: setDirty });
     this.reflectionRays = waterGroup.addParamSelect('reflectionRays', ReflectionRays.PerPixel, REFLECTION_RAYS, { callback: setDirty });
     this.reflectionDarkening = waterGroup.addParamFloat('reflectionDarkening', .5, 0, 1, { callback: setDirty });
-    // Only with the sky visibility lightmap: it keeps the BVH of the buildings up to date.
+    // Only with the virtual lightmap: it keeps the BVH of the buildings up to date.
     // the buildings and trees in the water: none, only darkening it, in their colors shaded as a face the lightmap has
     // no texels of (reflectionUnseen), or lit by the lightmap where the rays hit them
     this.reflectionType = waterGroup.addParamSelect('reflectionType', ReflectionType.Lightmap, REFLECTION_TYPES, { callback: setDirty });

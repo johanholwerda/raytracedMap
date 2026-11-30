@@ -20,7 +20,7 @@ struct Uniforms {
   // the height of the bottom of the cars over the ground under them
   groundY : f32,
   carCount : u32,
-  // the sky visibility lightmap, see VirtualLightmap.setResolveUniforms. Not all are used here
+  // the virtual lightmap, see VirtualLightmap.setResolveUniforms. Not all are used here
   lightmapEnabled : u32,
   stochasticLevel : u32,
   pixelSize : f32,

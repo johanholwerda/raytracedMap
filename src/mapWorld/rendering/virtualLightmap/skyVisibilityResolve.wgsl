@@ -1,4 +1,4 @@
-//the sky visibility of the sky visibility lightmap at a point, for the deferred shading (deferredShading.wgsl).
+//the sky visibility of the virtual lightmap at a point, for the deferred shading (deferredShading.wgsl).
 //Texels of 1 word, the visibility and the paths it holds as 2 x f16, see
 //updateVirtualLightmap.wgsl. The functions return the visibility in rgb, and the shading
 //multiplies it by the sky color. With the sun in the lightmap (VirtualLightmap.setSun) the sun half of the texels

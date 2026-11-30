@@ -1,4 +1,4 @@
-//any hit rays against the buildings of the map for the sky visibility lightmap: whether a ray reaches the sky. The city
+//any hit rays against the buildings of the map for the virtual lightmap: whether a ray reaches the sky. The city
 //buffer of CityScene.ts (see CityTraceBlock in cityLayout.ts), without the ground plane (the rays go up, see
 //getPathVisibility in updateVirtualLightmap.wgsl), the hit point, its normal and its surface: the first building
 //the ray hits ends it. Needs uniforms.cityTileCount and cityRoot, and cityBuffer. Distances in world units

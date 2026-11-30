@@ -90,7 +90,7 @@ override WATER_RIPPLES : bool = false;
 // the ripples of the water, see WaterRippleTexture.ts
 @group(0) @binding(4) var rippleTexture : texture_2d<f32>;
 @group(0) @binding(5) var rippleSampler : sampler;
-// the sky visibility lightmap, see VirtualLightmap
+// the virtual lightmap, see VirtualLightmap
 @group(0) @binding(6) var<storage, read> tileBuffer : array<u32>;
 @group(0) @binding(7) var<storage, read> lightingBuffer : array<u32>;
 // the sky of the atmosphere: its light on what the rays hit, see skyAtmosphere.wgsl

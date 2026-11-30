@@ -28,7 +28,7 @@ import skyAtmosphere from '../sky/skyAtmosphere.wgsl?raw';
 
 /**
  * Shades the gBuffer of MapWorld into the scene color, once per pixel: see deferredShading.wgsl. The materials take
- * the shading params (sky, sun, fog, shadows) by name and read the sky visibility lightmap
+ * the shading params (sky, sun, fog, shadows) by name and read the virtual lightmap
  * (VirtualLightmap.addResolveMaterial).
  * The water reflections trace the city of the lightmap (CityScene), mirrored on the ripples of WaterRippleTexture, see
  * setWaterReflections: a ray per water pixel here, or the rays of WaterReflectionHalfRes. What they hit is lit by the

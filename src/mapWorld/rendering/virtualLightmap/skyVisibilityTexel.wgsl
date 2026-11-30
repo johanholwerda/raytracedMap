@@ -1,4 +1,4 @@
-//PACKED_TEXELS (VirtualLightmap.packedTexels): a texel of the sky visibility lightmap is 1 word that counts rays,
+//PACKED_TEXELS (VirtualLightmap.packedTexels): a texel of the virtual lightmap is 1 word that counts rays,
 //also with the sun: the sky rays that reached the sky (bits 0-8), the sky rays (9-17), the sun rays that reached the sun
 //(18-24) and the sun rays (25-31). The visibility is hits / rays, exact (or of before, see STALE_COUNT), and trace_main adds the batch of a cell with 1
 //compare exchange per texel (addPackedBatch in updateVirtualLightmap.wgsl). Without it a texel is the running average and

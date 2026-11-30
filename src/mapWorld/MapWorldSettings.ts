@@ -1,6 +1,6 @@
 import { LightmapResolution, LightmapView } from './rendering/virtualLightmap/VirtualLightmap';
 
-// The quality param: the renderer (forward or deferred) and the settings of the sky visibility lightmap, the TAA and
+// The quality param: the renderer (forward or deferred) and the settings of the virtual lightmap, the TAA and
 // the tilt-shift it sets.
 export enum Quality {
   VeryHigh,
@@ -19,7 +19,7 @@ export enum ShadowMode {
   None,
   // the cascaded VSM shadow map of SunShadows
   ShadowMap,
-  // the sun visibility the texels of the sky visibility lightmap hold (VirtualLightmap.setSun): rays per texel,
+  // the sun visibility the texels of the virtual lightmap hold (VirtualLightmap.setSun): rays per texel,
   // fewer than 1 per pixel. Needs the lightmap, else it is raytrace
   LightmapRaytrace,
   // a ray per pixel against the city of the lightmap, soft with the TAA and hard without
@@ -67,7 +67,7 @@ export type QualitySettings = {
   viewDistanceMax: number;
   // forward shaded (MapGeometry.drawForward) instead of the gBuffer and the deferred shading
   forward: boolean;
-  // the sky visibility lightmap, else the sky term
+  // the virtual lightmap, else the sky term
   skyVisibility: boolean;
   // the TAA, else no jitter and no history (no anti-aliasing)
   TAAEnabled: boolean;
@@ -275,7 +275,7 @@ export enum DrawMode {
   Overdraw,
   // the full shading with the bounding boxes of the building meshes over it
   BoundingBoxes,
-  // the sky visibility lightmap with one of its views, see LightmapView
+  // the virtual lightmap with one of its views, see LightmapView
   SkyLight,
   VirtualLightmap,
   LightmapTiles,
@@ -311,7 +311,7 @@ export const DRAW_MODES: Record<string, DrawMode> = {
   'layer atlas': DrawMode.LayerAtlas,
 };
 
-// The view of the sky visibility lightmap per draw mode, the others shade with it.
+// The view of the virtual lightmap per draw mode, the others shade with it.
 // The SHADOW_VIEW of deferredShading.wgsl per draw mode, the others shade.
 export const SHADOW_VIEWS: Partial<Record<DrawMode, number>> = {
   [DrawMode.Shadows]: 1,

@@ -1,4 +1,4 @@
-//the update of the sky visibility lightmap: claim_main, select_main and trace_main, see VirtualLightmap.ts.
+//the update of the virtual lightmap: claim_main, select_main and trace_main, see VirtualLightmap.ts.
 //updateCityLightmap.wgsl with albedo 0: a ray that hits a surface adds nothing, so a texel holds the part of the sky its
 //point sees, cosine weighted (1 on an open roof, .5 on an open wall). The shading multiplies it by the sky color. So
 //there is no light that changes, no cached lighting at a ray hit, no sun ray, and 1 any hit ray per path at most.

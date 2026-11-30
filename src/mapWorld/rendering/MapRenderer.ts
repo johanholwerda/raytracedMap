@@ -72,7 +72,7 @@ export type MapFrame = {
 
 /**
  * Draws the map, shaded deferred: 1 gBuffer pass with a jittered camera (MapGBuffer), shaded once per pixel
- * (DeferredShading) with the light of the sky visibility lightmap, the reprojected SSAO over it, and TAA instead of
+ * (DeferredShading) with the light of the virtual lightmap, the reprojected SSAO over it, and TAA instead of
  * MSAA, then the PostProcess (the AO composite, the cars and the tilt-shift). The forward quality takes the
  * ForwardPath instead. It owns the passes, what is drawn (MapGeometry, CarTraffic), the sun (SunShadows), the water
  * (MapWater), the snow (MapSnow) and the params of the shading.

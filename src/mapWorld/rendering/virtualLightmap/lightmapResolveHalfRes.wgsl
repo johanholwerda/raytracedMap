@@ -1,4 +1,4 @@
-// The sky visibility lightmap at half resolution, see LightmapResolveHalfRes.ts: 1 sample per 2 x 2 pixels of the gBuffer,
+// The virtual lightmap at half resolution, see LightmapResolveHalfRes.ts: 1 sample per 2 x 2 pixels of the gBuffer,
 // at the top left pixel of the block. The lookup (getLightmapLighting: hash table probes and texel loads, for 1 to 3
 // levels) is the most expensive part of the deferred shading; the shading blends these samples instead
 // (getHalfResLighting in deferredShading.wgsl). With LIGHTMAP_SUN also the sun visibility of the texels (the shadows of
@@ -49,7 +49,7 @@ struct Uniforms {
 
 @group(0) @binding(0) var<uniform> uniforms : Uniforms;
 @group(0) @binding(1) var<storage, read> tileBuffer : array<u32>;
-// the sky visibility lightmap: 1 word per texel, see VirtualLightmap
+// the virtual lightmap: 1 word per texel, see VirtualLightmap
 @group(0) @binding(2) var<storage, read> lightingBuffer : array<u32>;
 // the gBuffer: its 2 targets and its depth, see mapGBufferPacking.wgsl
 @group(0) @binding(3) var gBufferTexture : texture_2d<u32>;

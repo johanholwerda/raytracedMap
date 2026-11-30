@@ -1,6 +1,6 @@
 // The shading of MapWorld from its gBuffer (see MapGBuffer.ts), once per pixel: the forward shading of
 // shaders/shading.wgsl (sun with the VSM cascades, sky times the albedo, fog, dither, selection highlight) with the
-// sky visibility lightmap in place of the sky term when it is enabled. The forward pass did the lightmap
+// virtual lightmap in place of the sky term when it is enabled. The forward pass did the lightmap
 // gather for every fragment of the overdraw, which made it the most expensive pass.
 // The water reflects the buildings: a ray from a water pixel, mirrored on its normal, traced against the city
 // (isOccluded of skyVisibilityTrace.wgsl) darkens the pixel when it hits a building. The ray is mirrored on the animated
@@ -49,7 +49,7 @@ struct Uniforms {
   varianceMin : f32,
   // for the noise of stochasticLevel
   frame : f32,
-  // the sky visibility lightmap (LIGHTMAP_ENABLED), see VirtualLightmap.setResolveUniforms
+  // the virtual lightmap (LIGHTMAP_ENABLED), see VirtualLightmap.setResolveUniforms
   pixelSize : f32,
   pixelScale : f32,
   texelsPerPixel : f32,
@@ -128,7 +128,7 @@ override LIGHTMAP_VIEW : u32 = 0u;
 override HALF_RES_BILINEAR : bool = false;
 // The feature switches: constants (set by the host, a pipeline per combination), so the shader of a setting has none of
 // the code of the others.
-// the sky visibility lightmap in place of the sky term, see VirtualLightmap.setResolveUniforms
+// the virtual lightmap in place of the sky term, see VirtualLightmap.setResolveUniforms
 override LIGHTMAP_ENABLED : bool = false;
 // the lightmap from the half resolution samples of halfResTexture, see getHalfResLighting
 override LIGHTMAP_HALF_RES : bool = false;
@@ -174,7 +174,7 @@ struct ShadowMapData {
 @group(0) @binding(2) var shadowMaps : texture_2d_array<f32>;
 @group(0) @binding(6) var<storage, read> shadowMapData : array<ShadowMapData>;
 @group(0) @binding(7) var<storage, read> tileBuffer : array<u32>;
-// the sky visibility lightmap: 1 word per texel, see VirtualLightmap
+// the virtual lightmap: 1 word per texel, see VirtualLightmap
 @group(0) @binding(8) var<storage, read> lightingBuffer : array<u32>;
 // the gBuffer: its 2 targets and its depth, see mapGBufferPacking.wgsl
 @group(0) @binding(10) var gBufferTexture : texture_2d<u32>;
@@ -182,7 +182,7 @@ struct ShadowMapData {
 @group(0) @binding(13) var gBufferDepth : texture_depth_2d;
 // the albedo of each material of the gBuffer, see MapGBuffer.paletteBuffer
 @group(0) @binding(11) var<storage, read> materialPalette : array<vec4<f32>>;
-// the sky visibility lightmap at half resolution, see lightmapResolveHalfRes.wgsl
+// the virtual lightmap at half resolution, see lightmapResolveHalfRes.wgsl
 @group(0) @binding(14) var halfResTexture : texture_2d<u32>;
 // the sky and the sun visibility alone (rg16float), for HALF_RES_BILINEAR. Bilinear, clamped to the edge
 @group(0) @binding(18) var halfResFiltered : texture_2d<f32>;

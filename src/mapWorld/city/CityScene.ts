@@ -25,7 +25,7 @@ type Tile = {
 };
 
 /*
-The buildings and trees the rays of the sky visibility lightmap hit, see isOccluded in skyVisibilityTrace.wgsl. One storage
+The buildings and trees the rays of the virtual lightmap hit, see isOccluded in skyVisibilityTrace.wgsl. One storage
 buffer of vec4s:
 -from 0 the top level BVH over the tiles (TLAS_NODES_MAX nodes at most). Its leaves are the roots of the BVHs of the
  tiles: all are in world space, so the 2 levels are 1 tree and the traversal 1 loop. Made again when a tile comes or goes
