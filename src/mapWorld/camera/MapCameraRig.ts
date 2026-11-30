@@ -9,7 +9,7 @@ import type { ShadowMapAhead } from '../rendering/sun/ShadowMap';
 import type { UrlCamera } from '../MapUrlSync';
 import AirplaneController from './AirplaneController';
 import OrbitKeyRotation from './OrbitKeyRotation';
-import { farBand, farBandPitch, farDistanceMax, PITCH_DOWN } from '../farMap/farMapCoords';
+import { farBand, farBandPitch, farDistanceMax, farRoll, PITCH_DOWN } from '../farMap/farMapCoords';
 
 // 1 / seconds: how fast the orbit pivot eases to the ground under it, and how close (m) it snaps onto it, see followGround
 const PIVOT_GROUND_RATE = 6;
@@ -70,6 +70,8 @@ export default class MapCameraRig {
   public band = 0;
   // the pitch and yaw of the user while the band locks them, see update
   private lockedEuler: Vector2 | null = null;
+  // the turn of the yaw from north up when the camera last left the band, see rollNorthUp
+  private rollFrom = 0;
 
   /**
    * @param flatGround whether the elevation is off: the ground is flat at 0, the height field empty
@@ -193,8 +195,26 @@ export default class MapCameraRig {
       return;
     }
     const euler = this.lockedEuler ?? this.camera.rotationController.eulerXY;
+    this.rollNorthUp(euler);
     const pitch = euler.x + (PITCH_DOWN - euler.x) * farBandPitch(this.band);
     this.camera.pivot.euler = new Vector3(pitch, euler.y, 0);
+  }
+
+  /**
+   * Past the band the yaw turns to north up as the camera zooms out (farRoll), the shortest way. Into the locked yaw
+   * (see update), which the rotation controller gets back: it stays when the camera zooms in again. The yaw only ever
+   * gets nearer to north: at most farRoll's part of the turn it had at the end of the band is left.
+   */
+  private rollNorthUp(euler: Vector2): void {
+    // the turn from north up, -PI to PI
+    const offset = euler.y - Math.PI * 2 * Math.round(euler.y / (Math.PI * 2));
+    const roll = farRoll(this.camera.distance);
+    if (roll <= 0) {
+      this.rollFrom = Math.abs(offset);
+      return;
+    }
+    const left = Math.min(Math.abs(offset), (1 - roll) * this.rollFrom);
+    euler.y += Math.sign(offset) * left - offset;
   }
 
   /**
