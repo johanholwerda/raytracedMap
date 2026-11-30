@@ -87,7 +87,8 @@ export type LightmapFrame = {
 };
 
 /*
-A virtual lightmap (see irradianceCache/virtualLightmap/VirtualLightmap.ts) with the albedos of the buildings and the ground at 0: ray traced ambient occlusion. A ray that hits a
+The scheme of the virtualLightmaps project (irradianceCache/virtualLightmap/VirtualLightmap.ts there, see
+https://github.com/johanholwerda/virtualLightmaps) with the albedos of the buildings and the ground at 0: ray traced ambient occlusion. A ray that hits a
 surface adds nothing, so a texel holds the part of the sky its point sees (cosine weighted: 1 on an open roof, .5 on an
 open wall), and the deferred shading multiplies it by the sky color (deferredShading.wgsl). The same
 virtual lightmap, charts (cityLayout.ts), cells and claims as a lightmap with bounces would use, and what that makes simpler:
