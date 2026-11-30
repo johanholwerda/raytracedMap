@@ -1,5 +1,8 @@
-import ElevationService from './ElevationService';
+import { VectorTile } from '@mapbox/vector-tile';
+import { PbfReader } from 'pbf';
+import ElevationService, { terrainGridCells } from './ElevationService';
 import type { TileGrid } from './ElevationService';
+import { buildingVolume } from './buildingBumps';
 import type { WorldBuildMessage, WorldBuildDone, WorldWorkerRequest } from './worldMapWorker';
 import { jobClock } from './jobTimes';
 import type { JobTimes } from './jobTimes';
@@ -83,11 +86,60 @@ function setOrigin(lat: number, lng: number): void {
   void service.originLoaded.then((height) => ctx.postMessage({ type: 'origin', lat, lng, height }));
 }
 
-/** The heights of the tile of a job (ElevationService.getTileGrid), relative to the ground at the center of its bounds. */
-function getHeights(job: WorldWorkerRequest): Promise<TileGrid> {
+/**
+ * The heights of the tile of a job (ElevationService.getTileGrid), relative to the ground at the center of its bounds,
+ * without the bumps of the buildings (see buildingBumps.ts). pbf: the vector tile of the job, being fetched.
+ */
+async function getHeights(job: WorldWorkerRequest, pbf: Promise<ArrayBuffer | null>): Promise<TileGrid> {
   // the projection center, as MapProjection.setBounds has it: where MapWorld puts the origin
   setOrigin((job.bounds.south + job.bounds.north) * 0.5, (job.bounds.west + job.bounds.east) * 0.5);
-  return service.getTileGrid(job.tile);
+  const cells = terrainGridCells(job.tile.z);
+  const volumes = await Promise.all(job.neighbours.map((url, k) => {
+    if (!url) return null;
+    return k === 4 ? volumeOf(url, cells, job.margin, pbf) : neighbourVolume(url, cells, job.margin);
+  }));
+  return service.getTileGrid(job.tile, cells, volumes);
+}
+
+// --- the buildings, for the heights
+
+/**
+ * The buildingVolume of the vector tiles by url, LRU: of the tiles of the jobs, and of their neighbours, which most
+ * often are tiles of jobs too. 16 KB each.
+ */
+const volumes = new Map<string, Promise<Float32Array | null>>();
+const VOLUMES_MAX = 256;
+
+/**
+ * The buildingVolume of the vector tile at url. pbf: the tile, being fetched for its job, else it is fetched here. The
+ * volume is made as soon as the tile is there, before the job hands it to a build worker (transferred): the heights,
+ * which the job waits for too, need it.
+ */
+function volumeOf(url: string, cells: number, low: boolean, pbf?: Promise<ArrayBuffer | null>): Promise<Float32Array | null> {
+  const cached = volumes.get(url);
+  if (cached) {
+    volumes.delete(url);
+    volumes.set(url, cached);
+    return cached;
+  }
+  const promise = (pbf ?? fetchTile(url, undefined, low)).then((data) => {
+    if (!data || data.byteLength === 0) return null;
+    return buildingVolume(new VectorTile(new PbfReader(new Uint8Array(data))).layers.building, cells);
+  });
+  volumes.set(url, promise);
+  // the job of the tile was cancelled, or a network error: fetched again by the next that needs it
+  promise.catch(() => { if (volumes.get(url) === promise) volumes.delete(url); });
+  while (volumes.size > VOLUMES_MAX) volumes.delete(volumes.keys().next().value as string);
+  return promise;
+}
+
+/** The buildingVolume of a neighbour: when its own job is cancelled while it fetches its tile, fetched here. */
+async function neighbourVolume(url: string, cells: number, low: boolean): Promise<Float32Array | null> {
+  try {
+    return await volumeOf(url, cells, low);
+  } catch {
+    return volumeOf(url, cells, low);
+  }
 }
 
 // --- the jobs
@@ -105,7 +157,7 @@ const ready: Ready[] = [];
 const pending = new Map<number, WorldWorkerRequest>();
 
 /** The vector tile, null when the server has none for it (open ocean at high zoom, ...). */
-async function fetchTile(url: string, signal: AbortSignal, low: boolean): Promise<ArrayBuffer | null> {
+async function fetchTile(url: string, signal: AbortSignal | undefined, low: boolean): Promise<ArrayBuffer | null> {
   const response = await fetch(url, { signal, priority: low ? 'low' : 'auto' });
   if (response.status === 204 || response.status === 404) return null;
   if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
@@ -123,10 +175,11 @@ async function start(job: WorldWorkerRequest): Promise<void> {
   fetching.set(job.id, abort);
   pending.set(job.id, job);
   try {
-    // the heights of the ground, in parallel with the vector tile
+    // the heights of the ground, in parallel with the vector tile (they need its buildings)
+    const tile = fetchTile(job.url, abort.signal, job.margin);
     const [pbf, grid] = await Promise.all([
-      fetchTile(job.url, abort.signal, job.margin).then((data) => (times.pbf = jobClock(), data)),
-      job.elevation ? getHeights(job).then((data) => (times.heights = jobClock(), data)) : null,
+      tile.then((data) => (times.pbf = jobClock(), data)),
+      job.elevation ? getHeights(job, tile).then((data) => (times.heights = jobClock(), data)) : null,
     ]);
     // cancelled meanwhile: the pool has dropped it
     if (abort.signal.aborted) return;

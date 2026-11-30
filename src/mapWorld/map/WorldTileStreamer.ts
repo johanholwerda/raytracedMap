@@ -739,9 +739,19 @@ export default class WorldTileStreamer {
     const { tile, key } = entry;
     const generation = this.generation;
     const url = this.tiles.tileUrl(tile);
+    const elevation = this.elevation !== null;
+    const neighbours: string[] = [];
+    if (elevation) {
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const n = { z: tile.z, x: tile.x + dx, y: tile.y - dy };
+          neighbours.push(this.tiles.isValid(n) ? this.tiles.tileUrl(n) : '');
+        }
+      }
+    }
     const job = this.pool.start({
       url, tile, bounds: this.projection.bounds, wantTerrain: entry.terrain, wantBuildings: entry.city, wantTrees: this.treesEnabled,
-      elevation: this.elevation !== null, margin: entry.margin,
+      elevation, neighbours, margin: entry.margin,
     });
     this.inFlight.set(key, { terrain: entry.terrain, city: entry.city, job: job.id, entry });
     // not after a clear, and not when the job was cancelled (the tile may be asked for again by then, as another job)

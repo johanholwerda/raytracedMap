@@ -3,6 +3,7 @@ import decodePngRgba8 from 'webGPU-framework/utils/image/decodePngRgba8';
 import { tileToLatLon, type TileCoord } from './geo';
 import { demPixelMeters, removeDemSpikes } from './demSpikes';
 import { COARSE_ZOOM, correctArcticDem, mayBeArcticDem } from './arcticDem';
+import { BUMP_RING, removeBuildingBumps } from './buildingBumps';
 
 /*
 The height of the ground, from the terrarium elevation tiles of the AWS Open Data terrain tiles (Mapzen, Tilezen joerd):
@@ -116,22 +117,26 @@ export default class ElevationService {
    * (cells + 3)^2, row j (from the south, -1 to cells + 1) after row, column i from the west. Lat and lng are uniform
    * over the tile, row and column 0 and cells at its edges exactly. The ring is for the normals on the edges, see
    * TerrainGrid. With the height of the sea relative to the same origin (see seaMask.ts). Rejects when an elevation
-   * tile can't be loaded (the map tile retries later).
+   * tile can't be loaded (the map tile retries later). covers: the building cover of the tile and its 8 neighbours
+   * (see removeBuildingBumps): the bumps of the buildings are taken out of the ground.
    */
-  public async getTileGrid(tile: TileCoord, cells = terrainGridCells(tile.z)): Promise<TileGrid> {
+  public async getTileGrid(tile: TileCoord, cells = terrainGridCells(tile.z), covers?: (Float32Array | null)[]): Promise<TileGrid> {
     const sw = tileToLatLon(0, 1, 1, tile), ne = tileToLatLon(1, 0, 1, tile);
-    const outer = cells + 3;
+    // the ring for removeBuildingBumps around the 1 of the result
+    const ring = covers ? 1 + BUMP_RING : 1;
+    const outer = cells + 1 + 2 * ring;
     const at = (k: number, from: number, to: number) => k === 0 ? from : k === cells ? to : from + (to - from) * k / cells;
     const lats = new Float64Array(outer * outer), lngs = new Float64Array(outer * outer);
     for (let j = 0; j < outer; j++) {
-      const lat = at(j - 1, sw.lat, ne.lat);
+      const lat = at(j - ring, sw.lat, ne.lat);
       for (let i = 0; i < outer; i++) {
         lats[j * outer + i] = lat;
-        lngs[j * outer + i] = at(i - 1, sw.lon, ne.lon);
+        lngs[j * outer + i] = at(i - ring, sw.lon, ne.lon);
       }
     }
     const origin = this.origin;
-    const heights = await this.sample(lats, lngs);
+    let heights = await this.sample(lats, lngs);
+    if (covers) heights = removeBuildingBumps(heights, cells, 1, covers);
     const h0 = await origin;
     for (let k = 0; k < heights.length; k++) heights[k] -= h0;
     return { heights, seaLevel: MIN_HEIGHT_M - h0 };

@@ -24,6 +24,9 @@ export type WorldWorkerRequest = {
   wantTrees: boolean;
   // the ground has heights (m, see ElevationService.getTileGrid), relative to the ground at the center of bounds. False: flat
   elevation: boolean;
+  // with elevation: the vector tiles of the tile and its 8 neighbours, [(dy + 1) * 3 + dx + 1] the one dx east and dy
+  // north of it, '' past the poles. For the buildings that are taken out of the heights, see buildingBumps.ts
+  neighbours: string[];
   // asked for ahead of the view (WorldTileStreamer.PREFETCH_MARGIN): fetched at a low priority, built after the jobs of
   // the view, until the pool says it is in view (FetchJobMessage prioritize)
   margin: boolean;
