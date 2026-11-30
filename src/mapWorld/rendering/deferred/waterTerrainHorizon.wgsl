@@ -43,6 +43,8 @@ struct Uniforms {
   shadowStrength : f32,
   // see getTerrainSunShadow
   terrainSunOffset : f32,
+  // the heights of terrainSunMap are above it, see terrainSun.wgsl
+  terrainSunHeightBase : f32,
   // the snow, see snow.wgsl and MapGeometry.setSnow: 0 none in the scene, the material of it, the snow line in world y,
   // how far (m) the noise moves it, and the meters per world unit
   snowEnabled : u32,
@@ -74,6 +76,7 @@ const TERRAIN_MATERIAL_SNOW = 256u;
 @group(0) @binding(7) var<storage, read> materialPalette : array<vec4<f32>>;
 // the hills in the way of the sun, see terrainSun.wgsl
 @group(0) @binding(8) var terrainSunMap : texture_2d<f32>;
+@group(0) @binding(10) var terrainSunSampler : sampler;
 // the sky of the atmosphere: its light on the ground, see skyAtmosphere.wgsl
 @group(0) @binding(9) var<storage, read> skyBuffer : array<vec4<f32>>;
 

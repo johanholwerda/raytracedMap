@@ -66,8 +66,14 @@ export default class TerrainSunMap {
   private readonly materialViewProjection = new Matrix4x4();
   private hasMaterials = false;
   private static readonly MATERIAL_CLEAR = new Color(0, 0, 0, 0);
-  // the height to see the sun at, the penumbra and the height of the ground, what the shading reads
+  // what the shading reads, rgba16float: the height of the ground above heightBase (in 2 channels, within 1 mm), the
+  // height to see the sun at above the ground, and the penumbra, see terrainSunHeight.wgsl. Interpolated by the sampler
+  // (linear), 1 sample a pixel: the 32 bit formats can't be filtered, the shading loaded 4 texels and mixed them
   private readonly target: RenderTexture;
+  private readonly sampler: GPUSampler;
+  // the heights of target are above this (world y): the middle of the ground at the last render, where 16 bit floats of
+  // them are the most precise. Ground that comes after it (a new tile renders it again) is only less precise
+  private heightBase = 0;
   private readonly maxHeightsMaterials: VertexFragmentShader[] = [];
   private readonly shadowHeightMaterial: VertexFragmentShader;
   private readonly viewProjection = new Matrix4x4();
@@ -87,7 +93,8 @@ export default class TerrainSunMap {
   constructor(private renderer: Renderer, private heightMaterial: VertexFragmentShader) {
     const resolution = TerrainSunMap.RESOLUTION;
     this.heights = new RenderTexture(renderer, resolution, resolution, { formats: ['r32float'], depth: true, depthFormat: 'depth32float' });
-    this.target = new RenderTexture(renderer, resolution, resolution, { formats: ['rgba32float'] });
+    this.target = new RenderTexture(renderer, resolution, resolution, { formats: ['rgba16float'] });
+    this.sampler = renderer.device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
     this.materialMap = new RenderTexture(renderer, resolution, resolution, { formats: ['r32uint'], depth: true, depthFormat: 'depth32float' });
 
     // 1024 / 4 = 256 / 4 = 64 (COARSE: 16 texels) / 4 = 16 / 16 = 1
@@ -122,6 +129,7 @@ export default class TerrainSunMap {
   /** The map on a material that reads it with getTerrainSunShadow: its texture now, its matrix on every render. */
   public bind(material: ShaderBase): void {
     material.setTexture('terrainSunMap', this.target);
+    material.setSampler('terrainSunSampler', this.sampler);
     this.materials.push(material);
     this.setUniforms(material);
   }
@@ -159,11 +167,12 @@ export default class TerrainSunMap {
   /**
    * Renders the map again when it is stale. lightDirection: toward the sun. center: under the camera. viewDistance: how
    * far from it (world units, xz) the shading needs it. sunRadius: the angular radius of the sun (radians), the
-   * penumbra. ground null: no elevation, nothing in the way. materials: the materials of the ground are drawn too, for
-   * bindMaterials, null when nothing reads them.
+   * penumbra. ground null: no elevation, nothing in the way. bottom, top: the lowest and the highest ground of it (world
+   * y), the range of the heights in the map. materials: the materials of the ground are drawn too, for bindMaterials,
+   * null when nothing reads them.
    */
   public update(lightDirection: Vector3, center: Vector3, viewDistance: number, sunRadius: number, ground: TerrainLayerBuffer | null,
-    materials: TerrainMaterials | null = null): void {
+    bottom: number, top: number, materials: TerrainMaterials | null = null): void {
     // they weren't drawn with the map there is
     if (materials && !this.hasMaterials) this.materialsDirty = true;
     const lightKey = `${lightDirection.x.toFixed(4)},${lightDirection.y.toFixed(4)},${lightDirection.z.toFixed(4)},${sunRadius}`;
@@ -180,6 +189,7 @@ export default class TerrainSunMap {
       this.dirty = false;
       this.size = size;
       this.center = center.clone();
+      this.heightBase = Number.isFinite(bottom) && Number.isFinite(top) ? (bottom + top) * 0.5 : center.y;
       this.render(lightDirection, sunRadius, ground);
       // on the new center
       this.materialsDirty = true;
@@ -226,6 +236,7 @@ export default class TerrainSunMap {
     const cos = Math.max(horizontal / toSun.length(), 0.05);
     m.setFloat('penumbraPerTexel', (texel * sunRadius) / (cos * cos));
     m.setFloat('penumbraMin', Math.max(rise, 0) * TerrainSunMap.PENUMBRA_MIN_TEXELS + texel * 1e-3);
+    m.setFloat('heightBase', this.heightBase);
     this.renderer.blit(null, this.target, m);
 
     for (const material of this.materials) this.setUniforms(material);
@@ -255,6 +266,7 @@ export default class TerrainSunMap {
   private setUniforms(material: ShaderBase): void {
     material.setMatrix('terrainSunViewProjection', this.viewProjection);
     material.setFloat('terrainSunOffset', TerrainSunMap.NORMAL_OFFSET_TEXELS * (2 * this.size) / TerrainSunMap.RESOLUTION);
+    material.setFloat('terrainSunHeightBase', this.heightBase);
   }
 
   public destruct(): void {

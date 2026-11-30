@@ -154,13 +154,15 @@ export default class SunShadows {
 
   /**
    * The ground in the way of the sun for the ray traced shadows (TerrainSunMap), rendered again when stale: under the
-   * camera, as far as viewDistance (world units). ground null: no elevation, nothing in the way. materials: the
-   * materials of the ground on the same map, see TerrainSunMap.update.
+   * camera, as far as viewDistance (world units). ground null: no elevation, nothing in the way. bottom, top:
+   * the lowest and the highest ground (world y). materials: the materials of the ground on the same map, see
+   * TerrainSunMap.update.
    */
-  public updateTerrainSun(camera: MapCamera, viewDistance: number, ground: TerrainLayerBuffer | null, materials: TerrainMaterials | null = null): void {
+  public updateTerrainSun(camera: MapCamera, viewDistance: number, ground: TerrainLayerBuffer | null, bottom: number, top: number,
+    materials: TerrainMaterials | null = null): void {
     const p = camera.worldPosition;
     const center = new Vector3(p.x, camera.pivot.worldPosition.y, p.z);
-    this.terrainSun.update(this.lightDir, center, viewDistance, this.sunRadius.value, ground, materials);
+    this.terrainSun.update(this.lightDir, center, viewDistance, this.sunRadius.value, ground, bottom, top, materials);
   }
 
   /** The 4 cascades as a 2 x 2 grid on the screen, letterboxed to a square (the shadowMap drawMode). */

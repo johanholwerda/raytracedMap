@@ -456,7 +456,8 @@ export default class MapRenderer {
       const materials = reflectTerrain
         ? { draw: (viewProjection: Matrix4x4) => this.geometry.drawMaterialMap(viewProjection), top: field.maxHeightM * metersToNorm, bottom: field.minHeightM * metersToNorm }
         : null;
-      this.sun.updateTerrainSun(this.camera, this.viewDistanceMax.value, this.geometry.elevation ? this.geometry.sunGroundBuffer : null, materials);
+      this.sun.updateTerrainSun(this.camera, this.viewDistanceMax.value, this.geometry.elevation ? this.geometry.sunGroundBuffer : null,
+        field.minHeightM * metersToNorm, field.maxHeightM * metersToNorm, materials);
     }
     return shadowsSettled;
   }

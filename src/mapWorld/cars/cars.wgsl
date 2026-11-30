@@ -80,6 +80,8 @@ struct Uniforms {
   lightmapHalfRes : u32,
   // how far a point goes off its surface before it is compared with terrainSunMap, see getTerrainSunShadow
   terrainSunOffset : f32,
+  // the heights of terrainSunMap are above it, see terrainSun.wgsl
+  terrainSunHeightBase : f32,
 #ifdef PER_PIXEL
   // the city of the rays, see CityScene.bind
   cityTileCount : u32,
@@ -108,6 +110,7 @@ struct ShadowMapData {
 @group(0) @binding(10) var<storage, read> cars : array<vec4<f32>>;
 // the ground as the sun sees it (TerrainSunMap.ts): the hills, which the rays don't trace, see terrainSun.wgsl
 @group(0) @binding(13) var terrainSunMap : texture_2d<f32>;
+@group(0) @binding(15) var terrainSunSampler : sampler;
 // the sky of the atmosphere: its light on the cars and the color the fog ends on, see skyAtmosphere.wgsl
 @group(0) @binding(14) var<storage, read> skyBuffer : array<vec4<f32>>;
 #ifdef PER_PIXEL

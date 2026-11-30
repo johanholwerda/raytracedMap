@@ -5,7 +5,8 @@
 //     sample in the block reads one texel past it), so every level holds the ground a sample in its cells can see. The
 //     64 level is the cells the march skips, the 1 level the highest ground of the map, where it stops. Many small
 //     passes rather than one that reads its 18 x 18 texels a pixel: 64 x 64 pixels leave most of the GPU idle
-//   SHADOW_HEIGHT: per texel the height a point there has to be at to see the sun, see fs_main
+//   SHADOW_HEIGHT: per texel the height a point there has to be at to see the sun, see fs_main, in rgba16float (see
+//     pack)
 
 // texels of the height map per cell of maxHeights, mirrors COARSE of TerrainSunMap.ts
 const COARSE = 16;
@@ -13,6 +14,9 @@ const COARSE = 16;
 // away shadows with a wide penumbra, its exact place matters less
 const STEP_GROWTH = 0.02;
 const MAX_STEPS = 1024;
+// as far as the heights in rgba16float go (its largest is 65504): no ground, the sun below the horizon. Two of them add
+// up to 60000, below its largest too
+const FAR = 30000.0;
 
 struct VertexInput {
   @location(0) position : vec3<f32>,
@@ -47,6 +51,8 @@ struct Uniforms {
   // sun), and at the least, world units of height
   penumbraPerTexel : f32,
   penumbraMin : f32,
+  // the heights of the map are above this (world y), see TerrainSunMap.render
+  heightBase : f32,
 }
 
 @group(0) @binding(0) var<uniform> uniforms : Uniforms;
@@ -79,6 +85,21 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
 #endif
 
 #ifdef SHADOW_HEIGHT
+// H, the penumbra and the ground as 16 bit floats, which the shading interpolates (terrainSun.wgsl): x the ground above
+// heightBase as a 16 bit float, w what that is off it (the ground is x + w, within 1 mm: x alone was up to 0.85 m off at
+// 1 km, the GPU may truncate to 16 bits), y H above the ground (small where it matters, at the edges of the shadows on
+// the ground, so precise there: 1.4 cm at 20 m), z the penumbra. All linear in the heights, so interpolated they are the
+// interpolated heights. No ground: both FAR below, no ground in the way of a point and none to take it up onto. H -1e30
+// and 1e30 (the sun overhead, below the horizon) are FAR below and above the ground
+fn pack(h : f32, penumbra : f32, ground : f32) -> vec4<f32> {
+  if (ground < -1e8) {
+    return vec4<f32>(-FAR, -FAR, penumbra, 0.0);
+  }
+  let g = ground - uniforms.heightBase;
+  let g16 = unpack2x16float(pack2x16float(vec2<f32>(g, 0.0))).x;
+  return vec4<f32>(g16, clamp(h - ground, -FAR, FAR), penumbra, g - g16);
+}
+
 // the ground height at p (texel coordinates, the centers at .5), bilinear
 fn heightAt(p : vec2<f32>, size : vec2<i32>) -> f32 {
   let t = p - 0.5;
@@ -98,7 +119,8 @@ fn heightAt(p : vec2<f32>, size : vec2<i32>) -> f32 {
 //   is at H) is a smooth curve, not the texel grid as with a map rendered from the sun. And the texels lie on the
 //   ground, they don't stretch at a low sun.
 // g: the half width of the penumbra there, of the distance to the ground that sets H
-// b: the height of the ground at the texel, what the points in the shade below it are taken up onto (getTerrainSunShadow)
+// and the height of the ground at the texel, what the points in the shade below it are taken up onto
+// (getTerrainSunShadow)
 @fragment
 fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
   let size = vec2<i32>(textureDimensions(heights));
@@ -109,11 +131,11 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
   let ground = -textureLoad(heights, vec2<i32>(p0), 0).x;
   if (rise < 0.0) {
     // the sun is below the horizon: all in shadow
-    return vec4<f32>(1e30, uniforms.penumbraMin, ground, 1.0);
+    return pack(1e30, uniforms.penumbraMin, ground);
   }
   if (dot(d, d) < 0.25) {
     // the sun is overhead: no ground in the way
-    return vec4<f32>(-1e30, uniforms.penumbraMin, ground, 1.0);
+    return pack(-1e30, uniforms.penumbraMin, ground);
   }
   let coarseLast = vec2<i32>(textureDimensions(maxHeights)) - 1;
   var best = -1e30;
@@ -144,6 +166,6 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
     }
     s += max(1.0, s * STEP_GROWTH);
   }
-  return vec4<f32>(best, uniforms.penumbraMin + bestS * uniforms.penumbraPerTexel, ground, 1.0);
+  return pack(best, uniforms.penumbraMin + bestS * uniforms.penumbraPerTexel, ground);
 }
 #endif
