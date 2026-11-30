@@ -38,9 +38,6 @@ const FLIGHT_SECONDS_MAX = 6;
 const FLIGHT_SECONDS_PER_DOUBLING = .35;
 const FLIGHT_PEAK_PER_UNIT = .8;
 const FLIGHT_GLOBE_MIN = 2;
-// the parts of the flight the way is flown in (between them, while high)
-const FLIGHT_WAY_START = .25;
-const FLIGHT_WAY_END = .75;
 export const CAMERA_FOV = 1;
 export const CAMERA_NEAR = .01;
 // The orbit camera stays this far (m) above the ground under it and around it, see keepAboveGround. At least
@@ -175,6 +172,8 @@ export default class MapCameraRig {
     this.flight = {
       from, to, inMap, fromWorld: [pivot.x, pivot.z], toWorld: [target.x, target.z], d0, peak, d1,
       lat, lng, yaw0, yaw1, pitch0: rotation.eulerXY.x, pitch1: view.pitch, seconds, t: 0, onTop: inMap ? undefined : onTop,
+      // the part of the time going up: as much as its part of the way up and down (in log of the distance)
+      top: doublings > 1e-9 ? Math.log2(peak / d0) / doublings : 0,
     };
     if (inMap) onTop?.();
     this.zoomAnchor = null;
@@ -193,16 +192,19 @@ export default class MapCameraRig {
     }
     f.t = Math.min(f.t + Math.min(this.renderer.time.dt, .1) / f.seconds, 1);
     const s = f.t;
-    if (s >= .5 && f.onTop) {
+    if (s >= f.top && f.onTop) {
       f.onTop();
       f.onTop = undefined;
     }
     const ease = (x: number) => x * x * (3 - 2 * x);
-    const lnD = s < .5
-      ? Math.log(f.d0) + (Math.log(f.peak) - Math.log(f.d0)) * ease(s * 2)
-      : Math.log(f.peak) + (Math.log(f.d1) - Math.log(f.peak)) * ease(s * 2 - 1);
+    // up for the part top of the time, then down; the way from halfway up (in log of the distance) to halfway down: a
+    // flight that starts at its top moves at once
+    const lnD = s < f.top
+      ? Math.log(f.d0) + (Math.log(f.peak) - Math.log(f.d0)) * ease(s / f.top)
+      : Math.log(f.peak) + (Math.log(f.d1) - Math.log(f.peak)) * ease(f.top < 1 ? (s - f.top) / (1 - f.top) : 1);
+    const wayStart = f.top / 2, wayEnd = f.top + (1 - f.top) / 2;
     this.camera.distance = Math.exp(lnD);
-    const u = f.inMap ? ease(s) : ease(Math.min(Math.max((s - FLIGHT_WAY_START) / (FLIGHT_WAY_END - FLIGHT_WAY_START), 0), 1));
+    const u = f.inMap ? ease(s) : ease(Math.min(Math.max((s - wayStart) / Math.max(wayEnd - wayStart, 1e-9), 0), 1));
     if (f.inMap) {
       this.camera.pivot.setPositionValues(f.fromWorld[0] + (f.toWorld[0] - f.fromWorld[0]) * u, this.camera.pivot.position.y,
         f.fromWorld[1] + (f.toWorld[1] - f.fromWorld[1]) * u);
@@ -541,6 +543,8 @@ export default class MapCameraRig {
 type Flight = {
   from: Vec3; to: Vec3; lat: number; lng: number; inMap: boolean; fromWorld: [number, number]; toWorld: [number, number];
   d0: number; peak: number; d1: number; yaw0: number; yaw1: number; pitch0: number; pitch1: number; seconds: number; t: number;
+  // the part of the time going up (to peak)
+  top: number;
   onTop?: () => void;
 };
 
