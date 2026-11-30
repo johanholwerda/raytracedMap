@@ -76,6 +76,10 @@ export default class CityScene {
   public tileCount = 0;
   public root = 0;
   public usedVec4s = 0;
+  /** The bytes of its buffer (the most usedVec4s can take). */
+  public get capacityBytes(): number {
+    return this.capacity * 16;
+  }
   //bumped when the set of tiles in the buffer changes
   public version = 0;
   private changes: Change[] = [];

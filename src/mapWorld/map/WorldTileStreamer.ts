@@ -28,6 +28,7 @@ import type TerrainLayerBuffer from '../rendering/TerrainLayerBuffer';
 import { jobClock } from './jobTimes';
 import type { JobTimes } from './jobTimes';
 import { GRID_VERTEX_FLOATS, TERRAIN_LOD_MAX } from './terrainGrid';
+import TileStreamerOverlay, { type TileJobRecord, type TileStreamerStats } from '../debug/TileStreamerOverlay';
 
 /** What the streamer needs to request tiles and have them built: nothing of the GPU, see WorldTileStreamer.prefetch. */
 export type WorldTileStreamerConfig = {
@@ -101,8 +102,10 @@ export interface RoadTileSink {
 /** margin: asked for ahead of the view, not in it (see PREFETCH_MARGIN): not a tile the view waits for. */
 // terrainLevel: of the ground, see WorldTileStreamer.terrainLevel, + FLAT for flat layers. relevel: the tile has its
 // ground, at another level
+// record: of its job, for the overlay (see setOverlay)
 type QueuedTile = {
   tile: TileCoord; key: string; terrain: boolean; city: boolean; margin: boolean; terrainLevel: number; relevel: boolean; timing?: TileTiming;
+  record?: TileJobRecord;
 };
 
 /**
@@ -225,14 +228,15 @@ export default class WorldTileStreamer {
   private terrainWanted: Map<string, number> = new Map();
   // streamTiles left out tiles that want a coarser ground (see there): it runs again once the streamer is idle
   private coarserHeldBack = false;
+  // bytes: of its mesh, vertices and indices
   private loadedCityTiles: Map<string, {
-    mesh: Mesh | null; slot: number; wallTile: [number, number]; quantization: number[]; treeIndexStart: number; treeSize: number;
+    mesh: Mesh | null; slot: number; wallTile: [number, number]; quantization: number[]; treeIndexStart: number; treeSize: number; bytes: number;
   }> = new Map();
   // the tiles the workers are at, with the job of the pool (see loadTile)
   private inFlight: Map<string, { terrain: boolean; city: boolean; job: number; entry: QueuedTile }> = new Map();
   private fetchQueue: QueuedTile[] = [];
   private failedTiles: Map<string, number> = new Map();
-  private cityReadyQueue: { key: string; result: WorldBuildingResult; margin: boolean; timing?: TileTiming }[] = [];
+  private cityReadyQueue: { key: string; result: WorldBuildingResult; margin: boolean; timing?: TileTiming; record?: TileJobRecord }[] = [];
   // The tiles the workers finished, applied a few per frame (see applyTileResults), by key
   private resultQueue: Map<string, { entry: QueuedTile; result: WorldTileResult | null; heights: Float32Array | null }> = new Map();
   // Bumped on every clear so results of requests made for an old region (or an
@@ -307,6 +311,16 @@ export default class WorldTileStreamer {
   // The direction to the sun, see setSunDirection
   private sunDirection: Vector3 | null = null;
 
+  // --- the overlay (see setOverlay) ---
+  private overlay: TileStreamerOverlay | null = null;
+  // the last job that came back, and the last ones while the overlay is on
+  private lastJob: TileJobRecord | null = null;
+  private recentJobs: TileJobRecord[] = [];
+  private static readonly RECENT_JOBS = 32;
+  // of the last streamTiles: the tile around the pivot and the rings of the buildings, for the tiles in view
+  private streamCenter: TileCoord | null = null;
+  private cityRadius = 0;
+
   private radiusScaleParam!: ParamFloat;
   private loadOnlyInFrustum!: ParamBool;
   // see TERRAIN_LOD_DISTANCE, 0: the ground of every tile at its finest
@@ -358,6 +372,20 @@ export default class WorldTileStreamer {
     this.radiusScaleParam = pg.addParamFloat('load distance', WorldTileStreamer.LOAD_DISTANCE, 0.1, 8, params);
     this.loadOnlyInFrustum = pg.addParamBool('loadOnlyInFrustum', true, params);
     this.terrainLod = pg.addParamFloat('terrainLod', WorldTileStreamer.TERRAIN_LOD_DISTANCE, 0, 4, params);
+    // an overview of the streaming as text in the top left, see setOverlay
+    pg.addParamBool('overlay', false, { callback: (on: boolean) => this.setOverlay(on) });
+  }
+
+  /**
+   * The overview of the tile streaming in the top left (TileStreamerOverlay): the tiles waiting, under way, in view and
+   * loaded, their GPU memory, and the times of the last tiles. Off it is not there, and nothing is counted for it but
+   * the last job that came back.
+   */
+  public setOverlay(on: boolean): void {
+    if (on === (this.overlay !== null)) return;
+    this.overlay?.destruct();
+    this.overlay = on ? new TileStreamerOverlay() : null;
+    this.recentJobs = this.lastJob ? [this.lastJob] : [];
   }
 
   /**
@@ -570,6 +598,78 @@ export default class WorldTileStreamer {
       // the coarser grounds streamTiles held back for the tiles that were missing
       if (this.coarserHeldBack) this.needsRestream = true;
     }
+    if (this.overlay?.due) this.overlay.update(this.getOverlayStats());
+  }
+
+  /** What the overlay shows, see setOverlay. Counts the tiles in view, so only for the overlay. */
+  private getOverlayStats(): TileStreamerStats {
+    const queued = this.fetchQueue.filter(e => e.margin).length;
+    let inFlightMargin = 0;
+    for (const request of this.inFlight.values()) if (request.entry.margin) inFlightMargin++;
+    // in the frustum of the last streamTiles: the ground in the view distance (terrainWanted), the buildings in their
+    // rings too
+    let groundInView = 0, groundMissing = 0, cityInView = 0, cityMissing = 0;
+    const tileOf = (key: string): TileCoord => {
+      const [z, x, y] = key.split('/').map(Number);
+      return { z, x, y };
+    };
+    for (const key of this.terrainWanted.keys()) {
+      const tile = tileOf(key);
+      if (!this.tileVisible(tile, this.tiles.tileBounds(tile), 1)) continue;
+      groundInView++;
+      if (!this.loadedTerrainTiles.has(key)) groundMissing++;
+    }
+    const center = this.streamCenter;
+    const eye = this.camera.worldPosition;
+    for (const key of this.cityDesired) {
+      const tile = tileOf(key);
+      if (!center || Math.max(Math.abs(tile.x - center.x), Math.abs(tile.y - center.y)) > this.cityRadius) continue;
+      const bounds = this.tiles.tileBounds(tile);
+      if (this.tileDistance(bounds, eye) > this.viewDistanceMax) continue;
+      if (!this.tileVisible(tile, bounds, WorldTileStreamer.MAX_BUILDING_HEIGHT_M)) continue;
+      cityInView++;
+      if (!this.loadedCityTiles.has(key)) cityMissing++;
+    }
+    // the level of each ground, the flat layers last
+    const groundLevels = new Array(TERRAIN_LOD_MAX + 2).fill(0);
+    for (const level of this.terrainLevels.values()) groundLevels[level >= FLAT ? TERRAIN_LOD_MAX + 1 : level]++;
+    const bytes = (buffers: (TerrainLayerBuffer | undefined)[]): [number, number] => {
+      let used = 0, capacity = 0;
+      for (const b of buffers) {
+        used += b?.usedBytes ?? 0;
+        capacity += b?.capacityBytes ?? 0;
+      }
+      return [used, capacity];
+    };
+    let cityMeshes = 0;
+    for (const tile of this.loadedCityTiles.values()) cityMeshes += tile.bytes;
+    return {
+      idle: this.isIdle(),
+      filling: this.filling,
+      queuedView: this.fetchQueue.length - queued,
+      queuedMargin: queued,
+      inFlightView: this.inFlight.size - inFlightMargin,
+      inFlightMargin,
+      jobsMax: this.pool.capacity,
+      workers: this.pool.size,
+      activeWorkers: this.pool.activeLimit,
+      results: this.resultQueue.size,
+      cityReady: this.cityReadyQueue.length,
+      failed: this.failedTiles.size,
+      groundInView, groundMissing, cityInView, cityMissing,
+      groundLoaded: this.loadedTerrainTiles.size,
+      groundLevels,
+      cityLoaded: this.loadedCityTiles.size,
+      groundWanted: this.terrainDesired.size,
+      cityWanted: this.cityDesired.size,
+      layers: bytes(this.layers.map(l => l.buffer)),
+      ground: bytes([this.ground]),
+      sunGround: bytes([this.sunGround]),
+      cityMeshes,
+      cityTrace: [(this.cityScene?.usedVec4s ?? 0) * 16, this.cityScene?.capacityBytes ?? 0],
+      last: this.lastJob,
+      recent: this.recentJobs,
+    };
   }
 
   /**
@@ -590,7 +690,9 @@ export default class WorldTileStreamer {
         timing.applyFrame = this.frameStart;
         timing.applyStart = jobClock();
       }
+      const applyStart = this.overlay ? performance.now() : 0;
       bytes += this.onTileResult(key, entry, result, heights) || 1;
+      if (this.overlay && entry.record) entry.record.applyMs = performance.now() - applyStart;
       if (timing) timing.applyEnd = jobClock();
       this.maybeLogBatch();
     }
@@ -730,6 +832,8 @@ export default class WorldTileStreamer {
     const keepDistance = viewDistance + keep * tileSize;
     const outer = Math.max(terrainOn ? terrainRadius : 0, cityOn ? cityRadius : 0) + keep;
     const center = this.tiles.latLngToTile(lat, lng, zoom);
+    this.streamCenter = center;
+    this.cityRadius = cityRadius;
     const now = performance.now();
     const frustumOnly = this.loadOnlyInFrustum?.value ?? true;
 
@@ -896,6 +1000,15 @@ export default class WorldTileStreamer {
           entry.timing.arrived = arrived;
         }
         if (!current()) return;
+        if (times) {
+          const record: TileJobRecord = { key, terrain: entry.terrain, city: entry.city, times, arrived, applyMs: 0, finalizeMs: 0 };
+          entry.record = record;
+          this.lastJob = record;
+          if (this.overlay) {
+            this.recentJobs.push(record);
+            if (this.recentJobs.length > WorldTileStreamer.RECENT_JOBS) this.recentJobs.shift();
+          }
+        }
         this.inFlight.delete(key);
         this.failedTiles.delete(key);
         this.batchTiles++;
@@ -965,7 +1078,7 @@ export default class WorldTileStreamer {
       const buildings = result?.buildings ?? {
         vertexCount: 0, interleaved: new ArrayBuffer(0), indices: new Uint16Array(0), trace: null, buildings: [], min: [0, 0, 0], max: [0, 0, 0],
       };
-      this.cityReadyQueue.push({ key, result: buildings as WorldBuildingResult, margin: entry.margin, timing: entry.timing });
+      this.cityReadyQueue.push({ key, result: buildings as WorldBuildingResult, margin: entry.margin, timing: entry.timing, record: entry.record });
     }
 
     // Something toggled on while this request was in flight, or the ground came at a level the tile no longer wants:
@@ -1012,8 +1125,9 @@ export default class WorldTileStreamer {
   private finalizeCityMeshes(): void {
     let budget = WorldTileStreamer.MAX_CITY_FINALIZE_PER_FRAME * (this.filling ? WorldTileStreamer.FILL_BUDGET_SCALE : 1);
     while (budget-- > 0 && this.cityReadyQueue.length > 0) {
-      const { key, result, margin, timing } = this.cityReadyQueue.shift()!;
+      const { key, result, margin, timing, record } = this.cityReadyQueue.shift()!;
       if (this.loadedCityTiles.has(key)) continue;
+      const finalizeStart = this.overlay ? performance.now() : 0;
       if (timing) {
         timing.finalizeFrame = this.frameStart;
         timing.finalizeStart = jobClock();
@@ -1046,12 +1160,14 @@ export default class WorldTileStreamer {
       this.slotBuildings[slot] = result.buildings;
       this.loadedCityTiles.set(key, {
         mesh, slot, wallTile: result.wallTile, quantization: result.quantization, treeIndexStart: result.treeIndexStart, treeSize: result.treeSize,
+        bytes: result.vertexCount > 0 ? result.interleaved.byteLength + result.indices.byteLength : 0,
       });
       this.cityScene?.addTile(key, result.trace, this.tileRect(result.wallTile[0], result.wallTile[1]));
       // A tile ahead of the view whose buildings change nothing in it: the image goes on converging (the lightmap resets
       // the texels around it when it updates next, see CityScene). Else the accumulation of the image starts over
       if (!margin || this.reachesView(result.min, result.max)) this.cityTilesChanged = true;
       this.rebuildCityMeshes();
+      if (this.overlay && record) record.finalizeMs = performance.now() - finalizeStart;
       if (timing) {
         timing.finalizeEnd = jobClock();
         this.drawnCity.push(timing);
@@ -1121,6 +1237,7 @@ export default class WorldTileStreamer {
   }
 
   public destruct(): void {
+    this.setOverlay(false);
     this.clearAllTerrainTiles();
     this.clearAllCityTiles();
   }

@@ -113,8 +113,14 @@ const PACKED_SUN_RAYS_MAX = 16u;
 //first the cells that won the bid of their texel (x | y << 16), then per cell the texel it bids on, see getCellTexelSlot
 @group(0) @binding(12) var<storage, read_write> traceCells : array<u32>;
 //the workgroups of trace_main (x, y, z), the count of traceCells, in 4 and 5 the cells that won a bid in the even
-//and the odd frames, and in 6 the ones of them whose texel has less than convergedPaths paths. 7 is unused
+//and the odd frames, and in 6 the ones of them whose texel has less than convergedPaths paths. 7 is unused.
+//LIGHTMAP_STATS: 8 to 11 are the counts of stats_main. Not a binding of their own: the update has the 8 storage
+//buffers of the default maxStorageBuffersPerShaderStage
+#ifdef LIGHTMAP_STATS
+@group(0) @binding(13) var<storage, read_write> traceArgs : array<atomic<u32>, 12>;
+#else
 @group(0) @binding(13) var<storage, read_write> traceArgs : array<atomic<u32>, 8>;
+#endif
 
 #ifndef HAS_ATOMIC_CAS
 /*
@@ -1208,3 +1214,59 @@ fn clear_sun_main(@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>)
 	}
 	atomicAnd(&lightingBuffer[p.y * LIGHTMAP_SIZE + p.x], PACKED_SKY_MASK);
 }
+
+#ifdef LIGHTMAP_STATS
+/*
+The debug panel of the lightmap (its rayGraph param, see LightmapDebugPanel.ts): what each cell of the screen did this
+frame, counted by a pass of its own after trace_main. Only the shader of that pass has LIGHTMAP_STATS: claim_main,
+select_main and trace_main compile without this binding and kernel, and the pass is only made and dispatched while the
+panel is on, so it costs nothing while off. Every cell of the screen is 1 of:
+0 sky: no surface at its pixel this frame (also a pixel past the edge of the screen, in the last row or column)
+1 no room: the lightmap had no slot for the tile of its texel, nor of a coarser one (findOrInsert found none free)
+2 resolved: its texel holds accumulationMax paths, so it didn't bid
+3 bid: it bid on its texel. traceArgs has the ones that won (4 + parity) and that traced (3, up to traceCellsMax)
+The texel claim_main bid on is still in the second half of traceCells. Summed per workgroup, then 1 atomic per kind
+into traceArgs[8 + kind], which the panel clears before
+ */
+const CELL_STATS_START = 8u;
+var<workgroup> groupCellStats: array<atomic<u32>, 4>;
+
+@compute @workgroup_size(WORK_GROUP_SIZE_X, WORK_GROUP_SIZE_Y, 1)
+fn stats_main(
+	@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>,
+	@builtin(local_invocation_index) localIndex : u32
+) {
+	if(localIndex < 4u){
+		atomicStore(&groupCellStats[localIndex], 0u);
+	}
+	workgroupBarrier();
+	let cellID = GlobalInvocationID.xy;
+	let screenCells = (vec2<u32>(uniforms.resolution) + CELL_SIZE - 1u) / CELL_SIZE;
+	if(all(cellID < screenCells)){
+		var kind = 3u;
+		if(traceCells[getCellTexelSlot(cellID)] == TILE_NONE){
+			//the pixel claim_main took (the same hash of the cell and the frame)
+			let point = getCellPoint(cellID);
+			kind = 0u;
+			if(point.valid){
+				//the texel as claim_main picked it: of its level, or the finest coarser one with a tile
+				let indices = getCellTexels(point, false);
+				let levels = min(uniforms.ancestorLevels, ANCESTOR_LEVELS_MAX);
+				var own = 0u;
+				while(own < levels && indices[own] == TILE_NONE){
+					own++;
+				}
+				kind = select(2u, 1u, indices[own] == TILE_NONE);
+			}
+		}
+		atomicAdd(&groupCellStats[kind], 1u);
+	}
+	workgroupBarrier();
+	if(localIndex < 4u){
+		let count = atomicLoad(&groupCellStats[localIndex]);
+		if(count > 0u){
+			atomicAdd(&traceArgs[CELL_STATS_START + localIndex], count);
+		}
+	}
+}
+#endif

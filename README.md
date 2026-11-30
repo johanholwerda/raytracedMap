@@ -135,7 +135,7 @@ Quality
 
 High is the default on desktop, medium on mobile. Low uses cascaded variance shadow maps for the sun instead of the lightmap. Very low and forward have no lightmap. The ripples move only on very high, and the finer ripples close up are on high and very high.
 
-The `drawMode` param has debug views: the overdraw, every triangle in a random color, the bounding boxes of the buildings, the sky light alone, the lightmap itself, its tiles, its levels, the texels that still converge, the shadows alone, the wall atlas and the ground atlas (`layer atlas`). `rayGraph` in the virtual lightmap group draws the rays per frame, as in the last screenshot.
+The `drawMode` param has debug views: the overdraw, every triangle in a random color, the bounding boxes of the buildings, the sky light alone, the lightmap itself, its tiles, its levels, the texels that still converge, the shadows alone, the wall atlas and the ground atlas (`layer atlas`). `rayGraph` in the virtual lightmap group shows a debug panel in the bottom left: graphs of the rays per frame and of what the cells of the screen did (traced, capped, lost their bid, resolved, no room in the lightmap, sky), and the state of the lightmap as text, all counted on the GPU without a readback. `overlay` in the TileStreamer group shows the tile streaming as text in the top left: the tiles queued, under way, in view and loaded, their GPU memory, and the times of the last tiles in the workers and on the main thread.
 
 Sky
 ---

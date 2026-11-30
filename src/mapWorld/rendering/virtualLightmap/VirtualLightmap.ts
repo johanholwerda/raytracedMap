@@ -10,7 +10,6 @@ import ParamBool from 'webGPU-framework/utils/params/ParamBool';
 import ParamFloat from 'webGPU-framework/utils/params/ParamFloat';
 import ParamInt from 'webGPU-framework/utils/params/ParamInt';
 import ParamSelect from 'webGPU-framework/utils/params/ParamSelect';
-import ParamLog from 'webGPU-framework/utils/params/ParamLog';
 import BlueNoiseTexture2D16Bits from 'webGPU-framework/utils/texture/BlueNoiseTexture2D16Bits';
 import { isMobile } from 'webGPU-framework/renderer/utils/Browser';
 import hash from 'webGPU-framework/shaders/hash.wgsl?raw';
@@ -26,7 +25,7 @@ import updateVirtualLightmap from './updateVirtualLightmap.wgsl?raw';
 import CityScene from '../../city/CityScene';
 import MapGBuffer from '../deferred/MapGBuffer';
 import LightmapResolveHalfRes from './LightmapResolveHalfRes';
-import RayCountGraph from '../../debug/RayCountGraph';
+import LightmapDebugPanel from '../../debug/LightmapDebugPanel';
 
 //the lightmap sizes of the dropdown. Above 4096 the lighting buffer is over the default storage binding limit (128 MiB):
 //MapWorld requests the adapter's limit on desktop, and a size that doesn't fit falls back to the largest that does
@@ -113,7 +112,13 @@ export default class VirtualLightmap {
   private traceShader: ComputeShader;
   //packedTexels: clears the sun fields when the sun moves
   private clearSunShader: ComputeShader;
+  //the ones above, which update waits for (see ComputeShader.asyncPipeline)
+  private pipelineShaders: ComputeShader[];
+  //and the stats pass of the debug panel once it is made, which update doesn't wait for (see createStatsShader): the
+  //uniforms, constants and buffers go to all of them
   private updateShaders: ComputeShader[];
+  //the stats pass of the debug panel (rayGraph), made when the panel is first on
+  private statsShader: ComputeShader | null = null;
   //the materials that read the lightmap (the deferred shading), see addResolveMaterial
   private resolveMaterials: ShaderBase[] = [];
   //the ones of them with the debug views and the switches as overrides (deferredShading.wgsl), see setResolveUniforms
@@ -165,7 +170,6 @@ export default class VirtualLightmap {
   private _settling = false;
   private reading = false;
   private cityVersion = -1;
-  private frameCount = 0;
   //the cells that won the bid on a texel that still takes samples, of the last readback, the ones of them whose texel
   //has less than convergedPaths paths, and the cells of the screen
   public wantedCells = 0;
@@ -202,12 +206,15 @@ export default class VirtualLightmap {
   public resolution!: ParamSelect;
   public halfResNearest!: ParamBool;
   public halfResPass!: LightmapResolveHalfRes;
-  private log!: ParamLog;
-  //the debug graph of the rays per frame, see drawRayGraph
+  //the debug panel over the screen (its graphs of the rays and the cells per frame, and its text), see drawRayGraph.
+  //Made when the param is first on
   private rayGraph!: ParamBool;
-  private rayCountGraph: RayCountGraph;
-  //the cells of the screen of the last update, for the top of the graph
+  private debugPanel: LightmapDebugPanel | null = null;
+  //the cells of the screen of the last update, for the top of the graph, and its paths per cell
   private screenCells = 0;
+  private lastSampleCount = 0;
+  //the frame the lightmap last updated in, for the debug panel
+  private updatedFrame = -1;
 
   constructor(renderer: Renderer, preloader: WebGPUPreLoader) {
     this.renderer = renderer;
@@ -223,7 +230,8 @@ export default class VirtualLightmap {
     this.selectShader = new ComputeShader(renderer, 'selectVirtualLightmap', source, { ...options, kernel: 'select_main' });
     this.traceShader = new ComputeShader(renderer, 'traceVirtualLightmap', source, { ...options, kernel: 'trace_main' });
     this.clearSunShader = new ComputeShader(renderer, 'clearSunVirtualLightmap', source, { ...options, kernel: 'clear_sun_main' });
-    this.updateShaders = [this.claimShader, this.selectShader, this.traceShader, this.clearSunShader];
+    this.pipelineShaders = [this.claimShader, this.selectShader, this.traceShader, this.clearSunShader];
+    this.updateShaders = [...this.pipelineShaders];
     for (const s of this.updateShaders) {
       s.setConstant('WORK_GROUP_SIZE_X', this.workGroupSizeX);
       s.setConstant('WORK_GROUP_SIZE_Y', this.workGroupSizeY);
@@ -235,15 +243,15 @@ export default class VirtualLightmap {
     this.blueNoise = new BlueNoiseTexture2D16Bits(renderer, preloader);
     for (const s of this.updateShaders) s.setTexture('blueNoiseTexture', this.blueNoise);
 
-    this.tileCountBuffer = renderer.createBuffer(4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
-    this.traceArgsBuffer = renderer.createBuffer(32, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
+    this.tileCountBuffer = renderer.createBuffer(4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+    //8 words, and 4 for the counts of the stats pass of the debug panel (see recordDebugPanel)
+    this.traceArgsBuffer = renderer.createBuffer(48, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
     this.traceIndirectBuffer = renderer.createBuffer(16, GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST);
     this.dummyBuffer = renderer.createBuffer(16, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
     for (const s of this.updateShaders) {
       s.setBuffer('tileCount', this.tileCountBuffer);
       s.setBuffer('traceArgs', this.traceArgsBuffer);
     }
-    this.rayCountGraph = new RayCountGraph(renderer, this.traceArgsBuffer);
   }
 
   public init(paramGroup: ParamGroup): void {
@@ -252,7 +260,8 @@ export default class VirtualLightmap {
     //the sky light of the lightmap instead of the sky term
     this.enabled = pg.addParamBool('enabled', true, { callback: changed });
     pg.addButton('reset', { callback: () => this.reset() });
-    //the rays asked for per frame as a graph in the bottom left, see drawRayGraph
+    //the debug panel in the bottom left: the rays and the cells of the screen per frame as graphs, and the state of the
+    //lightmap as text, see drawRayGraph. Without a callback: turning it on or off doesn't restart the convergence
     this.rayGraph = pg.addParamBool('rayGraph', false);
     this.sizeParam = pg.addParamSelect('lightmapSize', LIGHTMAP_SIZE_OPTIONS.indexOf(2048), LIGHTMAP_SIZE_OPTIONS.map(String), { callback: changed });
     //a pixel reads 1 of the 2 levels around its level, picked by noise, instead of blending both, when the TAA is on
@@ -266,7 +275,6 @@ export default class VirtualLightmap {
     //the half resolution lookup reads the texel of the point instead of the 4 around it: about 2x faster, blocky (a
     //texel is a few pixels), see NEAREST_TEXEL in skyVisibilityResolve.wgsl
     this.halfResNearest = pg.addParamBool('halfResNearest', false, { callback: changed });
-    this.log = pg.addLog('tiles: 0');
     this.halfResPass = new LightmapResolveHalfRes(this.renderer, VirtualLightmap.resolveIncludes);
     for (const m of this.halfResPass.materials) this.addResolveMaterial(m);
 
@@ -575,7 +583,7 @@ export default class VirtualLightmap {
     // anything else changes: the shaders work together, a claim without its trace would leave the claimed texels. After
     // the constants, a constant that changes after this check would make its pipeline sync
     let ready = true;
-    for (const s of this.updateShaders) ready = s.ready && ready;
+    for (const s of this.pipelineShaders) ready = s.ready && ready;
     if (!ready) return;
     if (this.resetPending) {
       this.renderer.clearBuffer(this.tileBuffer!);
@@ -618,6 +626,8 @@ export default class VirtualLightmap {
       this.traceCellsBuffer = this.renderer.createBuffer(cellCount * 8, GPUBufferUsage.STORAGE);
       for (const s of this.updateShaders) s.setBuffer('traceCells', this.traceCellsBuffer);
     }
+    //the stats pass of the debug panel, once it is on: before the uniforms below, which it gets with the others
+    if (this.rayGraph.value && !this.statsShader) this.createStatsShader();
 
     const sampleCount = this.getSampleCount(frame.changed);
     const traceLanes = this.getTraceLanes(sampleCount);
@@ -666,47 +676,104 @@ export default class VirtualLightmap {
     this.renderer.clearBuffer(this.traceArgsBuffer, wantedIndex * 4, 4);
     this.renderer.dispatchCompute(this.claimShader, countX, countY, 1);
     this.renderer.dispatchCompute(this.selectShader, countX, countY, 1);
-    if (this.rayGraph.value) this.rayCountGraph.record(wantedIndex, sampleCount, traceCellsMax);
     this.renderer.copyBufferToBuffer(this.traceArgsBuffer, this.traceIndirectBuffer, 0, 0, 16);
     this.renderer.dispatchComputeIndirect(this.traceShader, this.traceIndirectBuffer);
+    this.lastSampleCount = sampleCount;
+    this.updatedFrame = frameNumber;
+    if (this.rayGraph.value) this.recordDebugPanel(countX, countY, wantedIndex, sampleCount, traceCellsMax);
 
-    this.readBack(wantedIndex, traceCellsMax, cellCount, sampleCount);
-    this.frameCount++;
+    this.readBack(wantedIndex, cellCount);
+  }
+
+  /*
+  the debug panel (rayGraph) after the trace: the stats pass counts what the cells of the screen did (stats_main of
+  updateVirtualLightmap.wgsl), and the panel records that and traceArgs. All of it on the GPU, see LightmapDebugPanel.
+  The stats pass is made here the first time, async: the frames until it is there have no cell counts
+   */
+  private recordDebugPanel(countX: number, countY: number, wantedIndex: number, sampleCount: number, traceCellsMax: number): void {
+    const panel = this.getDebugPanel();
+    const stats = this.statsShader!;
+    const counted = stats.ready;
+    if (counted) {
+      //it adds to traceArgs[8..11]
+      this.renderer.clearBuffer(this.traceArgsBuffer, 32, 16);
+      this.renderer.dispatchCompute(stats, countX, countY, 1);
+    }
+    panel.record(wantedIndex, sampleCount, traceCellsMax, counted, this.tileCount);
+  }
+
+  private getDebugPanel(): LightmapDebugPanel {
+    this.debugPanel ??= new LightmapDebugPanel(this.renderer, this.traceArgsBuffer, this.tileCountBuffer);
+    return this.debugPanel;
+  }
+
+  //the shader of stats_main: the update shader with LIGHTMAP_STATS, with the constants and the buffers of the others. From
+  //here on in updateShaders, so it gets what they get: made in update before the uniforms of the frame are set
+  private createStatsShader(): ComputeShader {
+    const claim = this.claimShader;
+    const includes = [hash, r2, cameraRay, cityLightmapSurface, gBufferPacking, cityLightmap, skyVisibilityTexel, skyVisibilityTrace];
+    const defines = { ...CityScene.traceDefines, TRACE_GROUP_SIZE: this.workGroupSizeX * this.workGroupSizeY, LIGHTMAP_STATS: true };
+    const stats = new ComputeShader(this.renderer, 'statsVirtualLightmap', updateVirtualLightmap, { includes, defines, asyncPipeline: true, kernel: 'stats_main' });
+    for (const name of ['WORK_GROUP_SIZE_X', 'WORK_GROUP_SIZE_Y', 'CELL_SIZE', 'TILE_SIZE', 'LIGHTMAP_SIZE', 'TILE_COUNT', 'PACKED_TEXELS', 'LIGHTMAP_SUN']) {
+      const value = claim.getConstant(name);
+      if (value !== undefined) stats.setConstant(name, value);
+    }
+    this.cityScene.bind(stats);
+    stats.setTexture('blueNoiseTexture', this.blueNoise);
+    stats.setBuffer('tileCount', this.tileCountBuffer);
+    stats.setBuffer('traceArgs', this.traceArgsBuffer);
+    stats.setBuffer('tileBuffer', this.tileBuffer!);
+    stats.setBuffer('tileTimeBuffer', this.tileTimeBuffer!);
+    stats.setBuffer('lightingBuffer', this.lightingBuffer!);
+    stats.setBuffer('claimBuffer', this.claimBuffer!);
+    stats.setBuffer('traceCells', this.traceCellsBuffer!);
+    this.statsShader = stats;
+    this.updateShaders.push(stats);
+    return stats;
   }
 
   /**
-   * The debug graph of the rays per frame (the rayGraph param), over the screen after everything else of the frame: a
-   * bar per frame for the last 512, the rays the cells that won a bid ask for (before the cap, green) and the ones
-   * traced (after it, dark green). From 0 to all the
-   * cells of the screen times sampleCount (the base paths per cell, the tail of the convergence can ask more per cell),
-   * and a red line at traceSamplesMax when it is lower.
+   * The debug panel (the rayGraph param), over the screen after everything else of the frame, see LightmapDebugPanel:
+   * graphs of the last 512 frames, the rays (from 0 to all the cells of the screen times sampleCount, the base paths per
+   * cell: the tail of the convergence can ask more per cell, and a red line at traceSamplesMax when it is lower) and
+   * what the cells of the screen did, and text.
    */
   public drawRayGraph(): void {
     if (!this.rayGraph.value || !this.enabled.value || this.screenCells === 0) return;
-    this.rayCountGraph.draw(this.screenCells * this.sampleCount.value, this.traceSamplesMax.value * 1000);
+    const city = this.cityScene;
+    this.getDebugPanel().draw({
+      size: this.size,
+      tileSlots: this.tileCount,
+      updating: this.updatedFrame === this.renderer.time.frameNumber,
+      converging: this.converging,
+      settling: this.settling,
+      sampleCount: this.lastSampleCount,
+      baseSampleCount: this.sampleCount.value,
+      traceSamplesMaxK: this.traceSamplesMax.value,
+      convergedPaths: this.convergedPaths.value,
+      screenCells: this.screenCells,
+      cellSize: this.cellSize,
+      cityTiles: city.tileCount,
+      cityBytes: city.usedVec4s * 16,
+      cityCapacityBytes: city.capacityBytes,
+    }, this.screenCells * this.sampleCount.value, this.traceSamplesMax.value * 1000);
   }
 
-  //whether the texels in view still take samples
-  private readBack(wantedIndex: number, traceCellsMax: number, cellCount: number, sampleCount: number): void {
+  /*
+  whether the texels in view still take samples: traceArgs (48 bytes), read back after every update while no read is
+  under way. Not for debugging: the cells that won a bid set the paths per cell in the tail of the convergence
+  (getSampleCount), and the ones on a noisy texel whether the host keeps drawing (converging, settling). The debug panel
+  reads its counts on the GPU, see drawRayGraph
+   */
+  private readBack(wantedIndex: number, cellCount: number): void {
     if (this.reading) return;
     this.reading = true;
     const version = this.changeVersion;
-    const logNow = this.frameCount % 30 === 0;
-    const reads: Promise<Uint32Array>[] = [this.renderer.readBuffer(this.traceArgsBuffer, Uint32Array)];
-    if (logNow) reads.push(this.renderer.readBuffer(this.tileCountBuffer, Uint32Array));
-    Promise.all(reads).then(([traceArgs, count]) => {
+    this.renderer.readBuffer(this.traceArgsBuffer, Uint32Array).then((traceArgs) => {
       this.reading = false;
-      const wanted = traceArgs[wantedIndex];
-      this.wantedCells = wanted;
+      this.wantedCells = traceArgs[wantedIndex];
       this.unconvergedCells = traceArgs[6];
       this.cellCount = cellCount;
-      if (count) {
-        const city = this.cityScene;
-        const traced = Math.min(traceArgs[3], traceCellsMax);
-        //the paths of the frame against the budget: it caps them when the cells that won a bid times sampleCount reach it
-        const paths = `${sampleCount} paths per cell, ${(traced * sampleCount / 1000).toFixed(0)}k of ${this.traceSamplesMax.value}k max`;
-        this.log.setValue(`tiles: ${count[0]} / ${this.tileCount} (${(count[0] / this.tileCount * 100).toFixed(1)}%)\ntracing ${traced} of ${wanted} / ${cellCount} cells\n${paths}\ncity: ${city.tileCount} tiles, ${(city.usedVec4s * 16 / 1048576).toFixed(1)} MB`);
-      }
       if (version !== this.changeVersion) return;
       const converging = traceArgs[6] > this.convergedFraction.value * cellCount;
       this._settling = traceArgs[6] <= this.settleFraction.value * cellCount;
@@ -796,6 +863,7 @@ export default class VirtualLightmap {
   }
 
   public destruct(): void {
+    this.debugPanel?.destruct();
     this.tileBuffer?.destroy();
     this.tileTimeBuffer?.destroy();
     this.lightingBuffer?.destroy();
@@ -806,7 +874,6 @@ export default class VirtualLightmap {
     this.traceIndirectBuffer.destroy();
     this.dummyBuffer.destroy();
     this.halfResPass?.destruct();
-    this.rayCountGraph.destruct();
     this.cityScene.destruct();
   }
 }
