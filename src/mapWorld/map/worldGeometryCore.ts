@@ -771,9 +771,11 @@ export function buildBuildings(
         const ringEnds = ringStarts.slice(1);
         ringEnds.push(length / 2);
         const coords = view.slice(0, length);
-        // the outer ring the ground is found under: past the edge of the tile as far as the data has it (its buffer),
-        // so the pieces of a building the edge cuts stand on the same ground in both tiles, see partGrounds
+        // the outer ring past the edge of the tile as far as the data has it (its buffer), and where the edge cuts it the
+        // strips along the edge the ground is found under, so its pieces stand on the same ground in both tiles: see
+        // edgeStrips and partGrounds
         let groundRing = coords.subarray(0, ringEnds[0] * 2);
+        let groundStrips: Float64Array[] | null = null;
         if (terrain) {
           const r = rings.polyRings[rings.polyStarts[poly]], from = rings.ringStart(r) * 2, n = rings.ringLength(r);
           const pts = rings.points;
@@ -782,9 +784,17 @@ export function buildBuildings(
           if (crosses) {
             groundRing = new Float64Array(n * 2);
             features.projector.project(pts, from, n, extent, groundRing, 0);
+            groundStrips = edgeStrips(pts, from, n, extent, Math.min(extent * TILE_BUFFER, extent / terrain.cells))
+              .map((s) => {
+                const out = new Float64Array(s.length);
+                features.projector.project(s, 0, s.length / 2, extent, out, 0);
+                return out;
+              });
           }
         }
-        parts.push({ coords, holes: flat.holes.slice(), ringStarts: ringStarts.slice(), ringEnds, area, base, top, groundRing });
+        parts.push({
+          coords, holes: flat.holes.slice(), ringStarts: ringStarts.slice(), ringEnds, area, base, top, groundRing, groundStrips,
+        });
       }
     }
 
@@ -1118,12 +1128,20 @@ function buildingHeights(p: Props, tile: TileCoord, index: number): { base: numb
 /**
  * The ground (world units) under each building part: the lowest under its footprint, so no wall stops above the slope.
  * A part over the ground (render_min_height > 0, the upper part of a tower) stands on the ground of the part on the ground
- * around its center, so the parts of a building stack without a step. Without one, its own. The footprints here are the
- * ground rings, not clipped to the tile: the 2 tiles of a building on their edge find the same ground for it.
+ * around its center, so the parts of a building stack without a step. Without one, its own. A part the edge of the tile
+ * cuts finds it under its groundStrips (see edgeStrips), so the 2 tiles of a building on their edge find the same ground.
  */
 function partGrounds(parts: BuildingPart[], terrain: TerrainGrid): Float64Array {
   const own = new Float64Array(parts.length);
-  parts.forEach((p, i) => own[i] = terrain.minHeight(p.groundRing, 0, p.groundRing.length / 2));
+  parts.forEach((p, i) => {
+    if (!p.groundStrips?.length) {
+      own[i] = terrain.minHeight(p.groundRing, 0, p.groundRing.length / 2);
+      return;
+    }
+    let min = Infinity;
+    for (const s of p.groundStrips) min = Math.min(min, terrain.minHeight(s, 0, s.length / 2));
+    own[i] = min;
+  });
   if (parts.every((p) => p.base <= 0)) return own;
 
   // the parts on the ground in a grid of buckets over the tile, by their boxes
@@ -1167,8 +1185,54 @@ function partGrounds(parts: BuildingPart[], terrain: TerrainGrid): Float64Array 
  */
 type BuildingPart = {
   coords: Float64Array; holes: number[]; ringStarts: number[]; ringEnds: number[]; area: number; base: number; top: number;
-  groundRing: Float64Array;
+  groundRing: Float64Array; groundStrips: Float64Array[] | null;
 };
+
+/** The buffer of the vector tiles around the tile, a fraction of its extent: OpenFreeMap 64 of 4096. */
+const TILE_BUFFER = 64 / 4096;
+
+/**
+ * The pieces of a ring (tile units: x, y per point, from `from`, n points) that crosses the edges of the tile, in the
+ * strip of half width w along each edge it crosses (w: at most the buffer of the vector tile and a cell of the height
+ * grid). The ground of a building the edge cuts is found under these, not under all of the ring: each tile has only the
+ * part of it in its buffer, and a long building (the train sheds of Amsterdam Centraal) went past it, so the 2 tiles
+ * found the lowest ground under different parts and its pieces stood at different heights. In the strip both tiles have
+ * the same footprint and the same heights (the grid reaches 1 cell into the neighbour, see TerrainGrid.minHeight).
+ * A building across 2 edges gets the lowest of both strips; its neighbours see 1 each and may still disagree.
+ */
+function edgeStrips(pts: Float64Array, from: number, n: number, extent: number, w: number): Float64Array[] {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (let k = 0; k < n; k++) {
+    const x = pts[from + k * 2], y = pts[from + k * 2 + 1];
+    x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+  }
+  const ring = pts.subarray(from, from + n * 2);
+  const strips: Float64Array[] = [];
+  const add = (axis: number, edge: number) => {
+    const s = clipSlab(clipSlab(ring, axis, edge - w, 1), axis, edge + w, -1);
+    if (s.length >= 6) strips.push(s);
+  };
+  if (x0 < 0) add(0, 0);
+  if (x1 > extent) add(0, extent);
+  if (y0 < 0) add(1, 0);
+  if (y1 > extent) add(1, extent);
+  return strips;
+}
+
+/** Sutherland–Hodgman: the ring (x, y per point) on the side of coordinate `axis` = `at` where (v - at) * side >= 0. */
+function clipSlab(ring: Float64Array, axis: number, at: number, side: number): Float64Array {
+  const n = ring.length / 2, out: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    const da = (ring[i * 2 + axis] - at) * side, db = (ring[j * 2 + axis] - at) * side;
+    if (da >= 0) out.push(ring[i * 2], ring[i * 2 + 1]);
+    if ((da >= 0) !== (db >= 0)) {
+      const t = da / (da - db);
+      out.push(ring[i * 2] + t * (ring[j * 2] - ring[i * 2]), ring[i * 2 + 1] + t * (ring[j * 2 + 1] - ring[i * 2 + 1]));
+    }
+  }
+  return new Float64Array(out);
+}
 
 // Height ranges this close (m) touch, see mergeCoincidentParts
 const PART_TOUCH_M = .01;
