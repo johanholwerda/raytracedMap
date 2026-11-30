@@ -72,6 +72,9 @@ struct Uniforms {
   atlasSlotSize : f32,
   // a bit per palette index: the snow lies on that layer
   snowyMaterials : u32,
+  // a bit per palette index: the water, which is flat however the coarse ground mesh under it slopes (as the draped
+  // water layers of the near tiles, NO_NORMAL in terrainGrid.ts)
+  waterMaterials : u32,
 #endif
 };
 
@@ -134,7 +137,7 @@ fn fs_main(input : VertexOutput) -> FragmentOutput {
     n = -n;
   }
 #else
-  let n = normalize(input.normal);
+  var n = normalize(input.normal);
 #endif
   var id = SURFACE_GROUND;
   var atlas = vec2<u32>(0u);
@@ -166,6 +169,9 @@ fn fs_main(input : VertexOutput) -> FragmentOutput {
     if (baked != 0u) {
       material = baked - 1u;
       snowy = ((uniforms.snowyMaterials >> material) & 1u) != 0u;
+      if (((uniforms.waterMaterials >> material) & 1u) != 0u) {
+        n = vec3(0., 1., 0.);
+      }
     }
   }
 #endif

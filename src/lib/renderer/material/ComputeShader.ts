@@ -9,7 +9,7 @@ export type ComputeShaderOptions = ShaderBaseOptions & {
   ready makes a missing pipeline with createComputePipelineAsync, so the driver compiles it without blocking the frames
   (a sync pipeline that is slow to compile stalls the whole GPU process). The caller skips its dispatches while ready is
   false. Dispatching anyway (pipeline) makes it sync, a dispatch is never skipped on its own: shaders that work together
-  (one writes what the next reads) are checked together, see SkyVisibilityLightmap.update
+  (one writes what the next reads) are checked together, see VirtualLightmap.update
    */
   asyncPipeline?: boolean;
 }

@@ -1,4 +1,4 @@
-//the levels, texels and tiles of the city lightmap, see SkyVisibilityLightmap.ts. Like virtualLightmap.wgsl of the irradiance
+//the levels, texels and tiles of the city lightmap, see VirtualLightmap.ts. Like virtualLightmap.wgsl of the irradiance
 //cache, with the charts of cityLightmapSurface.wgsl. Needs uniforms.cameraPosition, viewProjection, pixelSize,
 //pixelScale, texelsPerPixel, texelSizeMin, levelAngle, blurSlope, blurMax and blurTexelScale
 
@@ -37,7 +37,7 @@ fn tilePcg(x: u32) -> u32 {
 //the most levels a grazing view angle adds, see getLevel
 const LEVEL_ANGLE_MAX = 2.;
 
-//the sigma of the tilt shift blur at p in reference pixels (see SkyVisibilityLightmap.getPixelScale), like tiltShift.wgsl: it grows with
+//the sigma of the tilt shift blur at p in reference pixels (see VirtualLightmap.getPixelScale), like tiltShift.wgsl: it grows with
 //the distance to the horizontal center line of the screen. Behind the camera the most, a ray hit can be there
 fn getBlurPixels(p: vec3<f32>) -> f32 {
 	if(uniforms.blurSlope <= 0.){
@@ -102,7 +102,7 @@ fn getTexelIndex(tileIndex: u32, texel: vec2<u32>) -> u32 {
 }
 
 //the sun visibility of a texel is this far after its sky visibility in lightingBuffer, when the lightmap has the sun
-//(SkyVisibilityLightmap.setSun): the buffer is twice the size then, the second half the sun texels in the same layout
+//(VirtualLightmap.setSun): the buffer is twice the size then, the second half the sun texels in the same layout
 fn getSunTexelOffset() -> u32 {
 	return LIGHTMAP_SIZE * LIGHTMAP_SIZE;
 }

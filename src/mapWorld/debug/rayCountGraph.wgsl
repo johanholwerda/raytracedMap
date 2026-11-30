@@ -1,4 +1,4 @@
-//the ray count graph of the sky visibility lightmap, see RayCountGraph.ts: a bar per frame for the last frames of
+//the ray count graph of the virtual lightmap, see RayCountGraph.ts: a bar per frame for the last frames of
 //history, the newest on the right, from 0 at the bottom to raysMax at the top (clamped there). Green: the rays the
 //lightmap asked for, dark green: the part of them it traced (the rest fell over the cap). Red: the cap of the rays per
 //frame (traceSamplesMax), when it is below raysMax

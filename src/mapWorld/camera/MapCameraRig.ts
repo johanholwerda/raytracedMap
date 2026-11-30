@@ -91,6 +91,36 @@ export default class MapCameraRig {
     this.camera.distance = view.distance;
   }
 
+  /**
+   * Turns the camera (the orbit yaw, or the heading of the plane) the least it takes for the view direction to be at
+   * least minAngle (radians) away from the direction to the sun: looking into the sun does not look nice. The sun as
+   * the sunAngleX/Y params (elevation, heading), see timeOfDaySunAngles. Only the yaw turns, the pitch stays.
+   */
+  public turnAwayFromSun(sunAngleX: number, sunAngleY: number, minAngle: number): void {
+    const plane = this.airplane.active;
+    const euler = this.camera.rotationController.eulerXY;
+    const pitch = plane ? this.airplane.viewPitch : euler.x;
+    const yaw = plane ? this.airplane.heading : euler.y;
+    // The camera looks along (-sin yaw cos pitch, sin pitch, -cos yaw cos pitch), the sun is at (sin angleY cos angleX,
+    // sin angleX, cos angleY cos angleX): with d the yaw from looking straight at the sun (yaw = angleY + PI),
+    // cos(angle) = cos pitch cos angleX cos d + sin pitch sin angleX.
+    const horizontal = Math.cos(pitch) * Math.cos(sunAngleX);
+    if (horizontal < 1e-6) return;
+    const cosDMax = (Math.cos(minAngle) - Math.sin(pitch) * Math.sin(sunAngleX)) / horizontal;
+    if (cosDMax >= 1) return;
+    const dMin = Math.acos(Math.max(cosDMax, -1));
+    const toSun = sunAngleY + Math.PI;
+    const d = Math.atan2(Math.sin(yaw - toSun), Math.cos(yaw - toSun));
+    if (Math.abs(d) >= dMin) return;
+    // the turn the shortest way, the yaw kept near the one it was (no wrap)
+    const newYaw = yaw + (d < 0 ? -dMin : dMin) - d;
+    if (plane) this.airplane.heading = newYaw;
+    else {
+      this.camera.rotationController.resetSpeed();
+      this.camera.rotationController.eulerXY = new Vector2(pitch, newYaw);
+    }
+  }
+
   /** Airplane mode on or off, returns whether it is on now. */
   public toggleAirplane(): boolean {
     if (this.airplane.active) this.airplane.exit();

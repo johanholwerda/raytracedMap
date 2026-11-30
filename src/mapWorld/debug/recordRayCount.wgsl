@@ -1,6 +1,6 @@
 //the rays the lightmap asked for and traced this frame into the history of the ray count graph, see RayCountGraph.ts.
 //1 thread. Asked for: the cells that won a bid on their texel (counted by select_main of
-//updateSkyVisibilityLightmap.wgsl, before the cap), traced: the ones of them that got a slot in traceCells, at most
+//updateVirtualLightmap.wgsl, before the cap), traced: the ones of them that got a slot in traceCells, at most
 //traceCellsMax. Both times the paths per cell
 
 struct Uniforms {
@@ -15,7 +15,7 @@ struct Uniforms {
 }
 
 @group(0) @binding(0) var<uniform> uniforms : Uniforms;
-//traceArgs of updateSkyVisibilityLightmap.wgsl, read only here
+//traceArgs of updateVirtualLightmap.wgsl, read only here
 @group(0) @binding(1) var<storage, read> traceArgs : array<u32, 8>;
 //the requested (x) and the traced (y) rays per frame, a ring of the frames of the graph
 @group(0) @binding(2) var<storage, read_write> history : array<vec2<u32>>;

@@ -16,7 +16,7 @@ const MARGIN_LEFT = 8;
 const MARGIN_BOTTOM = isMobile() ? 100 : 32;
 
 /*
-A debug graph of the rays the sky visibility lightmap asks for per frame, in the bottom left of the screen: the cells
+A debug graph of the rays the virtual lightmap asks for per frame, in the bottom left of the screen: the cells
 that won a bid on their texel times the paths per cell, before the cap of traceSamplesMax (green), and the ones it
 traced, after the cap (dark green). The counts stay on the GPU:
 recordRayCount.wgsl copies the one of the frame from traceArgs into a ring of FRAME_COUNT frames, rayCountGraph.wgsl

@@ -1,6 +1,6 @@
-//any hit rays against the buildings of the map for the sky visibility lightmap: whether a ray reaches the sky. The city
+//any hit rays against the buildings of the map for the virtual lightmap: whether a ray reaches the sky. The city
 //buffer of CityScene.ts (see CityTraceBlock in cityLayout.ts), without the ground plane (the rays go up, see
-//getPathVisibility in updateSkyVisibilityLightmap.wgsl), the hit point, its normal and its surface: the first building
+//getPathVisibility in updateVirtualLightmap.wgsl), the hit point, its normal and its surface: the first building
 //the ray hits ends it. Needs uniforms.cityTileCount and cityRoot, and cityBuffer. Distances in world units
 
 //the offset of a ray from the surface it starts on, about 2 cm (a world unit is about 900 m, see MapProjection)
@@ -26,7 +26,7 @@ const CITY_CHANGE_START = 6146u;
 const CITY_NONE = 0xFFFFFFFFu;
 
 //the nodes, records and edges (see CityTraceBlock) are in cityBuffer: array<vec4<f32>>, which the including shader
-//declares at a binding of its own (updateSkyVisibilityLightmap.wgsl, deferredShading.wgsl)
+//declares at a binding of its own (updateVirtualLightmap.wgsl, deferredShading.wgsl)
 
 //large instead of infinite for axis aligned rays, so a ray in the plane of a box side gives no NaN
 fn getInverseDirection(rd: vec3<f32>) -> vec3<f32> {

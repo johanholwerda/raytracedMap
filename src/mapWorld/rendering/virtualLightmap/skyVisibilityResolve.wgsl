@@ -1,7 +1,7 @@
-//the sky visibility of the sky visibility lightmap at a point, for the deferred shading (deferredShading.wgsl).
+//the sky visibility of the virtual lightmap at a point, for the deferred shading (deferredShading.wgsl).
 //Texels of 1 word, the visibility and the paths it holds as 2 x f16, see
-//updateSkyVisibilityLightmap.wgsl. The functions return the visibility in rgb, and the shading
-//multiplies it by the sky color. With the sun in the lightmap (SkyVisibilityLightmap.setSun) the sun half of the texels
+//updateVirtualLightmap.wgsl. The functions return the visibility in rgb, and the shading
+//multiplies it by the sky color. With the sun in the lightmap (VirtualLightmap.setSun) the sun half of the texels
 //holds the sun visibility: getLightmapChannels looks up both with the same tile probes. Needs cityLightmap.wgsl, the
 //bindings tileBuffer (array<u32>) and lightingBuffer (array<u32>), and uniforms.searchCount, accumulationMax,
 //ancestorWeight and levelBlend
@@ -28,11 +28,11 @@ fn findTile(surface: u32, level: u32, tile: vec2<u32>) -> u32 {
 const GATHER_COUNT_MAX = .25;
 
 //level + 2 is the prior of level + 1 while that has few paths (see getLightmapChannels). false: only where level + 1
-//has no paths at all, so it doesn't show as a hole. The half resolution pass (SkyVisibilityHalfRes), where the gather
+//has no paths at all, so it doesn't show as a hole. The half resolution pass (LightmapResolveHalfRes), where the gather
 //of level + 2 cost 1.3x while flying and changed next to nothing once the texels converge
 override LEVEL2_PRIOR: bool = true;
 //gather reads the texel the point is in instead of the 4 around it, bilinearly: 1 hash table lookup and 1 load instead
-//of up to 4 and 4. Blocky, a texel is a few pixels. See SkyVisibilityLightmap.halfResNearest
+//of up to 4 and 4. Blocky, a texel is a few pixels. See VirtualLightmap.halfResNearest
 override NEAREST_TEXEL: bool = false;
 
 //the visibility and the paths of a texel: of the sky (xy), and of the sun (zw, see getSunTexelOffset) when sun, else 0
@@ -115,7 +115,7 @@ fn gather(surface: Surface, level: u32, sun: bool) -> vec4<f32> {
 }
 
 const PRIOR_FADE = 8.;
-//below convergedPaths (SkyVisibilityLightmap, 256 of the 508 of packedTexels), so a texel that counts as converged needs
+//below convergedPaths (VirtualLightmap, 256 of the 508 of packedTexels), so a texel that counts as converged needs
 //no gather of its coarser level. At .75 most converged texels still gathered it, for a weight of a few percent: the half
 //resolution pass was 1.2x slower for a difference of 1e-5
 const PRIOR_FADE_ACCUMULATION = .5;
@@ -184,7 +184,7 @@ fn blendLevels(c0: vec2<f32>, c1: vec2<f32>, t: f32) -> vec2<f32> {
 }
 
 //the sky visibility (x) and the paths it holds (y, 0 when there is none), and with sun the same of the sun visibility
-//(zw, else 0; see SkyVisibilityLightmap.setSun), in 1 lookup: the gathers of both share their tile probes. A level is
+//(zw, else 0; see VirtualLightmap.setSun), in 1 lookup: the gathers of both share their tile probes. A level is
 //gathered when the blend or the prior of either channel needs it. The visibilities are those of separate lookups, a path
 //count can be higher (it is only compared with 0)
 fn getLightmapChannels(surface: Surface, levelF: f32, sun: bool) -> vec4<f32> {
@@ -237,7 +237,7 @@ fn getLightmapChannelsStochastic(surface: Surface, levelF: f32, noise: f32, sun:
 	//a level without visibility doesn't show as a hole when the other one has it (of those channels only)
 	if(hasEmpty(c, sun)){
 		//the finer level, or the one above the prior: where the lightmap had no room for the tiles of 2 levels, the
-		//cells sample the third (claim_main in updateSkyVisibilityLightmap.wgsl)
+		//cells sample the third (claim_main in updateVirtualLightmap.wgsl)
 		c = select(c, gather(surface, select(levelBase + 2u, levelBase, coarser), sun), emptyMask(c));
 	}
 	return vec4(select(0., c.x / c.y, c.y > 0.), c.y, select(0., c.z / c.w, c.w > 0.), c.w);
@@ -250,7 +250,7 @@ fn getLightmapTexelCount(surface: Surface, level: u32) -> f32 {
 	return loadTexel(tileIndex, texel % TILE_SIZE, false).y;
 }
 
-//the half resolution resolve (see SkyVisibilityHalfRes.ts): a sample per 2 x 2 pixels holds the lighting and a key of the
+//the half resolution resolve (see LightmapResolveHalfRes.ts): a sample per 2 x 2 pixels holds the lighting and a key of the
 //surface point it was looked up at. A full resolution pixel uses the samples around it whose key matches its own surface
 //point: the same surface (a hash of the id) and within HALF_RES_MATCH_TEXELS texels. The position matters: the walls of
 //the buildings of a map tile share a surface id, and so does all of the ground

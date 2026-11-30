@@ -31,8 +31,8 @@ import MapWater from './deferred/MapWater';
 import ReprojectedSSAO, { SSAOMode } from './ssao/ReprojectedSSAO';
 import TAA from './taa/TAA';
 import TiltShift from './tiltShift/TiltShift';
-import SkyVisibilityLightmap, { LightmapView } from './skyVisibilityLightmap/SkyVisibilityLightmap';
-import type { LightmapBlur } from './skyVisibilityLightmap/SkyVisibilityLightmap';
+import VirtualLightmap, { LightmapView } from './virtualLightmap/VirtualLightmap';
+import type { LightmapBlur } from './virtualLightmap/VirtualLightmap';
 import SunShadows from './sun/SunShadows';
 import MapSky from './sky/MapSky';
 import type { ShadowMapAhead } from './sun/ShadowMap';
@@ -72,7 +72,7 @@ export type MapFrame = {
 
 /**
  * Draws the map, shaded deferred: 1 gBuffer pass with a jittered camera (MapGBuffer), shaded once per pixel
- * (DeferredShading) with the light of the sky visibility lightmap, the reprojected SSAO over it, and TAA instead of
+ * (DeferredShading) with the light of the virtual lightmap, the reprojected SSAO over it, and TAA instead of
  * MSAA, then the PostProcess (the AO composite, the cars and the tilt-shift). The forward quality takes the
  * ForwardPath instead. It owns the passes, what is drawn (MapGeometry, CarTraffic), the sun (SunShadows), the water
  * (MapWater), the snow (MapSnow) and the params of the shading.
@@ -83,8 +83,8 @@ export type MapFrame = {
 export default class MapRenderer {
   public readonly geometry: MapGeometry;
   public readonly sun: SunShadows;
-  // The sky the points see instead of the sky term, see SkyVisibilityLightmap. It owns the CityScene.
-  public readonly skyLightmap: SkyVisibilityLightmap;
+  // The sky the points see instead of the sky term, see VirtualLightmap. It owns the CityScene.
+  public readonly skyLightmap: VirtualLightmap;
   // The cars on the roads, drawn over the converged image, see CarTraffic.
   public readonly traffic: CarTraffic;
   public readonly taa: TAA;
@@ -151,7 +151,7 @@ export default class MapRenderer {
       scaleToCanvas: true,
     });
 
-    this.skyLightmap = new SkyVisibilityLightmap(renderer, preloader);
+    this.skyLightmap = new VirtualLightmap(renderer, preloader);
     this.skyLightmap.onChange = () => this.dirty = true;
     // The deferred shading reads the lightmap.
     for (const material of this.deferred.materials) this.skyLightmap.addResolveMaterial(material, true);
@@ -534,7 +534,7 @@ export default class MapRenderer {
     const ssaoAccumulating = ssaoActive && ssao.accumulating(ssaoMode);
     const shadedSSAOSettled = !ssaoInShading || !ssaoAccumulating || ssao!.settling;
     // A converging lightmap changes the image every frame: the TAA blends it like motion (which smooths its noise) and
-    // starts its static average once the lightmap is settling (the sky visibility, see SkyVisibilityLightmap.settling):
+    // starts its static average once the lightmap is settling (the sky visibility, see VirtualLightmap.settling):
     // its last frames go into the average, which takes the TAA as long as the lightmap needs for them.
     const lightmapSettling = lightmapUpdating && !geometryChanged && lightmap.settling;
     const isStatic = !cameraMoving && !tilesLoading && shadowsSettled && !dirty && !water.animating && (!lightmapUpdating || lightmapSettling) &&

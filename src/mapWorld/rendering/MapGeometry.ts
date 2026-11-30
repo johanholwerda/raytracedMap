@@ -127,6 +127,11 @@ export default class MapGeometry {
     let snowyMaterials = 0;
     for (const layer of this.layers) if (SNOW_LAYERS.has(layer.def.key)) snowyMaterials |= 1 << gBuffer.materialIndex(layer.material);
     this.groundAtlasMaterial.setFloat('snowyMaterials', snowyMaterials >>> 0);
+    // the water of the atlas faces up, like the draped water layers (NO_NORMAL): the ground's normal, interpolated over the
+    // coarse triangles from the banks, tilted the mirror, which jumped where a tile changed from its layers to the atlas
+    let waterMaterials = 0;
+    for (const layer of this.layers) if (layer.def.key === 'water' || layer.def.key === 'waterways') waterMaterials |= 1 << gBuffer.materialIndex(layer.material);
+    this.groundAtlasMaterial.setFloat('waterMaterials', waterMaterials >>> 0);
 
     // The colors of the trees, which the building meshes have (see map/worldTrees.ts): palette entries the city
     // materials pick per vertex.

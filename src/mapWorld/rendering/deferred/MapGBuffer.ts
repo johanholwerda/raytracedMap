@@ -6,7 +6,7 @@ import Vector3 from 'webGPU-framework/renderer/math/Vector3';
 import Vector2 from 'webGPU-framework/renderer/math/Vector2';
 import Matrix4x4 from 'webGPU-framework/renderer/math/Matrix4x4';
 import Camera from 'webGPU-framework/renderer/camera/Camera';
-import cityLightmapSurface from '../skyVisibilityLightmap/cityLightmapSurface.wgsl?raw';
+import cityLightmapSurface from '../virtualLightmap/cityLightmapSurface.wgsl?raw';
 import packing from './mapGBufferPacking.wgsl?raw';
 import terrainNormal from '../shaders/terrainNormal.wgsl?raw';
 import shader from './mapGBuffer.wgsl?raw';

@@ -13,12 +13,12 @@ import ParamBool from 'webGPU-framework/utils/params/ParamBool';
 import ParamFloat from 'webGPU-framework/utils/params/ParamFloat';
 import { isMobile } from 'webGPU-framework/renderer/utils/Browser';
 import MapProjection from '../map/MapProjection';
-import SkyVisibilityLightmap from '../rendering/skyVisibilityLightmap/SkyVisibilityLightmap';
+import VirtualLightmap from '../rendering/virtualLightmap/VirtualLightmap';
 import MapGBuffer from '../rendering/deferred/MapGBuffer';
 import type { RoadTileSink } from '../map/WorldTileStreamer';
 import RoadGraph, { RoadEdge } from './RoadGraph';
 import { GROUND_TOP_Y, LAYER_GAP } from '../map/worldGeometryCore';
-import skyVisibilityTrace from '../rendering/skyVisibilityLightmap/skyVisibilityTrace.wgsl?raw';
+import skyVisibilityTrace from '../rendering/virtualLightmap/skyVisibilityTrace.wgsl?raw';
 import terrainSun from '../rendering/sun/terrainSun.wgsl?raw';
 import toneMap from 'webGPU-framework/shaders/toneMap.wgsl?raw';
 import skyAtmosphere from '../rendering/sky/skyAtmosphere.wgsl?raw';
@@ -179,7 +179,7 @@ export default class CarTraffic implements RoadTileSink {
     this.perCar = this.createMaterials('', false);
     this.perPixel = this.createMaterials('PerPixel', true);
     this.lightingShader = new ComputeShader(renderer, 'carLighting', carLightingShader, {
-      includes: [...SkyVisibilityLightmap.resolveIncludes, skyVisibilityTrace],
+      includes: [...VirtualLightmap.resolveIncludes, skyVisibilityTrace],
       defines: CityScene.traceDefines,
       kernel: 'main',
     });
@@ -196,7 +196,7 @@ export default class CarTraffic implements RoadTileSink {
       // getGBufferDistance (mapGBufferPacking.wgsl is one of them); per car the lightmap lookup is in lightingShader
       // terrainSun.wgsl: the hills in the way of the sun, which the rays don't trace. skyAtmosphere.wgsl: the light of
       // the sky and the color the fog ends on
-      includes: [...SkyVisibilityLightmap.resolveIncludes, ...(perPixel ? [skyVisibilityTrace] : []), terrainSun, toneMap, skyAtmosphere],
+      includes: [...VirtualLightmap.resolveIncludes, ...(perPixel ? [skyVisibilityTrace] : []), terrainSun, toneMap, skyAtmosphere],
       defines: { SHADOW: shadow, PER_PIXEL: perPixel, ...(perPixel ? CityScene.traceDefines : {}) },
       // drawn every frame: the cars are missing for the frames that the pipeline compiles in, instead of stalling them
       asyncPipeline: true,
@@ -225,7 +225,7 @@ export default class CarTraffic implements RoadTileSink {
     return [this.perCar.car, this.perCar.shadow, this.perPixel.car, this.perPixel.shadow];
   }
 
-  /** The shaders that read the lightmap (SkyVisibilityLightmap.addResolveMaterial): the materials and the lighting pass. */
+  /** The shaders that read the lightmap (VirtualLightmap.addResolveMaterial): the materials and the lighting pass. */
   public get resolveShaders(): ShaderBase[] {
     return [...this.materials, this.lightingShader];
   }

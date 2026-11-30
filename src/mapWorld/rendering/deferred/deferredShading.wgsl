@@ -1,6 +1,6 @@
 // The shading of MapWorld from its gBuffer (see MapGBuffer.ts), once per pixel: the forward shading of
 // shaders/shading.wgsl (sun with the VSM cascades, sky times the albedo, fog, dither, selection highlight) with the
-// sky visibility lightmap in place of the sky term when it is enabled. The forward pass did the lightmap
+// virtual lightmap in place of the sky term when it is enabled. The forward pass did the lightmap
 // gather for every fragment of the overdraw, which made it the most expensive pass.
 // The water reflects the buildings: a ray from a water pixel, mirrored on its normal, traced against the city
 // (isOccluded of skyVisibilityTrace.wgsl) darkens the pixel when it hits a building. The ray is mirrored on the animated
@@ -12,7 +12,7 @@
 // or the sun visibility the lightmap texels hold (the zw of getLightmapLookup: from the half resolution samples, or in
 // the lookup of the sky visibility).
 // The sky, the light of the sky and the end of the fog come from the atmosphere (skyAtmosphere.wgsl, see MapSky.ts).
-// Needs hash.wgsl, r2.wgsl, toneMap.wgsl, cameraRay.wgsl, skyAtmosphere.wgsl, waterReflection.wgsl, waterReflectionColor.wgsl, skyVisibilityTrace.wgsl and the includes of the lightmap resolve (see SkyVisibilityLightmap.resolveIncludes):
+// Needs hash.wgsl, r2.wgsl, toneMap.wgsl, cameraRay.wgsl, skyAtmosphere.wgsl, waterReflection.wgsl, waterReflectionColor.wgsl, skyVisibilityTrace.wgsl and the includes of the lightmap resolve (see VirtualLightmap.resolveIncludes):
 // the lightmap holds the part of the sky a point sees, times the light of the sky its normal faces here
 
 struct Uniforms {
@@ -49,7 +49,7 @@ struct Uniforms {
   varianceMin : f32,
   // for the noise of stochasticLevel
   frame : f32,
-  // the sky visibility lightmap (LIGHTMAP_ENABLED), see SkyVisibilityLightmap.setResolveUniforms
+  // the virtual lightmap (LIGHTMAP_ENABLED), see VirtualLightmap.setResolveUniforms
   pixelSize : f32,
   pixelScale : f32,
   texelsPerPixel : f32,
@@ -119,7 +119,7 @@ struct Uniforms {
 // the reflectance of water seen straight down (index of refraction 1.33)
 const WATER_F0 = .02;
 
-// the debug view of the lightmap, see LightmapView in SkyVisibilityLightmap.ts: 0 shaded, 1 the indirect light only, 2
+// the debug view of the lightmap, see LightmapView in VirtualLightmap.ts: 0 shaded, 1 the indirect light only, 2
 // the levels, 3 the texels still converging, 4 the lightmap itself (see getLightmapViewColor), 5 the tiles and texels.
 // A constant, so the shaded view has none of the branches of the others
 override LIGHTMAP_VIEW : u32 = 0u;
@@ -128,7 +128,7 @@ override LIGHTMAP_VIEW : u32 = 0u;
 override HALF_RES_BILINEAR : bool = false;
 // The feature switches: constants (set by the host, a pipeline per combination), so the shader of a setting has none of
 // the code of the others.
-// the sky visibility lightmap in place of the sky term, see SkyVisibilityLightmap.setResolveUniforms
+// the virtual lightmap in place of the sky term, see VirtualLightmap.setResolveUniforms
 override LIGHTMAP_ENABLED : bool = false;
 // the lightmap from the half resolution samples of halfResTexture, see getHalfResLighting
 override LIGHTMAP_HALF_RES : bool = false;
@@ -174,7 +174,7 @@ struct ShadowMapData {
 @group(0) @binding(2) var shadowMaps : texture_2d_array<f32>;
 @group(0) @binding(6) var<storage, read> shadowMapData : array<ShadowMapData>;
 @group(0) @binding(7) var<storage, read> tileBuffer : array<u32>;
-// the sky visibility lightmap: 1 word per texel, see SkyVisibilityLightmap
+// the virtual lightmap: 1 word per texel, see VirtualLightmap
 @group(0) @binding(8) var<storage, read> lightingBuffer : array<u32>;
 // the gBuffer: its 2 targets and its depth, see mapGBufferPacking.wgsl
 @group(0) @binding(10) var gBufferTexture : texture_2d<u32>;
@@ -182,7 +182,7 @@ struct ShadowMapData {
 @group(0) @binding(13) var gBufferDepth : texture_depth_2d;
 // the albedo of each material of the gBuffer, see MapGBuffer.paletteBuffer
 @group(0) @binding(11) var<storage, read> materialPalette : array<vec4<f32>>;
-// the sky visibility lightmap at half resolution, see skyVisibilityHalfRes.wgsl
+// the virtual lightmap at half resolution, see lightmapResolveHalfRes.wgsl
 @group(0) @binding(14) var halfResTexture : texture_2d<u32>;
 // the sky and the sun visibility alone (rg16float), for HALF_RES_BILINEAR. Bilinear, clamped to the edge
 @group(0) @binding(18) var halfResFiltered : texture_2d<f32>;
@@ -362,7 +362,7 @@ fn getNoise(coord : vec2<u32>) -> f32 {
 }
 
 // the sky and the sun as getLightmapChannels returns them (the paths only as more than 0 or not), from the samples of the
-// half resolution pass around the pixel (skyVisibilityHalfRes.wgsl), bilinearly: the pixel of the sample of a 2 x 2
+// half resolution pass around the pixel (lightmapResolveHalfRes.wgsl), bilinearly: the pixel of the sample of a 2 x 2
 // block reads only that one, the others 2 or 4 at 1 pixel from them. Only the samples of the surface point of the pixel
 // (matchesHalfResKeys) count, and per channel only the ones with paths, like the texels of gather. When none of the
 // samples is on the surface point, the ones with paths count, whatever their surface: the lighting bleeds across
@@ -397,7 +397,7 @@ fn getHalfResLighting(coord : vec2<u32>, surface : Surface) -> vec4<f32> {
   return vec4(select(0., dot(skyV, wSky) / skyW, skyW > 0.), skyW, select(0., dot(sunV, wSun) / sunW, sunW > 0.), sunW);
 }
 
-// HALF_RES_BILINEAR: the sky (x) and the sun visibility (y) of the half resolution samples (skyVisibilityHalfRes.wgsl),
+// HALF_RES_BILINEAR: the sky (x) and the sun visibility (y) of the half resolution samples (lightmapResolveHalfRes.wgsl),
 // bilinearly, whatever their surface. Of an open sky and lit where the texels have no paths yet. A sample is of the top
 // left pixel of its 2 x 2 block: the pixel at full resolution position x is at (x - .5) / 2 + .5 in the half resolution
 // texels
@@ -575,7 +575,7 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
 
   if (SHADOW_VIEW == 1u) {
     // a face away from the sun is unlit: black, the same at full and at half resolution (the half resolution pass has no
-    // sun there, see skyVisibilityHalfRes.wgsl)
+    // sun there, see lightmapResolveHalfRes.wgsl)
     return vec4<f32>(vec3<f32>(select(0.0, getSunShadow(world, n, d, coord, lightmap.zw), nDotL > 0.0)), 1.0);
   } else if (SHADOW_VIEW == 2u) {
     return vec4<f32>(cascadeDebugColor(world), 1.0);
@@ -600,7 +600,7 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
     }
     let indirect = getSkyLightPerVisibility(n) * (sky * uniforms.skyLight);
     c += albedo * indirect;
-    // the debug views, see LightmapView in SkyVisibilityLightmap.ts. A constant: the shaded view (0) has none of this
+    // the debug views, see LightmapView in VirtualLightmap.ts. A constant: the shaded view (0) has none of this
     if (LIGHTMAP_VIEW != 0u) {
       let view = LIGHTMAP_VIEW;
       if (view == 1u) {

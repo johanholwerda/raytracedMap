@@ -1,16 +1,16 @@
-//PACKED_TEXELS (SkyVisibilityLightmap.packedTexels): a texel of the sky visibility lightmap is 1 word that counts rays,
+//PACKED_TEXELS (VirtualLightmap.packedTexels): a texel of the virtual lightmap is 1 word that counts rays,
 //also with the sun: the sky rays that reached the sky (bits 0-8), the sky rays (9-17), the sun rays that reached the sun
 //(18-24) and the sun rays (25-31). The visibility is hits / rays, exact (or of before, see STALE_COUNT), and trace_main adds the batch of a cell with 1
-//compare exchange per texel (addPackedBatch in updateSkyVisibilityLightmap.wgsl). Without it a texel is the running average and
+//compare exchange per texel (addPackedBatch in updateVirtualLightmap.wgsl). Without it a texel is the running average and
 //the paths as 2 x f16, and the sun is a second word in the second half of lightingBuffer (getSunTexelOffset).
-//Included by the update and by the resolve (SkyVisibilityLightmap.resolveIncludes)
+//Included by the update and by the resolve (VirtualLightmap.resolveIncludes)
 override PACKED_TEXELS : bool = false;
 
 const PACKED_SKY_RAYS_SHIFT = 9u;
 const PACKED_SUN_HITS_SHIFT = 18u;
 const PACKED_SUN_RAYS_SHIFT = 25u;
 //the most a field holds. The rays of a texel stop at their cap, which is at most this (getPackedCaps in
-//updateSkyVisibilityLightmap.wgsl), and the hits are never more than the rays
+//updateVirtualLightmap.wgsl), and the hits are never more than the rays
 const PACKED_SKY_MAX = 511u;
 const PACKED_SUN_MAX = 127u;
 //the bits of the sky fields, which the clear of the sun keeps
@@ -20,7 +20,7 @@ const PACKED_SKY_MASK = 0x3FFFFu;
 const PACKED_SUN_SCALE = 4u;
 
 /*
-A stale texel: a tile came or went near it since its rays (resetStaleTexel in updateSkyVisibilityLightmap.wgsl), so its
+A stale texel: a tile came or went near it since its rays (resetStaleTexel in updateVirtualLightmap.wgsl), so its
 visibility is of the buildings of before. It is kept to show until the texel is sampled again, but as STALE_COUNT
 paths: next to nothing, so the first rays replace it, and where a texel next to it or coarser has rays, the lookup
 shows those. A texel that is never sampled again (under a building that came) so adds nothing to the pixels around it.

@@ -22,10 +22,10 @@ import cityLightmap from './cityLightmap.wgsl?raw';
 import skyVisibilityResolve from './skyVisibilityResolve.wgsl?raw';
 import skyVisibilityTexel from './skyVisibilityTexel.wgsl?raw';
 import skyVisibilityTrace from './skyVisibilityTrace.wgsl?raw';
-import updateSkyVisibilityLightmap from './updateSkyVisibilityLightmap.wgsl?raw';
+import updateVirtualLightmap from './updateVirtualLightmap.wgsl?raw';
 import CityScene from '../../city/CityScene';
 import MapGBuffer from '../deferred/MapGBuffer';
-import SkyVisibilityHalfRes from './SkyVisibilityHalfRes';
+import LightmapResolveHalfRes from './LightmapResolveHalfRes';
 import RayCountGraph from '../../debug/RayCountGraph';
 
 //the lightmap sizes of the dropdown. Above 4096 the lighting buffer is over the default storage binding limit (128 MiB):
@@ -63,7 +63,7 @@ export enum LightmapView {
   Tiles = 5,
 }
 
-/** The resolution of the lightmap lookup of the shading, see SkyVisibilityHalfRes. */
+/** The resolution of the lightmap lookup of the shading, see LightmapResolveHalfRes. */
 export enum LightmapResolution {
   // a lookup per pixel, in the shading
   Full,
@@ -87,7 +87,8 @@ export type LightmapFrame = {
 };
 
 /*
-A virtual lightmap (see irradianceCache/virtualLightmap/VirtualLightmap.ts) with the albedos of the buildings and the ground at 0: ray traced ambient occlusion. A ray that hits a
+The scheme of the virtualLightmaps project (irradianceCache/virtualLightmap/VirtualLightmap.ts there, see
+https://github.com/johanholwerda/virtualLightmaps) with the albedos of the buildings and the ground at 0: ray traced ambient occlusion. A ray that hits a
 surface adds nothing, so a texel holds the part of the sky its point sees (cosine weighted: 1 on an open roof, .5 on an
 open wall), and the deferred shading multiplies it by the sky color (deferredShading.wgsl). The same
 virtual lightmap, charts (cityLayout.ts), cells and claims as a lightmap with bounces would use, and what that makes simpler:
@@ -104,7 +105,7 @@ With the sun (setSun) the texels hold the sun visibility too, for the sun shadow
 half of lightingBuffer, the same texels, which the cells that trace add sun rays to. That half depends on the sun: it is
 cleared when the sun moves, the sky half is kept.
  */
-export default class SkyVisibilityLightmap {
+export default class VirtualLightmap {
   private renderer: Renderer;
   public readonly cityScene: CityScene;
   private claimShader: ComputeShader;
@@ -197,10 +198,10 @@ export default class SkyVisibilityLightmap {
   private settleFraction!: ParamFloat;
   private stochasticLevels!: ParamBool;
   private levelBlend!: ParamFloat;
-  //the lookup at half resolution, see SkyVisibilityHalfRes
+  //the lookup at half resolution, see LightmapResolveHalfRes
   public resolution!: ParamSelect;
   public halfResNearest!: ParamBool;
-  public halfResPass!: SkyVisibilityHalfRes;
+  public halfResPass!: LightmapResolveHalfRes;
   private log!: ParamLog;
   //the debug graph of the rays per frame, see drawRayGraph
   private rayGraph!: ParamBool;
@@ -213,15 +214,15 @@ export default class SkyVisibilityLightmap {
     this.cityScene = new CityScene(renderer, CITY_BUFFER_BYTES);
 
     const includes = [hash, r2, cameraRay, cityLightmapSurface, gBufferPacking, cityLightmap, skyVisibilityTexel, skyVisibilityTrace];
-    const source = updateSkyVisibilityLightmap;
+    const source = updateVirtualLightmap;
     // compiled without blocking the frames (claim and trace take about 300 ms each on a cold shader cache), update waits
     // for all of them
     const defines = { ...CityScene.traceDefines, TRACE_GROUP_SIZE: this.workGroupSizeX * this.workGroupSizeY };
     const options = { includes, defines, asyncPipeline: true };
-    this.claimShader = new ComputeShader(renderer, 'claimSkyVisibilityLightmap', source, { ...options, kernel: 'claim_main' });
-    this.selectShader = new ComputeShader(renderer, 'selectSkyVisibilityLightmap', source, { ...options, kernel: 'select_main' });
-    this.traceShader = new ComputeShader(renderer, 'traceSkyVisibilityLightmap', source, { ...options, kernel: 'trace_main' });
-    this.clearSunShader = new ComputeShader(renderer, 'clearSunSkyVisibilityLightmap', source, { ...options, kernel: 'clear_sun_main' });
+    this.claimShader = new ComputeShader(renderer, 'claimVirtualLightmap', source, { ...options, kernel: 'claim_main' });
+    this.selectShader = new ComputeShader(renderer, 'selectVirtualLightmap', source, { ...options, kernel: 'select_main' });
+    this.traceShader = new ComputeShader(renderer, 'traceVirtualLightmap', source, { ...options, kernel: 'trace_main' });
+    this.clearSunShader = new ComputeShader(renderer, 'clearSunVirtualLightmap', source, { ...options, kernel: 'clear_sun_main' });
     this.updateShaders = [this.claimShader, this.selectShader, this.traceShader, this.clearSunShader];
     for (const s of this.updateShaders) {
       s.setConstant('WORK_GROUP_SIZE_X', this.workGroupSizeX);
@@ -266,7 +267,7 @@ export default class SkyVisibilityLightmap {
     //texel is a few pixels), see NEAREST_TEXEL in skyVisibilityResolve.wgsl
     this.halfResNearest = pg.addParamBool('halfResNearest', false, { callback: changed });
     this.log = pg.addLog('tiles: 0');
-    this.halfResPass = new SkyVisibilityHalfRes(this.renderer, SkyVisibilityLightmap.resolveIncludes);
+    this.halfResPass = new LightmapResolveHalfRes(this.renderer, VirtualLightmap.resolveIncludes);
     for (const m of this.halfResPass.materials) this.addResolveMaterial(m);
 
     const pgTexels = pg.addGroup('texels');
@@ -324,7 +325,7 @@ export default class SkyVisibilityLightmap {
    */
   public setQuality(lightmapSize: number, texelsPerPixel: number, traceSamplesMax: number, sampleCount: number, referenceCellSize: number, resolution: LightmapResolution, searchCount: number): void {
     const sizeIndex = LIGHTMAP_SIZE_OPTIONS.indexOf(lightmapSize);
-    if (sizeIndex < 0) throw new Error(`[SkyVisibilityLightmap] no lightmap size ${lightmapSize}`);
+    if (sizeIndex < 0) throw new Error(`[VirtualLightmap] no lightmap size ${lightmapSize}`);
     this.sizeParam.setValue(sizeIndex);
     this.texelsPerPixel.setValue(texelsPerPixel);
     this.traceSamplesMax.setValue(traceSamplesMax);
@@ -341,7 +342,7 @@ export default class SkyVisibilityLightmap {
 
   /**
    * The shading reads the lightmap from the samples of halfResPass, which the host draws before it (see
-   * SkyVisibilityHalfRes). Not in the lightmap view, which doesn't read it.
+   * LightmapResolveHalfRes). Not in the lightmap view, which doesn't read it.
    */
   public get halfResActive(): boolean {
     return this.enabled.value && this.lightingBuffer != null && this.resolution.value !== LightmapResolution.Full && this._view !== LightmapView.Lightmap;
@@ -475,7 +476,7 @@ export default class SkyVisibilityLightmap {
     if (this.getLightingBytes(size) <= max) return size;
     const fitting = LIGHTMAP_SIZE_OPTIONS.filter(s => s < size && this.getLightingBytes(s) <= max);
     const fit = fitting.length > 0 ? fitting[fitting.length - 1] : LIGHTMAP_SIZE_OPTIONS[0];
-    if (fit !== this.size) console.warn(`[SkyVisibilityLightmap] lightmap ${size} needs ${this.getLightingBytes(size)} bytes, over the storage binding limit ${max}: ${fit} instead`);
+    if (fit !== this.size) console.warn(`[VirtualLightmap] lightmap ${size} needs ${this.getLightingBytes(size)} bytes, over the storage binding limit ${max}: ${fit} instead`);
     return fit;
   }
 
@@ -489,7 +490,7 @@ export default class SkyVisibilityLightmap {
     this.tileCount = Math.pow(size / this.tileSize, 2);
     this.tileBuffer = this.renderer.createBuffer(this.tileCount * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
     this.tileTimeBuffer = this.renderer.createBuffer(this.tileCount * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
-    //1 word per texel, see addTexelSample in updateSkyVisibilityLightmap.wgsl. Twice that with the sun, see setSun
+    //1 word per texel, see addTexelSample in updateVirtualLightmap.wgsl. Twice that with the sun, see setSun
     this.lightingBuffer = this.renderer.createBuffer(this.getLightingBytes(size), GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
     this.claimBuffer = this.renderer.createBuffer(size * size * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
     for (const s of [...this.updateShaders, ...this.resolveMaterials]) {
@@ -504,7 +505,7 @@ export default class SkyVisibilityLightmap {
     }
     this.boundResolveBuffers = null;
     this.resetPending = true;
-    LogGL.log(`[SkyVisibilityLightmap] lightmap ${size} x ${size}, ${this.tileCount} tiles`);
+    LogGL.log(`[VirtualLightmap] lightmap ${size} x ${size}, ${this.tileCount} tiles`);
   }
 
   private setAll(name: string, value: number): void {
@@ -709,7 +710,7 @@ export default class SkyVisibilityLightmap {
       if (version !== this.changeVersion) return;
       const converging = traceArgs[6] > this.convergedFraction.value * cellCount;
       this._settling = traceArgs[6] <= this.settleFraction.value * cellCount;
-      if (converging !== this._converging && LogGL.ENABLED) LogGL.log(`[SkyVisibilityLightmap] ${converging ? 'converging' : 'converged'}`);
+      if (converging !== this._converging && LogGL.ENABLED) LogGL.log(`[VirtualLightmap] ${converging ? 'converging' : 'converged'}`);
       this._converging = converging;
     }).catch(() => {
       this.reading = false;

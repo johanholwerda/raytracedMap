@@ -1,6 +1,6 @@
-import { LightmapResolution, LightmapView } from './rendering/skyVisibilityLightmap/SkyVisibilityLightmap';
+import { LightmapResolution, LightmapView } from './rendering/virtualLightmap/VirtualLightmap';
 
-// The quality param: the renderer (forward or deferred) and the settings of the sky visibility lightmap, the TAA and
+// The quality param: the renderer (forward or deferred) and the settings of the virtual lightmap, the TAA and
 // the tilt-shift it sets.
 export enum Quality {
   VeryHigh,
@@ -19,7 +19,7 @@ export enum ShadowMode {
   None,
   // the cascaded VSM shadow map of SunShadows
   ShadowMap,
-  // the sun visibility the texels of the sky visibility lightmap hold (SkyVisibilityLightmap.setSun): rays per texel,
+  // the sun visibility the texels of the virtual lightmap hold (VirtualLightmap.setSun): rays per texel,
   // fewer than 1 per pixel. Needs the lightmap, else it is raytrace
   LightmapRaytrace,
   // a ray per pixel against the city of the lightmap, soft with the TAA and hard without
@@ -67,32 +67,32 @@ export type QualitySettings = {
   viewDistanceMax: number;
   // forward shaded (MapGeometry.drawForward) instead of the gBuffer and the deferred shading
   forward: boolean;
-  // the sky visibility lightmap, else the sky term
+  // the virtual lightmap, else the sky term
   skyVisibility: boolean;
   // the TAA, else no jitter and no history (no anti-aliasing)
   TAAEnabled: boolean;
   tiltShiftEnabled: boolean;
   // the tilt-shift blurs at half resolution (the halfRes param of TiltShift), a quarter of their cost
   tiltShiftHalfRes: boolean;
-  // one of LIGHTMAP_SIZE_OPTIONS of SkyVisibilityLightmap
+  // one of LIGHTMAP_SIZE_OPTIONS of VirtualLightmap
   lightMapSize: number;
   // lightmap texels per screen pixel along a side, at a screen height of 1080
   texelsPerPixel: number;
   // the most paths per frame, times 1000
   traceSamplesMax: number;
-  // the paths a cell traces per frame while the view changes (the sampleCount param of SkyVisibilityLightmap): the
+  // the paths a cell traces per frame while the view changes (the sampleCount param of VirtualLightmap): the
   // rays of a moving view are the cells that won a texel times this, mostly under traceSamplesMax
   sampleCount: number;
   // the update cell of the lightmap in pixels along a side, on a 1920 x 1080 screen, scaled by pixel count (the referenceCellSize param of
-  // SkyVisibilityLightmap). Smaller cells converge in fewer frames (a cell picks the thin texels sooner), but the
+  // VirtualLightmap). Smaller cells converge in fewer frames (a cell picks the thin texels sooner), but the
   // claim, select and trace cost per frame while the view changes grows with the cell count
   referenceCellSize: number;
   // the slots of the tile table of the lightmap a tile is looked for in (the searchCount param of
-  // SkyVisibilityLightmap). The table is full in practice at about 70%: a new tile then has no room where all of its
+  // VirtualLightmap). The table is full in practice at about 70%: a new tile then has no room where all of its
   // slots hold tiles in use (4% of the tiles of a view at 8), and its cells sample a coarser texel. Very high, with a
   // texel per pixel, fills the table: at 16 a tenth of those are left, for 7% more claim time
   searchCount: number;
-  // the lightmap lookup per pixel or for 1 pixel per 2 x 2 (SkyVisibilityHalfRes), see LightmapResolution. Where a
+  // the lightmap lookup per pixel or for 1 pixel per 2 x 2 (LightmapResolveHalfRes), see LightmapResolution. Where a
   // texel covers about 3 pixels or more (texelsPerPixel .3 and less) the half resolution samples are closer together
   // than the texels
   lightmapResolution: LightmapResolution;
@@ -275,7 +275,7 @@ export enum DrawMode {
   Overdraw,
   // the full shading with the bounding boxes of the building meshes over it
   BoundingBoxes,
-  // the sky visibility lightmap with one of its views, see LightmapView
+  // the virtual lightmap with one of its views, see LightmapView
   SkyLight,
   VirtualLightmap,
   LightmapTiles,
@@ -311,7 +311,7 @@ export const DRAW_MODES: Record<string, DrawMode> = {
   'layer atlas': DrawMode.LayerAtlas,
 };
 
-// The view of the sky visibility lightmap per draw mode, the others shade with it.
+// The view of the virtual lightmap per draw mode, the others shade with it.
 // The SHADOW_VIEW of deferredShading.wgsl per draw mode, the others shade.
 export const SHADOW_VIEWS: Partial<Record<DrawMode, number>> = {
   [DrawMode.Shadows]: 1,

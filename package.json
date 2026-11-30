@@ -1,7 +1,7 @@
 {
   "name": "raytraced-map",
   "version": "1.0.0",
-  "description": "Worldwide OpenStreetMap city renderer with a raytraced sky visibility lightmap, built on a lightweight WebGPU framework",
+  "description": "Worldwide OpenStreetMap city renderer with a raytraced virtual lightmap, built on a lightweight WebGPU framework",
   "private": true,
   "type": "module",
   "scripts": {

@@ -1,4 +1,5 @@
 import Renderer from 'webGPU-framework/renderer/render/Renderer';
+import { parseNiceView, type NiceView } from '../map/niceViews';
 
 /** A flight of the video: the plane of the airplane mode on a scripted course, see video/shots.mjs. */
 export type VideoShot = {
@@ -30,6 +31,10 @@ export type VideoHost = {
   load: (lat: number, lng: number) => Promise<void>;
   // the plane at world units east / north of the map center, height and speed in m, yaw and pitch in radians
   place: (east: number, north: number, height: number, yaw: number, speed: number, pitch: number) => void;
+  // the orbit camera of a view of the URL (see NiceView) around the map center, the plane landed if it flies
+  view: (view: NiceView) => void;
+  // the airplane button: flies off from the orbit view, as the plane of the app does (its speed, pitch and heights)
+  fly: () => void;
   metersToNorm: () => number;
   // no tiles on their way and the lightmap of the view converged
   settled: () => boolean;
@@ -109,6 +114,42 @@ export default class MapWorldVideo {
 
     // standing still at the start of the lead in: the tiles load (the first are only asked for after a frame) and the
     // lightmap converges
+    const frames = await this.settle(maxFrames);
+
+    this.host.place(-Math.sin(course) * back, -Math.cos(course) * back, shot.height, -course, speed, shot.pitch ?? -.45);
+    this.stickKeys = shot.stick ?? [];
+    this.shotFrame = -leadFrames;
+    for (let i = 0; i < leadFrames; i++) this.advance();
+    this.insideFrames = 0;
+    return frames;
+  }
+
+  /**
+   * A shot that starts at a view of the URL (lat=..&lng=..&dist=..&pitch=..&yaw=.., see NICE_VIEWS): the map loads
+   * and settles at its orbit camera, then the plane takes off from there as with the airplane button, straight ahead.
+   * The first cut s are flown but not recorded: the ease of the orbit pitch and height into the flight and the
+   * acceleration. The next frame() is the first of the shot. Returns the frames it waited, -1 when it didn't settle.
+   */
+  public async loadView(shot: { view: string; params?: Record<string, number | boolean> }, cut: number = 1.5,
+    maxFrames: number = 3600): Promise<number> {
+    if (shot.params) this.setParams(shot.params);
+    const view = parseNiceView(shot.view);
+    await this.host.load(view.lat, view.lng);
+    this.host.view(view);
+    this.stickKeys = [];
+    this.stick = { x: 0, y: 0 };
+    const frames = await this.settle(maxFrames);
+
+    this.host.fly();
+    const cutFrames = Math.round(cut * this.fps);
+    this.shotFrame = -cutFrames;
+    for (let i = 0; i < cutFrames; i++) this.advance();
+    this.insideFrames = 0;
+    return frames;
+  }
+
+  /** Steps until the tiles are loaded and the lightmap converged (30 frames in a row), returns the frames, -1 if never. */
+  private async settle(maxFrames: number): Promise<number> {
     let frames = 0, settledFrames = 0;
     while (settledFrames < 30 && frames < maxFrames) {
       this.host.step();
@@ -117,14 +158,7 @@ export default class MapWorldVideo {
       // the tiles arrive in tasks of their own, the GPU keeps up
       await this.renderer.device.queue.onSubmittedWorkDone();
     }
-    const settled = settledFrames >= 30;
-
-    this.host.place(-Math.sin(course) * back, -Math.cos(course) * back, shot.height, -course, speed, shot.pitch ?? -.45);
-    this.stickKeys = shot.stick ?? [];
-    this.shotFrame = -leadFrames;
-    for (let i = 0; i < leadFrames; i++) this.advance();
-    this.insideFrames = 0;
-    return settled ? frames : -1;
+    return settledFrames >= 30 ? frames : -1;
   }
 
   /** The next frame of the shot as an image. */

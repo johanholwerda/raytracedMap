@@ -2,7 +2,7 @@ import { hypot2 } from 'webGPU-framework/renderer/utils/MathUtils';
 import ModelBVH from './ModelBVH';
 
 /*
-The lightmap charts and the ray tracing data of the buildings of a map tile, see SkyVisibilityLightmap.ts. Runs in the worker,
+The lightmap charts and the ray tracing data of the buildings of a map tile, see VirtualLightmap.ts. Runs in the worker,
 next to the geometry (see buildBuildings in worldGeometryCore.ts): no Renderer imports.
 
 Charts (the surfaces of cityLightmapSurface.wgsl):

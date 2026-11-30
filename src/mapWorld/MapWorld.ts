@@ -25,6 +25,9 @@ import {
 } from './MapWorldSettings';
 
 /** The quality the map starts with, see the quality param. */
+// the Random button: the least angle between the view direction and the direction to the sun, radians (60 degrees)
+const RANDOM_MIN_SUN_ANGLE = Math.PI / 3;
+
 function startQuality(): Quality {
   return isMobile() ? Quality.Medium : Quality.High;
 }
@@ -144,7 +147,7 @@ export default class MapWorld {
     // No MSAA: the TAA anti-aliases with the camera jitter.
     // On desktop the adapter's storage binding limit (the Renderer lowers the request to it), for lightmaps over 4096
     // (very high quality). Phones keep the default 128 MiB: their lightmap falls back to 4096, see getFittingSize of
-    // SkyVisibilityLightmap. CityScene stays at its 128 MiB whatever the limit
+    // VirtualLightmap. CityScene stays at its 128 MiB whatever the limit
     const requiredLimits: Record<string, GPUSize64> = isMobile() ? {} : { maxStorageBufferBindingSize: 2 ** 32 };
     await this.renderer.init(canvasParent, { sampleCount: 1, pixelRatio: -1, requiredLimits });
     if (!this.renderer.device) {
@@ -232,29 +235,47 @@ export default class MapWorld {
     for (let i = 0; i < 8 && timeOfDay === this.timeOfDay.value; i++) timeOfDay = randomTimeOfDay();
     this.timeOfDay.setValue(timeOfDay);
     await this.loadFromBounds(this.boundsAround(place.lat, place.lng));
+    // not into the sun: the camera turns its yaw away from it, at the new latitude
+    const { angleX, angleY } = this.sunAngles();
+    this.cameraRig.turnAwayFromSun(angleX, angleY, RANDOM_MIN_SUN_ANGLE);
   }
 
   /** The video mode: what MapWorldVideo needs of the map, the streaming and the plane. */
   private createVideo(): MapWorldVideo {
-    const defaults = { minHeight: 0, maxHeight: 0 };
     const projection = this.mapManager.projection;
+    // the plane of the app (the camera rig comes later than this), a place() shot changes them
+    let defaults: { minHeight: number; maxHeight: number; speed: number; cruisePitch: number } | undefined;
+    const airplane = () => {
+      const plane = this.cameraRig.airplane;
+      defaults ??= { minHeight: plane.minHeight, maxHeight: plane.maxHeight, speed: plane.speed, cruisePitch: plane.cruisePitch };
+      return plane;
+    };
     return new MapWorldVideo(this.renderer, {
       findParam: (path) => this.findParam(path),
       step: () => this.update(),
       load: (lat, lng) => this.loadFromBounds(this.boundsAround(lat, lng)),
       place: (east, north, height, yaw, speed, pitch) => {
-        const plane = this.cameraRig.airplane;
-        if (!plane.active) {
-          plane.enter(projection.metersToNorm);
-          defaults.minHeight = plane.minHeight;
-          defaults.maxHeight = plane.maxHeight;
-        }
+        const plane = airplane();
+        if (!plane.active) plane.enter(projection.metersToNorm);
         // a shot may fly lower or higher than the keys can
         plane.minHeight = Math.min(defaults.minHeight, height);
         plane.maxHeight = Math.max(defaults.maxHeight, height);
         plane.speed = speed;
         plane.cruisePitch = pitch;
         plane.place(east, -north, height * projection.metersToNorm, yaw);
+      },
+      view: (view) => {
+        const plane = airplane();
+        if (plane.active) plane.exit();
+        this.cameraRig.applyUrlCamera(view);
+        // exit() left its own zoom target, the orbit camera would ease to it
+        this.camera.zoomTargetDistance = this.camera.distance;
+        this.camera.rotationController.resetSpeed();
+      },
+      fly: () => {
+        const plane = airplane();
+        Object.assign(plane, defaults);
+        plane.enter(projection.metersToNorm);
       },
       metersToNorm: () => projection.metersToNorm,
       settled: () => this.mapManager.tileStreamer.isIdle() && !this.mapRenderer.skyLightmap.converging,
@@ -339,9 +360,14 @@ export default class MapWorld {
 
   /** The sun angles of the timeOfDay param at the latitude of the projection center, see timeOfDaySunAngles. */
   private applySunAngles(): void {
-    const settings = timeOfDaySettings[this.timeOfDay.value as TimeOfDay];
-    const { angleX, angleY } = timeOfDaySunAngles(settings, this.mapManager.projection.latMid);
+    const { angleX, angleY } = this.sunAngles();
     this.mapRenderer.sun.setSunAngles(angleX, angleY);
+  }
+
+  /** The sun angles (elevation, heading) of the timeOfDay param at the latitude of the projection center. */
+  private sunAngles(): { angleX: number; angleY: number } {
+    const settings = timeOfDaySettings[this.timeOfDay.value as TimeOfDay];
+    return timeOfDaySunAngles(settings, this.mapManager.projection.latMid);
   }
 
   /** The elevation param to the tiles (they load again) and the ground (meshes or the flat quad). */

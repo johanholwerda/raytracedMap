@@ -25,7 +25,7 @@ type Tile = {
 };
 
 /*
-The buildings and trees the rays of the sky visibility lightmap hit, see isOccluded in skyVisibilityTrace.wgsl. One storage
+The buildings and trees the rays of the virtual lightmap hit, see isOccluded in skyVisibilityTrace.wgsl. One storage
 buffer of vec4s:
 -from 0 the top level BVH over the tiles (TLAS_NODES_MAX nodes at most). Its leaves are the roots of the BVHs of the
  tiles: all are in world space, so the 2 levels are 1 tree and the traversal 1 loop. Made again when a tile comes or goes
@@ -35,7 +35,7 @@ buffer of vec4s:
  were of the top level BVH, to end up in the tile the ray starts in
 -then CHANGES_MAX changes: the boxes of the buildings of the tiles that came or went and the frame they did, 2 vec4s
  each: (min.xyz, frame), (max.xyz, reach). A texel that was last sampled before the frame has the lighting of before
- and is reset (see resetStaleTexel in updateSkyVisibilityLightmap.wgsl): its sky visibility within the reach around
+ and is reset (see resetStaleTexel in updateVirtualLightmap.wgsl): its sky visibility within the reach around
  the box, its sun visibility where a ray to the sun passes the box, as far as the shadows of the buildings go (see
  getChangeFrames there). When there are more, the 2 boxes whose union is the least larger than they are become their
  union, with the later frame and the longer reach: that resets more texels than needed, never less
@@ -55,7 +55,7 @@ export default class CityScene {
   private static readonly GRID_VEC4S = CityScene.GRID_HEADER_VEC4S + CityScene.GRID_CELLS_MAX * CityScene.GRID_CELLS_MAX * 2;
   //a child of a cell without a tile, CITY_NONE of skyVisibilityTrace.wgsl
   private static readonly NONE = 0xFFFFFFFF;
-  //the changes that updateSkyVisibilityLightmap.wgsl reads, from CITY_CHANGE_START of skyVisibilityTrace.wgsl
+  //the changes that updateVirtualLightmap.wgsl reads, from CITY_CHANGE_START of skyVisibilityTrace.wgsl
   private static readonly CHANGES_MAX = 16;
   //how much larger the boxes of the tiles count in the grid, in cells: more than the rounding of a ray's start
   private static readonly GRID_MARGIN = 1e-4;
