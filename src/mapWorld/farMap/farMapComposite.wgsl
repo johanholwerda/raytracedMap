@@ -163,10 +163,15 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
   let beta = asin(clamp(n.x, -1., 1.));
   let lat0 = uniforms.pivotLat;
   let lat1 = lat0 + alpha;
-  // sin(lat) = cos(beta) sin(lat1): for a small beta the difference to lat1 as its series
+  // sin(lat) = cos(beta) sin(lat1): for a small beta the difference to lat1 as its series, but not near or past a
+  // pole (lat1 over 90 degrees is the far side of it, the series would keep it there: a strip of pole color along the
+  // meridian opposite the pivot's). Else in full, with the cosine kept apart, which holds near the poles where an asin
+  // of the sine loses the digits
   var dLat = alpha - tan(lat1) * beta * beta * .5;
-  if (abs(beta) > .01) {
-    dLat = asin(clamp(cos(beta) * sin(lat1), -1., 1.)) - lat0;
+  if (abs(beta) > .01 || abs(lat1) > 1.4) {
+    let cb = cos(beta);
+    let cl = cos(lat1);
+    dLat = atan2(cb * sin(lat1), sqrt(cb * cb * cl * cl + sin(beta) * sin(beta))) - lat0;
   }
   let lat = lat0 + dLat;
   let dLng = atan2(n.x, n.y * cos(lat0) + n.z * sin(lat0));

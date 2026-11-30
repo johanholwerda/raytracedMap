@@ -130,23 +130,29 @@ export class GlobeFrame {
 
   /**
    * Turns the globe under the pivot so that the earth's unit vector `from` (under the cursor now) goes to `to` (what
-   * the drag grabbed): the pivot turns the other way.
+   * the drag grabbed): the pivot turns the other way. Returns how far the same turn turns the pivot's north against
+   * the north of where the pivot ends up (radians, toward east): a camera whose heading turns as much moves with the
+   * globe as one piece. Near a pole that is a lot for a small move, the north of the frame swings round there.
    */
-  public rotate(from: Vec3, to: Vec3): void {
+  public rotate(from: Vec3, to: Vec3): number {
     const ax = from[1] * to[2] - from[2] * to[1], ay = from[2] * to[0] - from[0] * to[2], az = from[0] * to[1] - from[1] * to[0];
     const s = Math.hypot(ax, ay, az);
-    if (s < 1e-15) return;
+    if (s < 1e-15) return 0;
     const c = from[0] * to[0] + from[1] * to[1] + from[2] * to[2];
     // the turn from `from` to `to`, applied to the pivot (Rodrigues): the camera moves toward what it grabbed
     const angle = Math.atan2(s, c);
     const k: Vec3 = [ax / s, ay / s, az / s];
-    const p = this.up;
     const cos = Math.cos(angle), sin = Math.sin(angle);
-    const kp = k[0] * p[0] + k[1] * p[1] + k[2] * p[2];
-    const cross: Vec3 = [k[1] * p[2] - k[2] * p[1], k[2] * p[0] - k[0] * p[2], k[0] * p[1] - k[1] * p[0]];
-    const r = [0, 1, 2].map((i) => p[i] * cos + cross[i] * sin + k[i] * kp * (1 - cos)) as Vec3;
-    const { lat, lng } = unitToLatLng(r);
+    const turn = (p: Vec3): Vec3 => {
+      const kp = k[0] * p[0] + k[1] * p[1] + k[2] * p[2];
+      const cross: Vec3 = [k[1] * p[2] - k[2] * p[1], k[2] * p[0] - k[0] * p[2], k[0] * p[1] - k[1] * p[0]];
+      return [0, 1, 2].map((i) => p[i] * cos + cross[i] * sin + k[i] * kp * (1 - cos)) as Vec3;
+    };
+    const north = turn(this.north);
+    const { lat, lng } = unitToLatLng(turn(this.up));
     this.set(lat, lng);
+    const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    return Math.atan2(dot(north, this.east), dot(north, this.north));
   }
 }
 

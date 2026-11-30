@@ -331,7 +331,7 @@ export default class MapCameraRig {
     }
     const hit = this.globeHit(anchor.screen);
     if (!hit) return;
-    this.globe.rotate(hit, anchor.unit);
+    this.turnGlobe(hit, anchor.unit);
     const world = this.projection.latLngToWorld(this.globe.lat, this.globe.lng);
     this.camera.pivot.setPositionValues(world.x, 0, world.z);
   }
@@ -480,9 +480,23 @@ export default class MapCameraRig {
       return;
     }
     if (!hit) return;
-    this.globe.rotate(hit, this.grabbed);
+    this.turnGlobe(hit, this.grabbed);
     const world = this.projection.latLngToWorld(this.globe.lat, this.globe.lng);
     this.camera.pivot.setPositionValues(world.x, 0, world.z);
+  }
+
+  /**
+   * Turns the globe (GlobeFrame.rotate) and the camera's heading with it: what is on the screen moves as one piece. The
+   * yaw is against the pivot's north, which near a pole swings round under a small move: kept as it was, the view
+   * would spin there, and a drag would chase what it grabbed.
+   */
+  private turnGlobe(from: Vec3, to: Vec3): void {
+    const north = this.globe.rotate(from, to);
+    if (north === 0) return;
+    const rotation = this.camera.rotationController;
+    // the heading (east of north) is -yaw
+    rotation.eulerXY = new Vector2(rotation.eulerXY.x, rotation.eulerXY.y - north);
+    this.constrainView();
   }
 
   /** Where the ray of the cursor (NDC) hits the globe, as a unit vector of the earth: null where it misses. */
