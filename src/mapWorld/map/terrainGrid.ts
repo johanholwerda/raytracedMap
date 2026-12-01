@@ -116,6 +116,59 @@ export function encodeTerrainNormal(nx: number, nz: number): number {
   return q(nx) * 2048 + q(nz);
 }
 
+/**
+ * A roof the ground has to stay under, see TerrainGrid.lowerUnderRoofs: its rings (x, north per point; ring r ends
+ * before point ringEnds[r], the outline first, then the holes in it) and the height (world units) the ground may have
+ * under it. raise: set by lowerUnderRoofs when the roof has to go up by this much instead (world units).
+ */
+export type GroundRoof = { coords: ArrayLike<number>; ringEnds: number[]; cap: number; raise?: number };
+
+/**
+ * Where the ground has to stay under a roof (TerrainGrid.lowerUnderRoofs): per limit a half cell of the grid (cell * 2 +
+ * half, see cellDiagonals), the height the ground may have there (world units) and the corners of the part of the roof's
+ * outline in the half cell (u, v in grid coordinates): a plane is under the roof there when it is at its corners.
+ */
+export class RoofLimits {
+  public count = 0;
+  public halfCells = new Int32Array(256);
+  public caps = new Float64Array(256);
+  // limit c has the points pointStarts[c] to pointStarts[c + 1]
+  public pointStarts = new Int32Array(257);
+  public points = new Float32Array(4096);
+  /** Whether lowerUnderRoofs lowered a grid point. */
+  public lowered = false;
+  /** How far over its height a plane is still under a roof (world units): the heights are rounded to floats. */
+  public slack = 0;
+
+  /** A limit: the first m points (s, t) of clip, along the legs of the half cell from its right angle (ai, aj). */
+  public push(halfCell: number, cap: number, clip: Float64Array, m: number, ai: number, aj: number, su: number, sv: number): void {
+    if (this.count === this.halfCells.length) {
+      const size = this.count * 2;
+      const halfCells = new Int32Array(size), caps = new Float64Array(size), pointStarts = new Int32Array(size + 1);
+      halfCells.set(this.halfCells); caps.set(this.caps); pointStarts.set(this.pointStarts);
+      this.halfCells = halfCells; this.caps = caps; this.pointStarts = pointStarts;
+    }
+    const start = this.pointStarts[this.count];
+    if ((start + m) * 2 > this.points.length) {
+      const points = new Float32Array(Math.max(this.points.length * 2, (start + m) * 2));
+      points.set(this.points);
+      this.points = points;
+    }
+    for (let p = 0; p < m; p++) {
+      this.points[(start + p) * 2] = ai + su * clip[p * 2];
+      this.points[(start + p) * 2 + 1] = aj + sv * clip[p * 2 + 1];
+    }
+    this.halfCells[this.count] = halfCell;
+    this.caps[this.count] = cap;
+    this.pointStarts[++this.count] = start + m;
+  }
+}
+
+// lowerUnderRoofs: the least weight at a point of a roof the grid points that can be lowered must have together (the
+// root of the sum of their squares). With less (the point is next to a grid point on the edge of the tile, which stays)
+// they would go down many times what the ground is over the roof there
+const ROOF_WEIGHT_MIN = 1 / 3;
+
 export default class TerrainGrid {
   public readonly cells: number;
   /** The heights of the grid points (world units): (cells + 1)^2, row j (from the south) after row, i from the west. */
@@ -200,34 +253,253 @@ export default class TerrainGrid {
    * the line of the edge between the vertices around it, which the neighbour has too. So both tiles have the same edge,
    * with T-junctions where one has a point the other hasn't (see buildMesh for their pixels). The mesh is within
    * tolerance + edgeTolerance of the heights (error).
+   *
+   * roofs: the limits of lowerUnderRoofs, on the grid it lowered. The full grid is under the roofs, a mesh within the
+   * tolerance of it need not be: where a leaf is over a roof, the half cell under the roof is forced into the mesh (the
+   * point at its right angle, which splits the triangle over it), and the mesh is made again, until no leaf is.
    */
-  public simplify(tolerance: number, edgeTolerance: number): void {
+  public simplify(tolerance: number, edgeTolerance: number, roofs: RoofLimits | null = null): void {
     const n = this.cells, side = n + 1, h = this.heights;
-    const errors = new Float32Array(side * side);
+    const base = new Float32Array(side * side);
     forEachNode(n, (ax, ay, bx, by, cx, cy, parent) => {
       const mx = (ax + bx) >> 1, my = (ay + by) >> 1, m = my * side + mx;
       // the finest triangles that split: their points are a, b, c and the middle
       let e = parent ? this.triangleError(ax, ay, bx, by, cx, cy) : Math.abs(h[m] - (h[ay * side + ax] + h[by * side + bx]) * .5);
-      if (parent) e = Math.max(e, errors[((ay + cy) >> 1) * side + ((ax + cx) >> 1)], errors[((by + cy) >> 1) * side + ((bx + cx) >> 1)]);
-      if (e > errors[m]) errors[m] = e;
+      if (parent) e = Math.max(e, base[((ay + cy) >> 1) * side + ((ax + cx) >> 1)], base[((by + cy) >> 1) * side + ((bx + cx) >> 1)]);
+      if (e > base[m]) base[m] = e;
     });
     // the vertices of the edges, and the points above them
     const locked = this.lockEdges(edgeTolerance);
-    for (let k = 0; k < side * side; k++) if (locked[k]) errors[k] = Infinity;
-    forEachNode(n, (ax, ay, bx, by, cx, cy, parent) => {
-      if (!parent) return;
-      const m = ((ay + by) >> 1) * side + ((ax + bx) >> 1);
-      const e = Math.max(errors[((ay + cy) >> 1) * side + ((ax + cx) >> 1)], errors[((by + cy) >> 1) * side + ((bx + cx) >> 1)]);
-      if (e > errors[m]) errors[m] = e;
-    });
-    const flags = new Uint8Array(side * side);
-    for (let k = 0; k < side * side; k++) flags[k] = errors[k] > tolerance ? VERTEX_IN : VERTEX_OUT;
-    flags[0] = flags[n] = flags[n * side] = flags[n * side + n] = VERTEX_IN;
-    for (let a = 1; a < n; a++) {
-      for (const k of [a, n * side + a, a * side, a * side + n]) if (flags[k] && !locked[k]) flags[k] = VERTEX_SNAPPED;
-    }
+    // the points the roofs force into the mesh
+    const forced = roofs && roofs.count > 0 ? new Uint8Array(side * side) : null;
     this.error = tolerance + edgeTolerance;
-    this.setFlags(flags);
+    for (;;) {
+      const errors = forced ? base.slice() : base;
+      for (let k = 0; k < side * side; k++) if (locked[k] || (forced && forced[k])) errors[k] = Infinity;
+      forEachNode(n, (ax, ay, bx, by, cx, cy, parent) => {
+        if (!parent) return;
+        const m = ((ay + by) >> 1) * side + ((ax + bx) >> 1);
+        const e = Math.max(errors[((ay + cy) >> 1) * side + ((ax + cx) >> 1)], errors[((by + cy) >> 1) * side + ((bx + cx) >> 1)]);
+        if (e > errors[m]) errors[m] = e;
+      });
+      const flags = new Uint8Array(side * side);
+      for (let k = 0; k < side * side; k++) flags[k] = errors[k] > tolerance ? VERTEX_IN : VERTEX_OUT;
+      flags[0] = flags[n] = flags[n * side] = flags[n * side + n] = VERTEX_IN;
+      for (let a = 1; a < n; a++) {
+        for (const k of [a, n * side + a, a * side, a * side + n]) if (flags[k] && !locked[k]) flags[k] = VERTEX_SNAPPED;
+      }
+      this.setFlags(flags);
+      if (!forced || !this.forceUnderRoofs(roofs!, forced)) break;
+    }
+  }
+
+  /**
+   * simplify: the right angles of the half cells of roofs whose leaf of the mesh is over the roof there into forced.
+   * Returns whether it added one. A half cell that is forced already stays over its roof: its own corners are (on the
+   * edge of the tile, see lowerUnderRoofs).
+   */
+  private forceUnderRoofs(roofs: RoofLimits, forced: Uint8Array): boolean {
+    if (!this.halfLeaf) this.leafTable();
+    const n = this.cells, side = n + 1, diagonals = cellDiagonals(n);
+    const halfLeaf = this.halfLeaf!, planes = this.leafPlanes!, points = roofs.points, starts = roofs.pointStarts;
+    let added = false;
+    for (let c = 0; c < roofs.count; c++) {
+      const halfCell = roofs.halfCells[c], l = halfLeaf[halfCell] * 3, cap = roofs.caps[c] + roofs.slack;
+      const p0 = planes[l], pu = planes[l + 1], pv = planes[l + 2];
+      let over = false;
+      for (let p = starts[c]; p < starts[c + 1] && !over; p++) over = p0 + pu * points[p * 2] + pv * points[p * 2 + 1] > cap;
+      if (!over) continue;
+      const cell = halfCell >> 1, half = halfCell & 1, d = diagonals[cell];
+      // its right angle, see the halves in lowerUnderRoofs: in the east of the cell for the south east and the north east
+      // half, in the north for the second half of both diagonals
+      const east = d === 0 ? half === 0 : half === 1;
+      const k = (((cell / n) | 0) + half) * side + cell % n + (east ? 1 : 0);
+      if (forced[k]) continue;
+      forced[k] = 1;
+      added = true;
+    }
+    return added;
+  }
+
+  /**
+   * Lowers the ground under roofs: called on the grid of the heights as they come (the buildings stand on it, see
+   * partGrounds of worldGeometryCore.ts), it lowers heightsM (the heights this grid was made of, m: world units /
+   * metersToNorm), for the grid the ground mesh is then made of (simplify with the limits this returns).
+   *
+   * The ground must be under roof.cap over each roof (its outline without its holes: a courtyard is no roof). On the full
+   * grid it is planar per half cell, so per half cell and roof: the roof is cut to the half cell, and where the plane is
+   * over the cap at a corner of the cut (it is highest at one of them), the 3 grid points of the half cell go down, each
+   * by its weight at that corner: the grid points next to the roof move, the ones far from it hardly. A grid point
+   * lowered for one roof is lower for all the others, so one pass over the roofs is enough.
+   * downMax (world units): the ground isn't lowered for a roof it is further over than this anywhere: a long building
+   * across a hill (it stands on the lowest ground under it), or a stadium whose stands are a hill in the heights while
+   * its height in the map is that of 1 floor over the pitch. Its ground is right and its place isn't, and the ground
+   * would get a pit with its outline. The roof goes up instead, by what the ground is over it (roof.raise, its limits
+   * are for the raised roof), so the ground under it stays as it is. Up to raiseMax (world units): further over it (a
+   * building under the ground, a viaduct across a valley) the roof is left under the ground, without limits. No grid
+   * point goes down further than downMax either, over all the roofs around it.
+   * The grid points on the edges of the tile stay: the neighbour tile has them too, and knows other roofs (its own, and
+   * of a building near the edge only the part in its buffer). The others of their half cells go down further instead
+   * (see ROOF_WEIGHT_MIN), but the ground can stay over a roof in the cells along the edges.
+   *
+   * reach (world units): the limits returned are those of the half cells whose ground is less than this under the roof,
+   * what a mesh can be over its heights (the error of simplify at the level it is made at). null: no roof is that close.
+   */
+  public lowerUnderRoofs(
+    heightsM: Float32Array, metersToNorm: number, roofs: GroundRoof[], reach: number, downMax: number, raiseMax: number,
+  ): RoofLimits | null {
+    const n = this.cells, side = n + 1, outer = n + 3, diagonals = cellDiagonals(n);
+    // the heights as they are lowered
+    const h = Float64Array.from(this.heights);
+    const changed = new Uint8Array(side * side);
+    const limits = new RoofLimits();
+    // the rings of a roof in grid coordinates, and their cuts: a cut by a line adds at most a point per edge, 3 cuts
+    let ring = new Float64Array(64), clipA = new Float64Array(32 * 32), clipB = new Float64Array(32 * 32);
+    let holeA = clipA, holeB = clipB;
+    // Limit c: its grid points into corner (the right angle, then the ones along u and v) and whether each can go down
+    // into free (not on an edge of the tile). lower false: returns the most the plane of its half cell is over its cap,
+    // on the heights as they came. True: lowers its grid points until it isn't, on the heights as they are now
+    const corner = new Int32Array(3), free = new Uint8Array(3), raw = this.heights;
+    const fit = (c: number, lower: boolean): number => {
+      const halfCell = limits.halfCells[c], cell = halfCell >> 1, half = halfCell & 1, d = diagonals[cell];
+      const su = d === 0 ? (half === 0 ? -1 : 1) : (half === 0 ? 1 : -1), sv = half === 0 ? 1 : -1;
+      const ai = cell % n + (su < 0 ? 1 : 0), aj = ((cell / n) | 0) + (sv < 0 ? 1 : 0);
+      const ka = corner[0] = aj * side + ai, kb = corner[1] = ka + su, kc = corner[2] = ka + sv * side;
+      const rowFree = aj > 0 && aj < n, columnFree = ai > 0 && ai < n;
+      free[0] = rowFree && columnFree ? 1 : 0;
+      free[1] = rowFree && ai + su > 0 && ai + su < n ? 1 : 0;
+      free[2] = columnFree && aj + sv > 0 && aj + sv < n ? 1 : 0;
+      const cap = limits.caps[c], points = limits.points;
+      let most = 0;
+      for (let p = limits.pointStarts[c]; p < limits.pointStarts[c + 1]; p++) {
+        const s = su * (points[p * 2] - ai), t = sv * (points[p * 2 + 1] - aj);
+        if (!lower) {
+          most = Math.max(most, raw[ka] + (raw[kb] - raw[ka]) * s + (raw[kc] - raw[ka]) * t - cap);
+          continue;
+        }
+        const over = h[ka] + (h[kb] - h[ka]) * s + (h[kc] - h[ka]) * t - cap;
+        if (over <= 0) continue;
+        // each grid point by its weight at the point: the least they can move together (the sum of the squares) to
+        // take the plane down by `over` there. A point of the roof next to a grid point moves that one, not all 3
+        const wa = (1 - s - t) * free[0], wb = s * free[1], wc = t * free[2], sum = wa * wa + wb * wb + wc * wc;
+        if (sum < ROOF_WEIGHT_MIN * ROOF_WEIGHT_MIN) continue;
+        const scale = over / sum;
+        for (let q = 0; q < 3; q++) {
+          const w = q === 0 ? wa : q === 1 ? wb : wc;
+          if (w <= 0) continue;
+          const k = corner[q];
+          // no further than downMax under what it was
+          h[k] = Math.max(h[k] - scale * w, raw[k] - downMax);
+          changed[k] = 1;
+        }
+      }
+      return most;
+    };
+    for (const roof of roofs) {
+      const total = roof.coords.length >> 1, ringEnds = roof.ringEnds, count = ringEnds[0], cap = roof.cap;
+      if (count < 3) continue;
+      if (ring.length < total * 2) {
+        ring = new Float64Array(total * 4);
+        clipA = new Float64Array(total * 64);
+        clipB = new Float64Array(total * 64);
+        holeA = new Float64Array(total * 64);
+        holeB = new Float64Array(total * 64);
+      } else if (ringEnds.length > 1 && holeA === clipA) {
+        holeA = new Float64Array(clipA.length);
+        holeB = new Float64Array(clipA.length);
+      }
+      // the cells of the box of its outline
+      let u0 = Infinity, v0 = Infinity, u1 = -Infinity, v1 = -Infinity;
+      for (let p = 0; p < total; p++) {
+        const u = ring[p * 2] = (roof.coords[p * 2] - this.x0) / this.dx, v = ring[p * 2 + 1] = (roof.coords[p * 2 + 1] - this.y0) / this.dy;
+        if (p >= count) continue;
+        if (u < u0) u0 = u; if (u > u1) u1 = u;
+        if (v < v0) v0 = v; if (v > v1) v1 = v;
+      }
+      if (u1 <= 0 || u0 >= n || v1 <= 0 || v0 >= n) continue;
+      const i0 = Math.max(Math.floor(u0), 0), i1 = Math.min(Math.floor(u1), n - 1);
+      const j0 = Math.max(Math.floor(v0), 0), j1 = Math.min(Math.floor(v1), n - 1);
+      // its limits, and the furthest the ground is over it: of the heights as they came, so a roof is left under the ground
+      // or not whatever the roofs before it lowered
+      const first = limits.count;
+      let roofOver = 0;
+      for (let j = j0; j <= j1; j++) {
+        for (let i = i0; i <= i1; i++) {
+          const k = j * side + i;
+          if (Math.max(raw[k], raw[k + 1], raw[k + side], raw[k + side + 1]) <= cap - reach) continue;
+          const d = diagonals[j * n + i];
+          for (let half = 0; half < 2; half++) {
+            // the half cell from its right angle (ai, aj): s along its leg in u, t along its leg in v, both 0 to 1 and
+            // s + t <= 1 in it. Diagonal 0: the south east half, then the north west one. 1: south west, north east
+            const su = d === 0 ? (half === 0 ? -1 : 1) : (half === 0 ? 1 : -1), sv = half === 0 ? 1 : -1;
+            const ai = i + (su < 0 ? 1 : 0), aj = j + (sv < 0 ? 1 : 0);
+            const ka = aj * side + ai;
+            if (Math.max(raw[ka], raw[ka + su], raw[ka + sv * side]) <= cap - reach) continue;
+            let m = clipHalfCell(ring, 0, count, ai, aj, su, sv, clipA, clipB);
+            if (m < 3) continue;
+            if (ringEnds.length > 1) {
+              // without the corners in a hole (those of the half cell), with the corners of the holes in the half cell
+              let kept = 0;
+              for (let p = 0; p < m; p++) {
+                const s = clipB[p * 2], t = clipB[p * 2 + 1], u = ai + su * s, v = aj + sv * t;
+                let inHole = false;
+                for (let r = 1; r < ringEnds.length && !inHole; r++) inHole = insideRing(ring, ringEnds[r - 1], ringEnds[r], u, v);
+                if (inHole) continue;
+                clipB[kept * 2] = s; clipB[kept * 2 + 1] = t;
+                kept++;
+              }
+              m = kept;
+              for (let r = 1; r < ringEnds.length; r++) {
+                const cut = clipHalfCell(ring, ringEnds[r - 1], ringEnds[r], ai, aj, su, sv, holeA, holeB);
+                for (let p = 0; p < cut; p++) {
+                  const s = holeB[p * 2], t = holeB[p * 2 + 1];
+                  // a corner of the half cell is in the hole, not on its edge
+                  if ((Math.abs(s) < 1e-9 || Math.abs(s - 1) < 1e-9 ? 1 : 0) + (Math.abs(t) < 1e-9 || Math.abs(t - 1) < 1e-9 ? 1 : 0) +
+                    (Math.abs(s + t - 1) < 1e-9 ? 1 : 0) >= 2) continue;
+                  clipB[m * 2] = s; clipB[m * 2 + 1] = t;
+                  m++;
+                }
+              }
+              if (m === 0) continue;
+            }
+            limits.push((j * n + i) * 2 + half, cap, clipB, m, ai, aj, su, sv);
+            roofOver = Math.max(roofOver, fit(limits.count - 1, false));
+          }
+        }
+      }
+      if (roofOver > downMax) {
+        if (roofOver > raiseMax) {
+          limits.count = first;
+          continue;
+        }
+        roof.raise = roofOver;
+        for (let c = first; c < limits.count; c++) limits.caps[c] += roofOver;
+        continue;
+      }
+      if (roofOver > 0) for (let c = first; c < limits.count; c++) fit(c, true);
+    }
+    if (limits.count === 0) return null;
+    for (let k = 0; k < side * side; k++) {
+      if (!changed[k] || h[k] >= this.heights[k]) continue;
+      heightsM[(((k / side) | 0) + 1) * outer + k % side + 1] = h[k] / metersToNorm;
+      limits.lowered = true;
+    }
+    return limits;
+  }
+
+  /**
+   * The normals of the grid points on the edges of the tile from raw, the grid of the heights before lowerUnderRoofs
+   * lowered them: the neighbour tiles make the normals of the edges from the heights as they come (their ring), and the
+   * 2 tiles of an edge have the same normals on it.
+   */
+  public edgeNormalsFrom(raw: TerrainGrid): void {
+    const n = this.cells, side = n + 1;
+    for (const [first, step] of [[0, 1], [n * side, 1], [0, side], [n, side]]) {
+      for (let a = 0; a <= n; a++) {
+        const o = (first + a * step) * 3;
+        this.normals[o] = raw.normals[o]; this.normals[o + 1] = raw.normals[o + 1]; this.normals[o + 2] = raw.normals[o + 2];
+      }
+    }
   }
 
   /** The mesh of flags (simplify's, from the worker to TerrainHeightField). */
@@ -854,6 +1126,51 @@ function forEachNode(n: number, f: (ax: number, ay: number, bx: number, by: numb
     }
     f(ax, ay, bx, by, cx, cy, i < lastLevel);
   }
+}
+
+/**
+ * Sutherland-Hodgman: the part of the polygon src (n points, x and y each) where a * x + b * y + c >= 0, into dst.
+ * Returns its points. An outline that isn't convex gives a polygon with edges along the line that double back: its
+ * corners are still those of the part (lowerUnderRoofs only reads the corners).
+ */
+function clipLine(src: Float64Array, n: number, dst: Float64Array, a: number, b: number, c: number): number {
+  let m = 0;
+  let px = src[(n - 1) * 2], py = src[(n - 1) * 2 + 1], pf = a * px + b * py + c;
+  for (let i = 0; i < n; i++) {
+    const x = src[i * 2], y = src[i * 2 + 1], f = a * x + b * y + c;
+    if ((pf >= 0) !== (f >= 0)) {
+      const w = pf / (pf - f);
+      dst[m * 2] = px + (x - px) * w;
+      dst[m * 2 + 1] = py + (y - py) * w;
+      m++;
+    }
+    if (f >= 0) {
+      dst[m * 2] = x;
+      dst[m * 2 + 1] = y;
+      m++;
+    }
+    px = x; py = y; pf = f;
+  }
+  return m;
+}
+
+/**
+ * The part of a ring (the points start to end of ring: u, v in grid coordinates) in a half cell, see
+ * TerrainGrid.lowerUnderRoofs: (ai, aj) its right angle, su and sv the directions of its legs. Into out as (s, t) along
+ * the legs, work is scratch. Returns its points, 0 when the ring isn't in the half cell.
+ */
+function clipHalfCell(
+  ring: Float64Array, start: number, end: number, ai: number, aj: number, su: number, sv: number, work: Float64Array, out: Float64Array,
+): number {
+  const count = end - start;
+  for (let p = 0; p < count; p++) {
+    work[p * 2] = su * (ring[(start + p) * 2] - ai);
+    work[p * 2 + 1] = sv * (ring[(start + p) * 2 + 1] - aj);
+  }
+  let m = clipLine(work, count, out, 1, 0, 0);
+  if (m >= 3) m = clipLine(out, m, work, 0, 1, 0);
+  if (m >= 3) m = clipLine(work, m, out, -1, -1, 1);
+  return m >= 3 ? m : 0;
 }
 
 /** Whether (x, y) is inside ring [s, e) of a flat xy array (even-odd). */

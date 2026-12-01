@@ -13,6 +13,7 @@ import { findWallBottoms } from '../city/hiddenWalls';
 import TerrainGrid, {
   GRID_VERTEX_FLOATS, GridMesh, insideRing, TERRAIN_EDGE_TOLERANCE_M, TERRAIN_LOD_MAX, TERRAIN_TOLERANCE_M,
 } from './terrainGrid';
+import type { GroundRoof, RoofLimits } from './terrainGrid';
 import { flattenSea } from './seaMask';
 
 /**
@@ -99,9 +100,11 @@ are dy * d / h apart along the view ray. A depth step of e (in distance) fights 
 -the gBuffer: depth32float reversed, e is about 2^-24 * d: dy about 1e-7, negligible
 -both: the rasterizer snaps the vertices to 1/256 pixel, each mesh on its own, which tilts the depth plane of a triangle
  by up to the snap. dy = d * (fov / pixel height) / 256: 3.6e-5 at the far plane at 1080 pixels high
-The forward pass bounds it: 7e-5, with a margin. With a reversed depth32float forward pass it could be about 5e-5
+The forward pass bounds it: 7e-5 at the far plane. But only the near tiles drape their layers: the far ones are baked
+ into GroundAtlas (draw order, no depth), so the gap is set for the near view, where d * h is far smaller. At 1e-4 the
+ layers floated visibly (the top one about 1 m over the ground); 2e-5 is about 1.8 cm, the top layer about 20 cm up.
  */
-export const LAYER_GAP = 1e-4;
+export const LAYER_GAP = 2e-5;
 
 const LAYER_Y: Record<string, number> = Object.fromEntries(WORLD_LAYERS.map((l, i) => [l.key, (i + 1) * LAYER_GAP]));
 
@@ -300,15 +303,33 @@ export function buildWorldTile(
   proj.setBounds(bounds);
   const metersToNorm = proj.metersToNorm;
   if (heights) flattenSea(vt.layers.water, tile, heights, seaLevel);
-  // the ground at the level of the tile, and at level 0 for the buildings and the trees
-  const level = Math.min(Math.max(terrainLevel, 0), TERRAIN_LOD_MAX);
-  const terrain = heights && wantTerrain ? createTerrainGrid(tile, proj, heights, level) : null;
-  const fine = heights && wantBuildings ? (level === 0 && terrain ? terrain : createTerrainGrid(tile, proj, heights, 0)) : null;
 
   // The features are read flat (see tileGeometry.ts), projected from tile units to map (x, north) coords
   const features = scratch.features;
   features.projector = new TileProjector(tile, proj);
   const rings = features.rings;
+
+  const level = Math.min(Math.max(terrainLevel, 0), TERRAIN_LOD_MAX);
+  // The buildings are placed on the ground as it comes, then the ground is lowered where it is over their roofs (see
+  // lowerGround), and the layers are draped on that. For the ground of the tile and for its buildings alike: they are
+  // built by jobs of their own, which both get the heights as they come and have to make the same of them
+  let placed: PlacedBuildings | null = null;
+  let roofs: RoofLimits | null = null;
+  let raw: TerrainGrid | null = null;
+  if (heights && (wantTerrain || wantBuildings)) {
+    raw = createFullTerrainGrid(tile, proj, heights);
+    // of the mesh of level 0, which the buildings stand on (TerrainGrid.minHeight)
+    raw.error = groundError(0, metersToNorm);
+    placed = placeBuildings(vt, tile, features, raw);
+    const reach = Math.max(wantTerrain ? groundError(level, metersToNorm) : 0, wantBuildings ? raw.error : 0);
+    roofs = lowerGround(raw, heights, placed, metersToNorm, reach);
+    // only read for the normals of the edges, which the lowered ground next to them changes
+    if (!placed.lowered) raw = null;
+  }
+  // the ground at the level of the tile, and at level 0 for the buildings and the trees
+  const terrain = heights && wantTerrain ? createTerrainGrid(tile, proj, heights, level, undefined, roofs, raw) : null;
+  const fine = heights && wantBuildings
+    ? (level === 0 && terrain ? terrain : createTerrainGrid(tile, proj, heights, 0, undefined, roofs, raw)) : null;
 
   const result: WorldTileResult = {};
   // the grid the layers are draped on: none with flatLayers
@@ -413,7 +434,7 @@ export function buildWorldTile(
   }
 
   if (wantBuildings) {
-    result.buildings = buildBuildings(vt, tile, proj, features, wantTrees, fine);
+    result.buildings = buildBuildings(vt, tile, proj, features, wantTrees, fine, placed);
   }
 
   return result;
@@ -559,12 +580,86 @@ let tileScratch: TileScratch | null = null;
 /**
  * The ground grid of the tile, from its heights in m with their ring (ElevationService.getTileGrid), its mesh simplified
  * at level (TERRAIN_TOLERANCE_M, see TerrainGrid.simplify), or of flags (TerrainGrid.flags, see TerrainHeightField).
+ * roofs: the limits of lowerGround, when heightsM are the heights it lowered, and raw the grid of the heights before
+ * (null: none were lowered), for the normals of the edges (TerrainGrid.edgeNormalsFrom).
  */
-export function createTerrainGrid(tile: TileCoord, proj: MapProjection, heightsM: Float32Array, level: number, flags?: Uint8Array): TerrainGrid {
+export function createTerrainGrid(
+  tile: TileCoord, proj: MapProjection, heightsM: Float32Array, level: number, flags?: Uint8Array,
+  roofs: RoofLimits | null = null, raw: TerrainGrid | null = null,
+): TerrainGrid {
   const grid = createFullTerrainGrid(tile, proj, heightsM);
+  if (raw) grid.edgeNormalsFrom(raw);
   if (flags) grid.setFlags(flags);
-  else grid.simplify(TERRAIN_TOLERANCE_M[level] * proj.metersToNorm, TERRAIN_EDGE_TOLERANCE_M * proj.metersToNorm);
+  else grid.simplify(TERRAIN_TOLERANCE_M[level] * proj.metersToNorm, TERRAIN_EDGE_TOLERANCE_M * proj.metersToNorm, roofs);
   return grid;
+}
+
+/** How far the ground mesh of a level of detail can be off its heights (world units), see TerrainGrid.simplify. */
+function groundError(level: number, metersToNorm: number): number {
+  return (TERRAIN_TOLERANCE_M[level] + TERRAIN_EDGE_TOLERANCE_M) * metersToNorm;
+}
+
+/**
+ * The heights of a building (its top, and the base of a part over the ground) are over the lowest ground under it,
+ * and only its walls go the error of the ground mesh further down: the ground of partGrounds (TerrainGrid.minHeight),
+ * as the mesh can be that far under its heights and no wall may stop over it. False: the whole building stands that
+ * far down, as it did before, 2 m under the lowest ground, its roof 0 to 4 m less over the mesh than its height. A
+ * building of 1 floor then has its roof about where the roads lie (the layers are up to GROUND_TOP_Y over the ground),
+ * and of the roofs the ground was over (New York, London, Paris, Amsterdam: 1 to 3 in 100 of all) 2 in 3 were for that.
+ */
+const ROOFS_OVER_LOWEST_GROUND = true;
+
+/** How far the heights of the buildings are over their ground of partGrounds (world units), see ROOFS_OVER_LOWEST_GROUND. */
+function roofLift(terrain: TerrainGrid | null): number {
+  return ROOFS_OVER_LOWEST_GROUND && terrain ? terrain.error : 0;
+}
+
+// lowerGround: the ground and its layers stay this far (m) under a roof
+const ROOF_CLEARANCE_M = .1;
+// lowerGround: a roof that would take the ground more than this (m) under the lowest ground of its footprint is left as
+// it is, under the ground: a part about as low as the layers lie over the ground (a wall, a shed) would dig a pit
+const ROOF_DIG_MAX_M = .5;
+// lowerGround: the ground isn't lowered for a roof it is further over than this (m): the roof goes up instead, see
+// TerrainGrid.lowerUnderRoofs
+const ROOF_LOWER_MAX_M = 4;
+// lowerGround: and a roof that would have to go up further than this (m) stays under the ground
+const ROOF_RAISE_MAX_M = 30;
+// lowerGround: see RoofLimits.slack (m)
+const ROOF_SLACK_M = .01;
+
+/**
+ * The ground under the roofs: lowers heights (m, in place) where the ground or a layer on it would be over the roof of
+ * a building (TerrainGrid.lowerUnderRoofs), which a low building with a large footprint on a slope had: it stands on the
+ * lowest ground under it, so the ground under the rest of it can be higher than its roof, and came through it. placed:
+ * the buildings on raw, the grid of heights before this. placed.lowered is set when a height changed. Where the ground
+ * is more than ROOF_LOWER_MAX_M over a roof it stays and the roof goes up, into placed.raises.
+ * Returns the limits for the meshes made of heights after (createTerrainGrid), null when the ground is under every roof
+ * by more than reach (world units, see lowerUnderRoofs).
+ */
+function lowerGround(
+  raw: TerrainGrid, heights: Float32Array, placed: PlacedBuildings, metersToNorm: number, reach: number,
+): RoofLimits | null {
+  // the top layer is this far over the ground
+  const margin = GROUND_TOP_Y + ROOF_CLEARANCE_M * metersToNorm;
+  const roofs: GroundRoof[] = [];
+  // the part of each roof
+  const roofParts: number[] = [];
+  placed.parts.forEach((part, i) => {
+    const ground = placed.grounds[i];
+    const cap = ground + roofLift(raw) + part.top * metersToNorm - margin;
+    // the lowest ground under the part is its ground + the error of the mesh, see TerrainGrid.minHeight
+    if (cap < ground + raw.error - ROOF_DIG_MAX_M * metersToNorm) return;
+    roofs.push({ coords: part.coords, ringEnds: part.ringEnds, cap });
+    roofParts.push(i);
+  });
+  if (roofs.length === 0) return null;
+  const limits = raw.lowerUnderRoofs(heights, metersToNorm, roofs, reach, ROOF_LOWER_MAX_M * metersToNorm, ROOF_RAISE_MAX_M * metersToNorm);
+  if (limits) {
+    limits.slack = ROOF_SLACK_M * metersToNorm;
+    placed.lowered = limits.lowered;
+    roofs.forEach((roof, r) => { if (roof.raise) placed.raises[roofParts[r]] = roof.raise; });
+  }
+  return limits;
 }
 
 /**
@@ -714,6 +809,100 @@ class RibbonScratch {
 // Walls of 2 parts this close (in m) touch: the one facing the other is hidden, see findWallBottoms
 const WALL_TOUCH_M = .05;
 
+/**
+ * The parts of the buildings of a tile on the ground: grounds[i] is the ground under parts[i] (world units, see
+ * partGrounds), its base and top are over it. lowered: the ground was lowered under their roofs since (see
+ * lowerGround), so the walls go down to the ground as it is now. raises[i]: how far the roof of parts[i] is over its top
+ * (world units), 0 but where lowerGround raised it over the ground.
+ */
+type PlacedBuildings = { parts: BuildingPart[]; grounds: Float64Array; raises: Float64Array; lowered: boolean };
+
+/**
+ * The parts of the building layer of the tile and the ground under each. terrain: the grid of the heights as they come
+ * (its mesh isn't read, only its heights and its error), null on the flat ground.
+ */
+function placeBuildings(vt: VectorTile, tile: TileCoord, features: TileFeatures, terrain: TerrainGrid | null): PlacedBuildings {
+  const layer = vt.layers['building'];
+  const parts: BuildingPart[] = [];
+  if (!layer) return { parts, grounds: new Float64Array(0), raises: new Float64Array(0), lowered: false };
+  const extent = layer.extent || 4096;
+  for (let i = 0; i < layer.length; i++) {
+    const f = layer.feature(i);
+    if (f.type !== 3) continue;
+    const p = f.properties as Props;
+    // Outlines whose volume is described by building:part features.
+    if (p.hide_3d === true || p.hide_3d === 'true') continue;
+
+    const { base, top } = buildingHeights(p, tile, i);
+
+    const rings = features.rings;
+    readRings(f, rings);
+    classifyPolygons(rings);
+    for (let poly = 0; poly < rings.polyCount; poly++) {
+      if (!features.polygonToMap(poly, extent)) continue;
+      const flat = features.polygon;
+      // the points in the scratch of the polygon, its first `length` numbers (no view of them: an object each)
+      const view = flat.coords.data, length = flat.coords.length, ringStarts = flat.ringStarts;
+
+      // Normalise winding: outer ring CCW, holes CW (in x/north space), so
+      // the wall quads below face outward (into courtyards for holes).
+      let area = 0;
+      for (let r = 0; r < ringStarts.length; r++) {
+        const s = ringStarts[r], e = r + 1 < ringStarts.length ? ringStarts[r + 1] : length / 2;
+        const a = signedArea(view, s, e);
+        if (r === 0 ? a < 0 : a > 0) reverseRing(view, s, e);
+        area += Math.abs(a) * (r === 0 ? 1 : -1);
+      }
+      if (Math.abs(area) <= 0) continue;
+      // out of the scratch of the polygon, at its size
+      const ringEnds = ringStarts.slice(1);
+      ringEnds.push(length / 2);
+      const coords = view.slice(0, length);
+      // the outer ring past the edge of the tile as far as the data has it (its buffer), and where the edge cuts it the
+      // strips along the edge the ground is found under, so its pieces stand on the same ground in both tiles: see
+      // edgeStrips and partGrounds
+      let groundRing = coords.subarray(0, ringEnds[0] * 2);
+      let groundStrips: Float64Array[] | null = null;
+      if (terrain) {
+        const r = rings.polyRings[rings.polyStarts[poly]], from = rings.ringStart(r) * 2, n = rings.ringLength(r);
+        const pts = rings.points;
+        let crosses = false;
+        for (let k = from; k < from + n * 2 && !crosses; k++) crosses = pts[k] < 0 || pts[k] > extent;
+        if (crosses) {
+          groundRing = new Float64Array(n * 2);
+          features.projector.project(pts, from, n, extent, groundRing, 0);
+          groundStrips = edgeStrips(pts, from, n, extent, Math.min(extent * TILE_BUFFER, extent / terrain.cells))
+            .map((s) => {
+              const out = new Float64Array(s.length);
+              features.projector.project(s, 0, s.length / 2, extent, out, 0);
+              return out;
+            });
+        }
+      }
+      parts.push({
+        coords, holes: flat.holes.slice(), ringStarts: ringStarts.slice(), ringEnds, area, base, top, groundRing, groundStrips,
+      });
+    }
+  }
+
+  // One tile unit in map units: the tolerance of mergeCoincidentParts
+  const unit = new Float64Array([0, 0, 1, 1]);
+  features.projector.project(unit, 0, 2, extent, unit, 0);
+  const tolerance = Math.max(Math.abs(unit[2] - unit[0]), Math.abs(unit[3] - unit[1]));
+
+  const merged = mergeCoincidentParts(parts, tolerance);
+  // the ground under each part (world units): base and top are over it
+  return {
+    parts: merged, grounds: terrain ? partGrounds(merged, terrain) : new Float64Array(merged.length), raises: new Float64Array(merged.length),
+    lowered: false,
+  };
+}
+
+/**
+ * The buildings of the tile (and its trees). terrain: the ground they stand on, null: flat at 0. placed: the parts of
+ * the buildings on the ground (placeBuildings), when the ground was lowered under their roofs since (lowerGround):
+ * terrain is then the lowered ground, at level 0. Without it they are placed on terrain here.
+ */
 export function buildBuildings(
   vt: VectorTile,
   tile: TileCoord,
@@ -721,6 +910,7 @@ export function buildBuildings(
   features: TileFeatures,
   wantTrees = false,
   terrain: TerrainGrid | null = null,
+  placed: PlacedBuildings | null = null,
 ): WorldBuildingResult {
   // The vertices: position and id, and the lightmap chart, see BuildingVertices
   const scratch = tileScratch ??= new TileScratch();
@@ -735,84 +925,22 @@ export function buildBuildings(
   type Footprint = BuildingPolygon & { holes: number[]; id: number; roof: boolean };
   const footprints: Footprint[] = [];
 
-  const layer = vt.layers['building'];
-  if (layer) {
-    const extent = layer.extent || 4096;
-    const parts: BuildingPart[] = [];
-    for (let i = 0; i < layer.length; i++) {
-      const f = layer.feature(i);
-      if (f.type !== 3) continue;
-      const p = f.properties as Props;
-      // Outlines whose volume is described by building:part features.
-      if (p.hide_3d === true || p.hide_3d === 'true') continue;
-
-      const { base, top } = buildingHeights(p, tile, i);
-
-      const rings = features.rings;
-      readRings(f, rings);
-      classifyPolygons(rings);
-      for (let poly = 0; poly < rings.polyCount; poly++) {
-        if (!features.polygonToMap(poly, extent)) continue;
-        const flat = features.polygon;
-        // the points in the scratch of the polygon, its first `length` numbers (no view of them: an object each)
-        const view = flat.coords.data, length = flat.coords.length, ringStarts = flat.ringStarts;
-
-        // Normalise winding: outer ring CCW, holes CW (in x/north space), so
-        // the wall quads below face outward (into courtyards for holes).
-        let area = 0;
-        for (let r = 0; r < ringStarts.length; r++) {
-          const s = ringStarts[r], e = r + 1 < ringStarts.length ? ringStarts[r + 1] : length / 2;
-          const a = signedArea(view, s, e);
-          if (r === 0 ? a < 0 : a > 0) reverseRing(view, s, e);
-          area += Math.abs(a) * (r === 0 ? 1 : -1);
-        }
-        if (Math.abs(area) <= 0) continue;
-        // out of the scratch of the polygon, at its size
-        const ringEnds = ringStarts.slice(1);
-        ringEnds.push(length / 2);
-        const coords = view.slice(0, length);
-        // the outer ring past the edge of the tile as far as the data has it (its buffer), and where the edge cuts it the
-        // strips along the edge the ground is found under, so its pieces stand on the same ground in both tiles: see
-        // edgeStrips and partGrounds
-        let groundRing = coords.subarray(0, ringEnds[0] * 2);
-        let groundStrips: Float64Array[] | null = null;
-        if (terrain) {
-          const r = rings.polyRings[rings.polyStarts[poly]], from = rings.ringStart(r) * 2, n = rings.ringLength(r);
-          const pts = rings.points;
-          let crosses = false;
-          for (let k = from; k < from + n * 2 && !crosses; k++) crosses = pts[k] < 0 || pts[k] > extent;
-          if (crosses) {
-            groundRing = new Float64Array(n * 2);
-            features.projector.project(pts, from, n, extent, groundRing, 0);
-            groundStrips = edgeStrips(pts, from, n, extent, Math.min(extent * TILE_BUFFER, extent / terrain.cells))
-              .map((s) => {
-                const out = new Float64Array(s.length);
-                features.projector.project(s, 0, s.length / 2, extent, out, 0);
-                return out;
-              });
-          }
-        }
-        parts.push({
-          coords, holes: flat.holes.slice(), ringStarts: ringStarts.slice(), ringEnds, area, base, top, groundRing, groundStrips,
-        });
-      }
-    }
-
-    // One tile unit in map units: the tolerance of mergeCoincidentParts
-    const unit = new Float64Array([0, 0, 1, 1]);
-    features.projector.project(unit, 0, 2, extent, unit, 0);
-    const tolerance = Math.max(Math.abs(unit[2] - unit[0]), Math.abs(unit[3] - unit[1]));
-
-    const merged = mergeCoincidentParts(parts, tolerance);
-    // the ground under each part (world units): base and top are over it
-    const grounds = terrain ? partGrounds(merged, terrain) : new Float64Array(merged.length);
+  {
+    const { parts: merged, grounds, raises, lowered } = placed ?? placeBuildings(vt, tile, features, terrain);
     merged.forEach((part, pi) => {
       const { coords, holes, ringStarts, ringEnds, area, base, top } = part;
       const ground = grounds[pi];
+      // The roof stays where the part was placed, the ground under it was lowered for. A wall from the ground goes down
+      // to the ground as it is now, which the roof of another part can have lowered under this one. Not of a part the
+      // edge of the tile cuts: the other tile has other heights past the edge (see TerrainGrid.lowerUnderRoofs)
+      const foot = lowered && terrain && base <= 0 && !part.groundStrips?.length
+        ? Math.min(ground, terrain.minHeight(part.groundRing, 0, part.groundRing.length / 2)) : ground;
       const id = buildings.length <= MAX_FEATURE_ID ? buildings.length : NO_FEATURE_ID;
+      // base and top are over the lowest ground under the part, see roofLift
+      const lowest = ground + roofLift(terrain);
       footprints.push({
-        coords, holes, ringStarts, ringEnds, base: ground + base * metersToNorm, top: ground + top * metersToNorm,
-        roofChart: getRoofChart(ground / metersToNorm + top), id, roof: true,
+        coords, holes, ringStarts, ringEnds, base: base <= 0 ? foot : lowest + base * metersToNorm,
+        top: lowest + top * metersToNorm + raises[pi], roofChart: getRoofChart((lowest + raises[pi]) / metersToNorm + top), id, roof: true,
       });
 
       if (id !== NO_FEATURE_ID) {
