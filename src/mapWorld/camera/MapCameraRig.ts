@@ -227,7 +227,9 @@ export default class MapCameraRig {
       origin: this.far || inMap ? null : { lat: this.globe.lat, lng: this.globe.lng },
       // the part of the time going up: as much as its part of the way up and down (in log of the distance)
       top: doublings > 1e-9 ? Math.log2(peak / d0) / doublings : 0,
+      wayTable: null,
     };
+    if (!inMap && !sight) this.flight.wayTable = wayTable(this.flight);
     if (inMap) onTop?.();
     this.zoomAnchor = null;
   }
@@ -254,19 +256,17 @@ export default class MapCameraRig {
       f.onTop();
       f.onTop = undefined;
     }
-    const ease = (x: number) => x * x * (3 - 2 * x);
-    // up for the part top of the time, then down; the way from halfway up (in log of the distance) to halfway down: a
-    // flight that starts at its top moves at once
-    const lnD = s < f.top
-      ? Math.log(f.d0) + (Math.log(f.peak) - Math.log(f.d0)) * ease(s / f.top)
-      : Math.log(f.peak) + (Math.log(f.d1) - Math.log(f.peak)) * ease(f.top < 1 ? (s - f.top) / (1 - f.top) : 1);
-    const wayStart = f.top / 2, wayEnd = f.top + (1 - f.top) / 2;
-    this.camera.distance = Math.exp(lnD);
+    const ease = smooth;
+    // up for the part top of the time, then down; the way from halfway up (in log of the distance) to halfway down (by
+    // the distance, see wayTable): a flight that starts at its top moves at once
+    const { wayStart, wayEnd } = flightWay(f);
+    this.camera.distance = Math.exp(flightLogDistance(f, s));
     // the place in sight: on its way to the center of the screen from the start, done halfway down
     const sight = this.far ? f.sight : null;
     const u = f.inMap ? ease(s)
       : sight ? ease(Math.min(s / wayEnd, 1))
-        : ease(Math.min(Math.max((s - wayStart) / Math.max(wayEnd - wayStart, 1e-9), 0), 1));
+        : ease(f.wayTable ? wayPart(f.wayTable, (s - wayStart) / Math.max(wayEnd - wayStart, 1e-9))
+          : Math.min(Math.max((s - wayStart) / Math.max(wayEnd - wayStart, 1e-9), 0), 1));
     if (f.inMap) {
       this.camera.pivot.setPositionValues(f.fromWorld[0] + (f.toWorld[0] - f.fromWorld[0]) * u, this.camera.pivot.position.y,
         f.fromWorld[1] + (f.toWorld[1] - f.fromWorld[1]) * u);
@@ -726,6 +726,9 @@ type Flight = {
   d0: number; peak: number; d1: number; yaw0: number; yaw1: number; pitch0: number; pitch1: number; seconds: number; t: number;
   // the part of the time going up (to peak)
   top: number;
+  // over the globe (not to a place in sight): how far along the way is at the steps of the time from halfway up to
+  // halfway down, see wayTable
+  wayTable: Float64Array | null;
   // the pitch of the globe view at the start (its tilt, eased down on the way); from the 3D map NaN until the camera is
   // past the band, then the tilt it got there
   farPitch0: number;
@@ -746,6 +749,58 @@ type Flight = {
  * NDC) from the center, length from it, the part horizonPart of the way to the horizon (Infinity: none on the line).
  */
 type Sight = { unit: Vec3; x: number; y: number; length: number; horizonPart: number };
+
+const smooth = (x: number) => x * x * (3 - 2 * x);
+
+/**
+ * The log of the camera distance of a flight at its time s (0 to 1): up for the part top of the time, then down, eased
+ * in log of the distance.
+ */
+function flightLogDistance(f: Flight, s: number): number {
+  return s < f.top
+    ? Math.log(f.d0) + (Math.log(f.peak) - Math.log(f.d0)) * smooth(s / f.top)
+    : Math.log(f.peak) + (Math.log(f.d1) - Math.log(f.peak)) * smooth(f.top < 1 ? (s - f.top) / (1 - f.top) : 1);
+}
+
+/** The time of a flight the way over the globe is flown in: from halfway up (in log of the distance) to halfway down. */
+function flightWay(f: Flight): { wayStart: number; wayEnd: number } {
+  return { wayStart: f.top / 2, wayEnd: f.top + (1 - f.top) / 2 };
+}
+
+// the steps of wayTable
+const WAY_STEPS = 256;
+
+/**
+ * How far along the way over the globe a flight is (before the easing), at WAY_STEPS + 1 steps of its time from
+ * halfway up to halfway down: as the integral of the camera distance over the time. The way on the screen is the way
+ * on the ground over the distance: with a part of the way per time the turn of the globe peaked just before the end,
+ * low over the ground, and stopped within a fifth of a second while the camera went on down, the view swung from the
+ * place it went to to straight down (Rome to Paris). By the distance, the way is flown high up, and its speed on the
+ * screen eases in and out with the easing.
+ */
+function wayTable(f: Flight): Float64Array {
+  const { wayStart, wayEnd } = flightWay(f);
+  const table = new Float64Array(WAY_STEPS + 1);
+  const step = (wayEnd - wayStart) / WAY_STEPS;
+  let sum = 0;
+  let last = Math.exp(flightLogDistance(f, wayStart));
+  for (let i = 1; i <= WAY_STEPS; i++) {
+    const d = Math.exp(flightLogDistance(f, wayStart + i * step));
+    sum += (last + d) * .5;
+    table[i] = sum;
+    last = d;
+  }
+  for (let i = 1; i <= WAY_STEPS; i++) table[i] /= sum > 0 ? sum : 1;
+  if (!(sum > 0)) for (let i = 0; i <= WAY_STEPS; i++) table[i] = i / WAY_STEPS;
+  return table;
+}
+
+/** The part of the way (0 to 1) at x (0 to 1: the time from halfway up to halfway down), from the table. */
+function wayPart(table: Float64Array, x: number): number {
+  const p = Math.min(Math.max(x, 0), 1) * WAY_STEPS;
+  const i = Math.min(Math.floor(p), WAY_STEPS - 1);
+  return table[i] + (table[i + 1] - table[i]) * (p - i);
+}
 
 /** Where the camera distance d is from the band's start (0, and below) to `end` (1, and above), in log. */
 function turnPart(d: number, end: number): number {
