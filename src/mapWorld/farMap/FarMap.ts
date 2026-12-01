@@ -1,0 +1,910 @@
+import type Renderer from 'webGPU-framework/renderer/render/Renderer';
+import RenderTexture from 'webGPU-framework/renderer/texture/RenderTexture';
+import Texture2D from 'webGPU-framework/renderer/texture/Texture2D';
+import VertexFragmentShader from 'webGPU-framework/renderer/material/VertexFragmentShader';
+import ComputeShader from 'webGPU-framework/renderer/material/ComputeShader';
+import Mesh from 'webGPU-framework/renderer/mesh/Mesh';
+import Color from 'webGPU-framework/renderer/math/Color';
+import Vector2 from 'webGPU-framework/renderer/math/Vector2';
+import Vector3 from 'webGPU-framework/renderer/math/Vector3';
+import Vector4 from 'webGPU-framework/renderer/math/Vector4';
+import type MapCamera from 'webGPU-framework/utils/camera/MapCamera';
+import { isMobile } from 'webGPU-framework/renderer/utils/Browser';
+import toneMap from 'webGPU-framework/shaders/toneMap.wgsl?raw';
+import skyAtmosphere from '../rendering/sky/skyAtmosphere.wgsl?raw';
+import type MapSky from '../rendering/sky/MapSky';
+import type MapProjection from '../map/MapProjection';
+import type OpenFreeMapTileService from '../map/OpenFreeMapTileService';
+import { EARTH_CIRCUMFERENCE_M, globeRadius, latLngToUnit, type GlobeFrame, type Vec3 } from './farMapCoords';
+import FarMapWorkers from './FarMapWorkers';
+import { DEM_BORDERED, DEM_SIZE, GROUND_LAYER, ROOF_LAYER } from './farMapWorker';
+import { WORLD_LAYER_KEYS } from '../map/worldGeometryCore';
+import { computeSky } from '../rendering/sky/atmosphere';
+import albedoShader from './farTileAlbedo.wgsl?raw';
+import borderShader from './farTileBorder.wgsl?raw';
+import shadeShader from './farTileShade.wgsl?raw';
+import compositeShader from './farMapComposite.wgsl?raw';
+import bc1Shader from './farTileBc1.wgsl?raw';
+
+/** The texels of a tile across. The same as the pixels of an elevation tile: a tile at a zoom of the data is 1 to 1. */
+const TILE_TEXELS = 256;
+/** The finest level of the pyramid: the vector tiles end at VECTOR_ZOOM_MAX, the finer levels bake parts of those. */
+const LEVEL_MAX = 17;
+const VECTOR_ZOOM_MAX = 14;
+// the levels the vector tiles have buildings in (OpenMapTiles), drawn as roofs. Below them the urban areas are drawn
+// whatever their param, or the cities would be gone from the map
+const BUILDINGS_ZOOM_MIN = 13;
+// The elevation tiles: those of the level up to the one the 3D map is built on (ElevationService's ELEVATION_ZOOM)
+const DEM_ZOOM_MAX = 12;
+/** The levels always wanted: the whole world at a few tiles, under everything that isn't loaded yet. */
+const BASE_LEVEL_MAX = 2;
+// The atlas: slots of TILE_TEXELS. 1024 on desktop, 256 on phones. With 512 a view of the globe tilted toward the
+// horizon needed more tiles than fit, and took coarser ones (see lodBias). BC1 where the device has the feature (desktop,
+// see FarMap.compressAtlas): 32 MB, else rgba8: 256 MB on desktop, 64 MB on phones
+const ATLAS_WIDTH = isMobile() ? 4096 : 8192;
+const ATLAS_HEIGHT = isMobile() ? 4096 : 8192;
+// The tiles of the place a flight goes to (see update): the one it is in at the levels from above the base ones to
+// the band's (DESTINATION_LEVEL_MAX), and from DESTINATION_RING_LEVEL on the 8 around it too, which the view of the
+// band spans
+const DESTINATION_LEVEL_MAX = 16;
+const DESTINATION_RING_LEVEL = 14;
+// The pixels the level of detail is chosen for at most: a larger screen gets texels of more than a pixel. The tiles in
+// view (with their ancestors, see update) have to fit the atlas with room to spare
+const PIXEL_BUDGET = isMobile() ? 1280 * 720 : 2560 * 1440;
+// the part of the slots the tiles in view may take: the rest keeps tiles out of view, the parents and the base levels
+const VIEW_SLOTS = .6;
+// the hash table of the tiles in the atlas (see writeHash): entries (a power of 2, 4 times the slots and more), and
+// the entries a lookup tries at most. The same in farMapComposite.wgsl
+const HASH_SIZE = 4096;
+const HASH_PROBES = 16;
+// the jobs of the workers under way at most, and the tiles baked per frame at most
+const IN_FLIGHT_MAX = 16;
+const BAKES_PER_FRAME = 8;
+// A tile in view whose sources aren't loaded yet is baked from those of its nearest ancestors that are, the parts of
+// them it covers (a stand-in), and baked again when its own are there. Each level has its own look (the light and the
+// map style, see lightLevels and mapStyleWeight): an ancestor shown in its place instead had the look of a level
+// coarser, the tiles still loading stood out from the others in another tint. These stand-ins per frame at most: 32
+// took 2 to 4.6 ms of the GPU (RTX 3080), for half a second after a jump
+const STAND_INS_PER_FRAME = isMobile() ? 8 : 32;
+// the vector tiles (meshes) and elevation tiles (textures) kept at most
+const VECTOR_CACHE_MAX = 64;
+const DEM_CACHE_MAX = 48;
+// ms before a source that failed to load is asked for again
+const RETRY_MS = 5000;
+// The heights times 1 + this per level below RELIEF_LEVEL: true to scale from it on (the band is at 15 to 17), steeper
+// further out, where the slopes averaged over kilometers of a texel are too flat to see
+const RELIEF_LEVEL = 11;
+const RELIEF_PER_LEVEL = .5;
+// the space around the globe, and the poles past the Mercator tiles (85.05 degrees), as they go on the screen
+const SPACE_COLOR = '#05070d';
+const NORTH_POLE_COLOR = '#c9dce6';
+const SOUTH_POLE_COLOR = '#edf2f5';
+
+/*
+The map style: zoomed out far the tiles turn from the colors of the 3D map (hard to tell a city from the fields from
+far above) into those of a map, with the borders of the countries and states and the cities in the colors of their
+built-up areas (FarMapLabels names them). By the level of the tile: the 3D map's colors from MAP_STYLE_FROM in, the map
+style from MAP_STYLE_TO out, between them mixed (and the 2 levels the composite mixes make it gradual).
+ */
+const MAP_STYLE_FROM = 11;
+const MAP_STYLE_TO = 8;
+// the colors of the layers in the map style (#rrggbb, as they go on the screen), the land without a layer, the borders
+const MAP_COLORS: Record<string, string> = {
+  urban: '#d9c3a8', farmland: '#eceed3', sand: '#f1e4c0', green: '#cde4b1', forest: '#b2cf9b', glacier: '#e9f2f5',
+  water: '#9fc5de', waterways: '#9fc5de', roads: '#fbfaf7', railways: '#cfcac4', paths: '#fbfaf7', roof: '#d2c0aa',
+};
+const MAP_GROUND = '#efebe2';
+const MAP_COUNTRY_BORDER = '#8a6c94';
+const MAP_STATE_BORDER = '#b8a5be';
+// the borders on or off. Baked into the color of a tile: where a tile shows in place of a finer one not loaded yet,
+// they are as many times wider as it is coarser
+const MAP_BORDERS = false;
+
+function hexColor(hex: string): Vector3 {
+  const v = parseInt(hex.slice(1), 16);
+  return new Vector3((v >> 16 & 255) / 255, (v >> 8 & 255) / 255, (v & 255) / 255);
+}
+
+/*
+The light of the tiles: of the time of day near the 3D map (where they have to match it), from NEUTRAL_FROM out to
+NEUTRAL_TO a neutral one (lightLevels): a high sun from the north west (the way the map style shades the hills) in the
+sky of noon, the time of day no longer showing. In between, from BOOST_FROM out to BOOST_TO, the light of the time of
+day is brighter, up to BOOST_MAX times the exposure: past the band the fog of the 3D map that lightens it is gone.
+ */
+const NEUTRAL_FROM = 15;
+const NEUTRAL_TO = 15;
+const BOOST_FROM = 15;
+const BOOST_TO = 13;
+const BOOST_MAX = 1.8;
+// the neutral light: its sun's elevation (radians) and its sky (timeOfDaySettings of noon)
+const NEUTRAL_SUN_ELEVATION = 1;
+const NEUTRAL_SKY = { haze: 2.2, sunIntensity: 1, skyBrightness: 15 };
+const NEUTRAL_EXPOSURE = 1.8;
+const NEUTRAL_SKY_LIGHT = 1.8;
+
+function smoothRamp(from: number, to: number, level: number): number {
+  const t = Math.min(Math.max((from - level) / (from - to), 0), 1);
+  return t * t * (3 - 2 * t);
+}
+
+/** The part of the neutral light and the boost of the exposure of a tile of the level, see NEUTRAL_FROM. */
+function lightLevels(level: number): { neutral: number; boost: number } {
+  return { neutral: smoothRamp(NEUTRAL_FROM, NEUTRAL_TO, level), boost: 1 + (BOOST_MAX - 1) * smoothRamp(BOOST_FROM, BOOST_TO, level) };
+}
+
+/** The part of the map style in a tile of the level (fractional: the zoom of the view), 0 to 1. */
+export function mapStyleWeight(level: number): number {
+  const t = Math.min(Math.max((MAP_STYLE_FROM - level) / (MAP_STYLE_FROM - MAP_STYLE_TO), 0), 1);
+  return t * t * (3 - 2 * t);
+}
+
+/** The shading the tiles are baked with: what the deferred shading of the 3D map has (see MapRenderer.farShading). */
+export type FarMapShading = {
+  lightDirection: Vector3;
+  exposure: number;
+  contrast: number;
+  toneMap: boolean;
+  skyLight: number;
+  // the distanceFog param: not baked, the composite draws the fog
+  distanceFog: number;
+  // MapSky.version and MapGBuffer.paletteVersion: the sky light and the albedos changed
+  skyVersion: number;
+  paletteVersion: number;
+  // per layer of WORLD_LAYERS, whether it is on
+  layers: boolean[];
+};
+
+/**
+ * The palette the layers take their albedo from (MapGBuffer.paletteBuffer): per layer of WORLD_LAYERS its index, those
+ * of the ground (no layer) and the roofs, and which layers are water.
+ */
+export type FarMapPalette = { buffer: GPUBuffer; layers: number[]; ground: number; roof: number; water: number[] };
+
+/**
+ * A tile of the pyramid in the atlas. version: the bakeVersion it was baked with. stand-in: baked from the sources of
+ * ancestors while its own load (see update), the levels of the vector and elevation tiles it was baked from; null when
+ * baked from its own.
+ */
+type Entry = { slot: number; version: number; used: number; standIn: { vector: number; dem: number } | null };
+/** The sources a tile is baked from: the vector tile and the elevation tile (z, x, y), null for none (flat). */
+type Sources = { vector: [number, number, number]; dem: [number, number, number] | null };
+/** A vector tile: its mesh, or empty (the server has none: an ancestor's is drawn instead). */
+type VectorSource = { state: 'loading' | 'ready' | 'empty' | 'failed'; mesh: Mesh | null; borders: Mesh | null; used: number; failedAt: number };
+/** An elevation tile: its heights (null: none there, flat). */
+type DemSource = { state: 'loading' | 'ready' | 'failed'; texture: Texture2D | null; used: number; failedAt: number };
+/** The camera of a frame relative to the pivot on the globe (see setView). */
+type FarView = {
+  globe: GlobeFrame; eye: Vec3; forward: Vec3; right: Vec3; up: Vec3; tanHalf: number; aspect: number; radius: number;
+  pixelAngle: number; metersPerUnit: number;
+};
+
+function key(z: number, x: number, y: number): string {
+  return `${z}/${x}/${y}`;
+}
+
+/** The slot of tile z/x/y in the hash table, before the mask: the same sums in u32 as hashTile of farMapComposite.wgsl. */
+function hashTile(z: number, x: number, y: number): number {
+  return (Math.imul(x, 73856093) ^ Math.imul(y, 19349663) ^ Math.imul(z + 1, 83492791)) >>> 0;
+}
+
+/**
+ * The far map: the map from far above, past the band where the 3D map (MapRenderer) hands over to it (see
+ * farMapCoords.ts). A second renderer with none of the buildings, trees, lightmap or water reflections of the 3D map:
+ * a pyramid of tiles (Web Mercator, as the slippy maps), each baked once into an atlas as the color it shows (RGB), lit
+ * with the sun and the sky of the 3D map and put on the screen as its deferred shading does, so the two match in the
+ * band. On the screen it is a globe touching the 3D map at the pivot, seen with the camera of the 3D map
+ * (farMapComposite.wgsl, farMapCoords.ts).
+ *
+ * The level of a tile follows the size of its texels on the screen: the quadtree of the pyramid is split down to where
+ * a texel is about a pixel where the tile is nearest to the eye (selectTiles), so the tiles in view stay about as many
+ * as the pixels of the screen (PIXEL_BUDGET) allow, whatever the distance and the tilt: under the camera fine ones,
+ * toward the horizon coarse ones, far out a tile covers a continent. The composite finds them in a hash table (per
+ * pixel the 2 levels around the size of the pixel, mixed as trilinear filtering mixes 2 mips); a tile that isn't baked
+ * yet shows its nearest ancestor that is. A tile whose sources aren't loaded yet is baked from those of its ancestors
+ * (a stand-in, see STAND_INS_PER_FRAME): with the look of its own level, so a new view starts blurry and sharpens. The
+ * 3 coarsest levels are always kept.
+ *
+ * A tile is baked from a vector tile of OpenFreeMap (up to z14, the finer levels bake a part of it) and an elevation tile
+ * (terrarium, up to z12): fetched and built in the workers (farMapWorker.ts), kept as a mesh and a texture for the
+ * tiles around them, then 2 passes (farTileAlbedo.wgsl: the layers, farTileShade.wgsl: the light) and a copy into its
+ * slot. The tiles in view that aren't baked go first, nearest to the eye first, coarse before fine.
+ * When the light or the layers change (setShading) every tile is baked again as it is in view; until then it shows as
+ * it was. The slots go to the tiles that were in view longest ago.
+ */
+export default class FarMap {
+  /** Whether the atlas is BC1 (see the class); false on the URL with ?farRgba, for comparing. */
+  public static compressAtlas = true;
+  private readonly atlas: Texture2D | RenderTexture;
+  // BC1: the encoder of a shaded tile (farTileBc1.wgsl) and the blocks it writes, copied into the slot
+  private readonly bc1: { shader: ComputeShader; blocks: GPUBuffer } | null = null;
+  private readonly slotsPerRow = ATLAS_WIDTH / TILE_TEXELS;
+  private readonly slotCount = (ATLAS_WIDTH / TILE_TEXELS) * (ATLAS_HEIGHT / TILE_TEXELS);
+  private readonly freeSlots: number[] = [];
+  private readonly entries = new Map<string, Entry>();
+  private readonly vectors = new Map<string, VectorSource>();
+  private readonly dems = new Map<string, DemSource>();
+  private readonly workers = new FarMapWorkers(2);
+  // the 2 passes of a bake
+  private readonly albedoTarget: RenderTexture;
+  private readonly shadeTarget: RenderTexture;
+  private readonly albedoMaterial: VertexFragmentShader;
+  private readonly borderMaterial: VertexFragmentShader;
+  // per layer of the vertices its color in the map style
+  private readonly mapColors: GPUBuffer;
+  private readonly shadeMaterial: VertexFragmentShader;
+  private readonly compositeMaterial: VertexFragmentShader;
+  // per layer of the vertices (WORLD_LAYERS, then the roofs): its palette index, water, on. For the levels with
+  // buildings, and the ones below (with the urban areas)
+  private readonly layerInfoNear: GPUBuffer;
+  private readonly layerInfoFar: GPUBuffer;
+  private readonly hashBuffer: GPUBuffer;
+  private readonly hash = new Uint32Array(HASH_SIZE * 4);
+  // of the entries the table was written with, see writeHash
+  private hashVersion = -1;
+  // bound as the heights of a tile without an elevation tile
+  private readonly flatDem: Texture2D;
+  private readonly clearColor = new Color(0, 0, 0, 0);
+  private readonly transform = new Vector4();
+  private readonly demOffset = new Vector2();
+  private readonly resolution = new Vector2();
+  private readonly atlasSize = new Vector2(ATLAS_WIDTH, ATLAS_HEIGHT);
+  private readonly view = {} as FarView;
+  // log2 of the pixels a texel may be on the screen: up when the tiles in view don't fit the atlas, see update
+  private lodBias = 0;
+
+  // the tiles are baked with this, see setShading
+  private bakeVersion = 1;
+  private shading: FarMapShading | null = null;
+  private frame = 0;
+  /** The level the view is at around the pivot, fractional (see levelAt). */
+  public zoom = 0;
+  /** The tiles baked in the last update. */
+  public baked = 0;
+  /** The edges of the tiles drawn, see farMapComposite.wgsl. */
+  public debugTiles = false;
+
+  constructor(private renderer: Renderer, private projection: MapProjection, private tileService: OpenFreeMapTileService,
+    sky: MapSky, private palette: FarMapPalette) {
+    if (FarMap.compressAtlas && renderer.device.features.has('texture-compression-bc')) {
+      this.atlas = new Texture2D(renderer, ATLAS_WIDTH, ATLAS_HEIGHT, {
+        format: 'bc1-rgba-unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      });
+      const shader = new ComputeShader(renderer, 'farTileBc1', bc1Shader, { kernel: 'main' });
+      // 8 bytes per block of 4 x 4
+      const blocks = renderer.createBuffer(TILE_TEXELS * TILE_TEXELS / 2, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC, false, 'farTileBc1');
+      shader.setBuffer('blocks', blocks);
+      this.bc1 = { shader, blocks };
+    } else {
+      this.atlas = new RenderTexture(renderer, ATLAS_WIDTH, ATLAS_HEIGHT, { formats: ['rgba8unorm'], depth: false });
+    }
+    for (let i = this.slotCount - 1; i >= 0; i--) this.freeSlots.push(i);
+    this.albedoTarget = new RenderTexture(renderer, TILE_TEXELS * 2, TILE_TEXELS * 2, { formats: ['rgba8unorm', 'rgba8unorm'], depth: false });
+    this.shadeTarget = new RenderTexture(renderer, TILE_TEXELS, TILE_TEXELS, { formats: ['rgba8unorm'], depth: false });
+    this.flatDem = new Texture2D(renderer, 1, 1, { format: 'r32float' });
+    this.flatDem.setData(new Float32Array(1), 1, 1);
+
+    const layerCount = GROUND_LAYER + 1;
+    this.layerInfoNear = renderer.createBuffer(layerCount * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, false, 'farLayerInfoNear');
+    this.layerInfoFar = renderer.createBuffer(layerCount * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, false, 'farLayerInfoFar');
+    this.hashBuffer = renderer.createBuffer(this.hash.byteLength, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, false, 'farTiles');
+
+    this.albedoMaterial = new VertexFragmentShader(renderer, 'farTileAlbedo', albedoShader);
+    this.albedoMaterial.cullMode = 'none';
+    this.albedoMaterial.depthWriteEnabled = false;
+    this.albedoMaterial.depthCompare = 'always';
+    this.albedoMaterial.setBuffer('materialPalette', palette.buffer);
+    const mapColors = new Float32Array(layerCount * 4);
+    WORLD_LAYER_KEYS.forEach((key, i) => mapColors.set([...hexColor(MAP_COLORS[key]).array, 1], i * 4));
+    mapColors.set([...hexColor(MAP_COLORS.roof).array, 1], ROOF_LAYER * 4);
+    mapColors.set([...hexColor(MAP_GROUND).array, 1], GROUND_LAYER * 4);
+    this.mapColors = renderer.createBuffer(mapColors.byteLength, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, false, 'farMapColors');
+    renderer.writeBuffer(this.mapColors, mapColors);
+    this.albedoMaterial.setBuffer('mapColors', this.mapColors);
+
+    // only the rgb of the map style
+    this.borderMaterial = new VertexFragmentShader(renderer, 'farTileBorder', borderShader);
+    this.borderMaterial.cullMode = 'none';
+    this.borderMaterial.depthWriteEnabled = false;
+    this.borderMaterial.depthCompare = 'always';
+    this.borderMaterial.setTargetWriteMask(0, 0);
+    this.borderMaterial.setTargetWriteMask(1, GPUColorWrite.RED | GPUColorWrite.GREEN | GPUColorWrite.BLUE);
+    this.borderMaterial.setVector3('countryColor', hexColor(MAP_COUNTRY_BORDER));
+    this.borderMaterial.setVector3('stateColor', hexColor(MAP_STATE_BORDER));
+
+    this.shadeMaterial = new VertexFragmentShader(renderer, 'farTileShade', shadeShader, { includes: [toneMap, skyAtmosphere] });
+    this.shadeMaterial.depthWriteEnabled = false;
+    this.shadeMaterial.depthCompare = 'always';
+    this.shadeMaterial.setBuffer('materialPalette', palette.buffer);
+    this.shadeMaterial.setTexture('albedoTexture', this.albedoTarget.getView(0));
+    this.shadeMaterial.setTexture('mapTexture', this.albedoTarget.getView(1));
+    this.shadeMaterial.setFloat('groundIndex', palette.ground);
+    this.shadeMaterial.setVector3('mapGround', hexColor(MAP_GROUND));
+    // the neutral light, from the north west
+    const e = NEUTRAL_SUN_ELEVATION, h = Math.cos(e) * Math.SQRT1_2;
+    const neutralSky = computeSky(-h, Math.sin(e), -h, NEUTRAL_SKY);
+    this.shadeMaterial.setVector3('neutralLightDirection', new Vector3(-h, Math.sin(e), -h));
+    this.shadeMaterial.setVector3('neutralSunLight', new Vector3(...neutralSky.sunLight));
+    for (let k = 0; k < 9; k++) {
+      const s = neutralSky.sh;
+      this.shadeMaterial.setVector3('neutralSH' + k, new Vector3(s[k * 3], s[k * 3 + 1], s[k * 3 + 2]));
+    }
+    this.shadeMaterial.setFloat('neutralExposure', NEUTRAL_EXPOSURE);
+    this.shadeMaterial.setFloat('neutralSkyLight', NEUTRAL_SKY_LIGHT);
+    sky.bind(this.shadeMaterial);
+
+    this.compositeMaterial = new VertexFragmentShader(renderer, 'farMapComposite', compositeShader, { includes: [toneMap, skyAtmosphere] });
+    sky.bind(this.compositeMaterial);
+    this.compositeMaterial.depthWriteEnabled = false;
+    this.compositeMaterial.depthCompare = 'always';
+    this.compositeMaterial.setAlphaBlending();
+    this.compositeMaterial.setTexture('atlas', this.atlas);
+    this.compositeMaterial.setSampler('atlasSampler', renderer.device.createSampler({
+      magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge',
+    }));
+    this.compositeMaterial.setBuffer('tiles', this.hashBuffer);
+    this.compositeMaterial.setFloat('slotsPerRow', this.slotsPerRow);
+    this.compositeMaterial.setVector2('atlasSize', this.atlasSize);
+    this.compositeMaterial.setVector3('spaceColor', hexColor(SPACE_COLOR));
+    this.compositeMaterial.setVector3('northPoleColor', hexColor(NORTH_POLE_COLOR));
+    this.compositeMaterial.setVector3('southPoleColor', hexColor(SOUTH_POLE_COLOR));
+  }
+
+  /**
+   * The shading of the 3D map, every frame: when it changed since the tiles were baked, they are baked again (as they
+   * come into view), see the class.
+   */
+  public setShading(shading: FarMapShading): void {
+    this.compositeMaterial.setFloat('distanceFog', shading.distanceFog);
+    this.compositeMaterial.setVector3('lightDirection', shading.lightDirection);
+    const last = this.shading;
+    const same = last != null && last.lightDirection.x === shading.lightDirection.x && last.lightDirection.y === shading.lightDirection.y &&
+      last.lightDirection.z === shading.lightDirection.z && last.exposure === shading.exposure && last.contrast === shading.contrast &&
+      last.toneMap === shading.toneMap && last.skyLight === shading.skyLight && last.skyVersion === shading.skyVersion &&
+      last.paletteVersion === shading.paletteVersion && last.layers.every((on, i) => on === shading.layers[i]);
+    if (same) return;
+    this.shading = { ...shading, lightDirection: shading.lightDirection.clone(), layers: [...shading.layers] };
+    this.bakeVersion++;
+    const m = this.shadeMaterial;
+    m.setVector3('lightDirection', shading.lightDirection);
+    m.setFloat('skyLight', shading.skyLight);
+    m.setFloat('exposure', shading.exposure);
+    m.setFloat('contrast', shading.contrast);
+    m.setFloat('toneMap', shading.toneMap ? 1 : 0);
+    // the layers: near the levels with buildings (roofs), far the ones below them (urban areas always)
+    const p = this.palette;
+    const info = (urban: boolean) => {
+      const data = new Uint32Array(GROUND_LAYER + 1);
+      p.layers.forEach((index, i) => {
+        const on = shading.layers[i] || (urban && i === 0);
+        data[i] = index | (p.water.includes(i) ? 1 << 16 : 0) | (on ? 1 << 17 : 0);
+      });
+      data[ROOF_LAYER] = p.roof | (1 << 17);
+      data[GROUND_LAYER] = p.ground | (1 << 17);
+      return data;
+    };
+    this.renderer.writeBuffer(this.layerInfoNear, info(false));
+    this.renderer.writeBuffer(this.layerInfoFar, info(true));
+  }
+
+  /**
+   * The tiles of the view of the camera on the globe (selectTiles), what is asked of the workers, what is baked, and
+   * the table the composite finds them in. Returns whether what draw shows changed: new tiles.
+   * destination: where a flight goes (MapCameraRig.destination): its tiles are asked for and baked first, after the
+   * base levels, coarse before fine (the way the camera comes down), so they are there when it arrives.
+   */
+  public update(camera: MapCamera, globe: GlobeFrame, canvasWidth: number, canvasHeight: number,
+    destination: { lat: number; lng: number } | null = null): boolean {
+    this.frame++;
+    this.setView(camera, globe, canvasWidth, canvasHeight);
+    const leaves = this.selectTiles();
+    // too many tiles for the atlas: coarser ones from the next frame on, back to the finest when there is room again
+    if (leaves.length > this.slotCount * VIEW_SLOTS) this.lodBias += .25;
+    else if (leaves.length < this.slotCount * VIEW_SLOTS * .5) this.lodBias = Math.max(this.lodBias - .05, 0);
+
+    // the tiles wanted, in the order they are asked for and baked: the base levels, then nearest first, coarse before
+    // fine at the same distance (the ancestors of the tiles in view, with the distance of their nearest one: the
+    // composite mixes the levels around the one a pixel wants). Not all of a level before the next: the many
+    // coarse tiles toward the horizon each need their own elevation tile, and held back the ones under the camera for
+    // 12 s after zooming out of the band (Beijing; 1.5 s now)
+    const wanted = new Map<string, [number, number, number, number]>();
+    for (let z = 0; z <= BASE_LEVEL_MAX; z++) {
+      const n = 1 << z;
+      for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) wanted.set(key(z, x, y), [z, x, y, 0]);
+    }
+    // all the ancestors: a tile not loaded yet is baked from the nearest one's sources (see STAND_INS_PER_FRAME), and
+    // they are few. Up to one wanted at a distance as near already: so are its ancestors
+    for (const [z, x, y, d] of leaves) {
+      for (let up = 0; z - up > BASE_LEVEL_MAX; up++) {
+        const k = key(z - up, x >> up, y >> up);
+        const known = wanted.get(k);
+        if (known && known[3] <= d) break;
+        wanted.set(k, [z - up, x >> up, y >> up, d]);
+      }
+    }
+    let order = [...wanted.values()].sort((a, b) => a[3] - b[3] || a[0] - b[0]);
+    if (destination) {
+      const first = this.destinationTiles(destination.lat, destination.lng);
+      const keys = new Set(first.map(([z, x, y]) => key(z, x, y)));
+      order = [...order.filter((t) => t[0] <= BASE_LEVEL_MAX), ...first,
+        ...order.filter((t) => t[0] > BASE_LEVEL_MAX && !keys.has(key(t[0], t[1], t[2])))];
+    }
+    for (const [z, x, y] of order) {
+      const entry = this.entries.get(key(z, x, y));
+      if (entry) entry.used = this.frame;
+    }
+
+    this.baked = 0;
+    let standIns = 0;
+    // first the tiles that have none or a stand-in, from their own sources, else a stand-in from those of ancestors
+    // (one from nearer ancestors than the one it has); then the ones baked with another shading
+    for (const pass of [0, 1]) {
+      for (const [z, x, y] of order) {
+        const entry = this.entries.get(key(z, x, y));
+        if (pass === 0 ? entry !== undefined && !entry.standIn : !entry || entry.version === this.bakeVersion) continue;
+        const ready = this.prepare(z, x, y);
+        if (ready && this.baked < BAKES_PER_FRAME) {
+          if (this.bake(z, x, y, this.sources(z, x, y)!, false)) this.baked++;
+          continue;
+        }
+        if (pass === 1 || standIns >= STAND_INS_PER_FRAME) continue;
+        // out of bakes: one with its own sources, as a stand-in would be
+        if (ready) {
+          if (this.bake(z, x, y, this.sources(z, x, y)!, false)) standIns++;
+          continue;
+        }
+        const sources = this.sources(z, x, y);
+        if (!sources) continue;
+        const was = entry?.standIn;
+        const dem = sources.dem ? sources.dem[0] : -1;
+        if (was && entry.version === this.bakeVersion && sources.vector[0] <= was.vector && dem <= was.dem) continue;
+        if (this.bake(z, x, y, sources, true)) standIns++;
+      }
+    }
+    this.baked += standIns;
+    this.evictSources();
+    this.writeHash();
+    return this.baked > 0;
+  }
+
+  /** The tiles of the place a flight goes to, coarse before fine (see DESTINATION_LEVEL_MAX). z, x, y and 0. */
+  private destinationTiles(lat: number, lng: number): [number, number, number, number][] {
+    const tiles: [number, number, number, number][] = [];
+    const rad = Math.max(Math.min(lat, 85.05), -85.05) * Math.PI / 180;
+    const mx = (lng + 180) / 360, my = (1 - Math.asinh(Math.tan(rad)) / Math.PI) / 2;
+    for (let z = BASE_LEVEL_MAX + 1; z <= DESTINATION_LEVEL_MAX; z++) {
+      const n = 1 << z;
+      const cx = Math.floor(mx * n), cy = Math.floor(my * n);
+      const ring = z >= DESTINATION_RING_LEVEL ? 1 : 0;
+      for (let dy = -ring; dy <= ring; dy++) {
+        const y = cy + dy;
+        if (y < 0 || y >= n) continue;
+        for (let dx = -ring; dx <= ring; dx++) tiles.push([z, ((cx + dx) % n + n) % n, y, 0]);
+      }
+    }
+    return tiles;
+  }
+
+  /** The camera of this frame relative to the pivot on the globe, for selectTiles, draw and project. */
+  private setView(camera: MapCamera, globe: GlobeFrame, canvasWidth: number, canvasHeight: number): void {
+    const v = this.view;
+    const back = camera.worldForward, right = camera.worldRight, up = camera.worldUp;
+    const d = camera.distance;
+    v.globe = globe;
+    v.eye = [back.x * d, back.y * d, back.z * d];
+    v.forward = [-back.x, -back.y, -back.z];
+    v.right = [right.x, right.y, right.z];
+    v.up = [up.x, up.y, up.z];
+    v.tanHalf = Math.tan(camera.projection.FOV * .5);
+    v.aspect = camera.projection.aspectRatio;
+    v.radius = globeRadius(this.projection);
+    // the radians of a pixel, for at most PIXEL_BUDGET pixels
+    const budgetScale = Math.min(1, Math.sqrt(PIXEL_BUDGET / Math.max(canvasWidth * canvasHeight, 1)));
+    v.pixelAngle = 2 * v.tanHalf / Math.max(canvasHeight * budgetScale, 1);
+    v.metersPerUnit = this.projection.metersPerUnit;
+    // the level at the pivot, as the composite has it (levelAt)
+    this.zoom = Math.max(this.levelAt(d, globe.lat), 0);
+  }
+
+  /** The level whose texels are a pixel (times the bias) at the distance (world units) at the latitude. */
+  private levelAt(distance: number, lat: number): number {
+    const v = this.view;
+    const texelMeters = distance * v.pixelAngle * v.metersPerUnit * Math.pow(2, this.lodBias);
+    return Math.log2(EARTH_CIRCUMFERENCE_M * Math.cos(lat * Math.PI / 180) / (TILE_TEXELS * texelMeters));
+  }
+
+  /**
+   * The tiles the view needs: down the quadtree of the pyramid from the world, a tile is split while its texels are
+   * larger than a pixel (times the bias) where it is nearest to the eye, and left out when it is all past the horizon
+   * (its angle from the point under the eye less its own angular radius is more than the horizon's) or out of the view
+   * (its 3 x 3 points all past one edge of it; not for the 3 coarsest levels, they curve too much for that). Returns
+   * the leaves, z, x, y and the distance.
+   */
+  private selectTiles(): [number, number, number, number][] {
+    const v = this.view;
+    const { eye, forward, right, up, tanHalf, aspect, radius: r, globe } = v;
+    const leaves: [number, number, number, number][] = [];
+    // the point of the globe under the eye, and the eye's height over it
+    const nadir = globe.localToUnit(eye, r);
+    const nadirLat = Math.asin(nadir[2]), nadirLng = Math.atan2(nadir[1], nadir[0]);
+    const nadirX = (nadirLng + Math.PI) / (2 * Math.PI), nadirY = (1 - Math.asinh(Math.tan(nadirLat)) / Math.PI) / 2;
+    const height = Math.hypot(eye[0], eye[1] + r, eye[2]) - r;
+    // the angle from the point under the eye to its horizon
+    const horizon = Math.acos(r / (r + Math.max(height, 0)));
+    const angle = (a: Vec3, b: Vec3) => Math.acos(Math.max(-1, Math.min(1, a[0] * b[0] + a[1] * b[1] + a[2] * b[2])));
+    const threshold = Math.pow(2, this.lodBias);
+    const stack: [number, number, number][] = [[0, 0, 0]];
+    const points: Vec3[] = [];
+    while (stack.length) {
+      const [z, x, y] = stack.pop()!;
+      const n = 1 << z;
+      points.length = 0;
+      const units: Vec3[] = [];
+      for (let j = 0; j <= 2; j++) {
+        const lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * (y + j / 2) / n))) * 180 / Math.PI;
+        for (let i = 0; i <= 2; i++) {
+          const u = latLngToUnit(lat, (x + i / 2) / n * 360 - 180);
+          units.push(u);
+          points.push(globe.unitToLocal(u, r));
+        }
+      }
+      // the middle point, and the tile's angular radius around it
+      let tileRadius = 0;
+      for (const u of units) tileRadius = Math.max(tileRadius, angle(units[4], u));
+      const front = angle(units[4], nadir) - tileRadius < horizon + 1e-4;
+      let dist = Infinity, behind = false;
+      let left = true, rightOut = true, below = true, above = true;
+      for (const p of points) {
+        const dx = p[0] - eye[0], dy = p[1] - eye[1], dz = p[2] - eye[2];
+        dist = Math.min(dist, Math.hypot(dx, dy, dz));
+        const depth = dx * forward[0] + dy * forward[1] + dz * forward[2];
+        if (depth <= 0) {
+          behind = true;
+          continue;
+        }
+        const sx = (dx * right[0] + dy * right[1] + dz * right[2]) / (depth * tanHalf * aspect);
+        const sy = (dx * up[0] + dy * up[1] + dz * up[2]) / (depth * tanHalf);
+        left &&= sx < -1; rightOut &&= sx > 1; below &&= sy < -1; above &&= sy > 1;
+      }
+      if (z > BASE_LEVEL_MAX && (!front || (!behind && (left || rightOut || below || above)))) continue;
+      // the eye over the tile: its nearest point is the one under it
+      if (nadirX * n >= x && nadirX * n < x + 1 && nadirY * n >= y && nadirY * n < y + 1) dist = Math.min(dist, height);
+      const lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * (y + .5) / n)));
+      const texelUnits = EARTH_CIRCUMFERENCE_M * Math.cos(lat) / (n * TILE_TEXELS) / v.metersPerUnit;
+      if (z < LEVEL_MAX && texelUnits > threshold * Math.max(dist, 1e-6) * v.pixelAngle) {
+        for (let k = 0; k < 4; k++) stack.push([z + 1, x * 2 + (k & 1), y * 2 + (k >> 1)]);
+      } else {
+        leaves.push([z, x, y, dist]);
+      }
+    }
+    return leaves;
+  }
+
+  /**
+   * Where lat / lng is on the screen (NDC, y up), null where it isn't in view: behind the horizon of the globe or the
+   * camera. With the view of the last update.
+   */
+  public project(lat: number, lng: number): { x: number; y: number } | null {
+    const { eye, forward, right, up, tanHalf, aspect, radius: r, globe } = this.view;
+    const p = globe.unitToLocal(latLngToUnit(lat, lng), r);
+    const dx = p[0] - eye[0], dy = p[1] - eye[1], dz = p[2] - eye[2];
+    if (dx * p[0] + dy * (p[1] + r) + dz * p[2] >= 0) return null;
+    const depth = dx * forward[0] + dy * forward[1] + dz * forward[2];
+    if (depth <= 0) return null;
+    return {
+      x: (dx * right[0] + dy * right[1] + dz * right[2]) / (depth * tanHalf * aspect),
+      y: (dx * up[0] + dy * up[1] + dz * up[2]) / (depth * tanHalf),
+    };
+  }
+
+  /** The source of the vector layers of tile z/x/y: its own up to VECTOR_ZOOM_MAX, else of its ancestor there. */
+  private vectorSource(z: number, x: number, y: number): [number, number, number] {
+    const shift = Math.max(z - VECTOR_ZOOM_MAX, 0);
+    return [z - shift, x >> shift, y >> shift];
+  }
+
+  /**
+   * Whether tile z/x/y can be baked: its vector tile (or the ancestor's that stands in for an empty one) and its
+   * elevation tile are loaded. Asks the workers for what isn't (while fewer than IN_FLIGHT_MAX jobs are under way).
+   */
+  private prepare(z: number, x: number, y: number): boolean {
+    let ready = true;
+    let [vz, vx, vy] = this.vectorSource(z, x, y);
+    for (;;) {
+      const source = this.vectors.get(key(vz, vx, vy));
+      if (source?.state === 'empty' && vz > 0) {
+        vz--; vx >>= 1; vy >>= 1;
+        continue;
+      }
+      if (!source || (source.state === 'failed' && performance.now() - source.failedAt > RETRY_MS)) {
+        this.requestVector(vz, vx, vy);
+        ready = false;
+      } else if (source.state !== 'ready' && source.state !== 'empty') {
+        ready = false;
+      }
+      break;
+    }
+    const shift = Math.max(z - DEM_ZOOM_MAX, 0);
+    const dk = key(z - shift, x >> shift, y >> shift);
+    const dem = this.dems.get(dk);
+    if (!dem || (dem.state === 'failed' && performance.now() - dem.failedAt > RETRY_MS)) {
+      this.requestDem(z - shift, x >> shift, y >> shift);
+      ready = false;
+    } else if (dem.state !== 'ready') {
+      ready = false;
+    }
+    return ready;
+  }
+
+  /**
+   * The sources tile z/x/y is baked from: of the vector tiles its own (or the ancestor's at VECTOR_ZOOM_MAX) or the
+   * nearest loaded ancestor's (over the empty ones), of the elevation tiles likewise, null for none (flat). Null when
+   * no vector tile is there: no stand-in. Marks them used: the ancestors of the tiles that wait for theirs stay.
+   */
+  private sources(z: number, x: number, y: number): Sources | null {
+    let [vz, vx, vy] = this.vectorSource(z, x, y);
+    for (;; vz--, vx >>= 1, vy >>= 1) {
+      const source = this.vectors.get(key(vz, vx, vy));
+      if (source?.state === 'ready') {
+        source.used = this.frame;
+        break;
+      }
+      if (vz === 0) return null;
+    }
+    let dem: [number, number, number] | null = null;
+    for (let dz = Math.min(z, DEM_ZOOM_MAX); dz >= 0; dz--) {
+      const shift = z - dz;
+      const source = this.dems.get(key(dz, x >> shift, y >> shift));
+      if (source?.state === 'ready') {
+        source.used = this.frame;
+        dem = [dz, x >> shift, y >> shift];
+        break;
+      }
+    }
+    return { vector: [vz, vx, vy], dem };
+  }
+
+  private requestVector(z: number, x: number, y: number): void {
+    if (this.workers.inFlight >= IN_FLIGHT_MAX) return;
+    const k = key(z, x, y);
+    const source: VectorSource = { state: 'loading', mesh: null, borders: null, used: this.frame, failedAt: 0 };
+    this.vectors.set(k, source);
+    const url = this.tileService.tileUrl({ z, x, y });
+    void this.workers.run({ type: 'vector', url, z, x, y, buildings: z >= BUILDINGS_ZOOM_MIN }).then((reply) => {
+      if (this.vectors.get(k) !== source) return;
+      if (reply.type !== 'vector') {
+        source.state = 'failed';
+        source.failedAt = performance.now();
+        return;
+      }
+      if (reply.empty || reply.indices.length === 0) {
+        source.state = reply.empty ? 'empty' : 'ready';
+        return;
+      }
+      const mesh = (vertices: Float32Array, indices: Uint32Array) => {
+        const m = new Mesh(this.renderer);
+        m.setAttribute('position', 3, vertices);
+        m.setIndices(indices, 'uint32');
+        return m;
+      };
+      source.mesh = mesh(reply.vertices, reply.indices);
+      if (reply.borderIndices.length) source.borders = mesh(reply.borderVertices, reply.borderIndices);
+      source.state = 'ready';
+    });
+  }
+
+  private requestDem(z: number, x: number, y: number): void {
+    if (this.workers.inFlight >= IN_FLIGHT_MAX) return;
+    const k = key(z, x, y);
+    const source: DemSource = { state: 'loading', texture: null, used: this.frame, failedAt: 0 };
+    this.dems.set(k, source);
+    void this.workers.run({ type: 'dem', z, x, y }).then((reply) => {
+      if (this.dems.get(k) !== source) return;
+      if (reply.type !== 'dem') {
+        source.state = 'failed';
+        source.failedAt = performance.now();
+        return;
+      }
+      if (reply.heights) {
+        const texture = new Texture2D(this.renderer, DEM_BORDERED, DEM_BORDERED, { format: 'r32float' });
+        texture.setData(reply.heights as Float32Array<ArrayBuffer>, DEM_BORDERED, DEM_BORDERED);
+        source.texture = texture;
+      }
+      source.state = 'ready';
+    });
+  }
+
+  /**
+   * Bakes tile z/x/y into its slot from the sources (see sources). standIn: those of ancestors (see update), without
+   * the borders (drawn from an ancestor they would be as many times wider). False when no slot is free.
+   */
+  private bake(z: number, x: number, y: number, sources: Sources, standIn: boolean): boolean {
+    const k = key(z, x, y);
+    let entry = this.entries.get(k);
+    if (!entry) {
+      const slot = this.takeSlot();
+      if (slot < 0) return false;
+      entry = { slot, version: 0, used: this.frame, standIn: null };
+      this.entries.set(k, entry);
+    }
+    entry.version = this.bakeVersion;
+    entry.standIn = standIn ? { vector: sources.vector[0], dem: sources.dem ? sources.dem[0] : -1 } : null;
+    const renderer = this.renderer;
+
+    // the layers
+    renderer.startRenderPass(this.albedoTarget, { colorClear: true, clearColor: this.clearColor, depthClear: false }, 0, 'farTileAlbedo');
+    const [vz, vx, vy] = sources.vector;
+    const source = this.vectors.get(key(vz, vx, vy))!;
+    if (source.mesh) {
+      const levels = z - vz;
+      const size = Math.pow(2, -levels);
+      const mask = (1 << levels) - 1;
+      this.transform.setValues((x & mask) * size, (y & mask) * size, size, size);
+      this.albedoMaterial.setVector4('transform', this.transform);
+      this.albedoMaterial.setBuffer('layerInfo', z >= BUILDINGS_ZOOM_MIN ? this.layerInfoNear : this.layerInfoFar);
+      renderer.draw(source.mesh, this.albedoMaterial);
+      if (MAP_BORDERS && !standIn && source.borders && mapStyleWeight(z) > 0) {
+        this.borderMaterial.setVector4('transform', this.transform);
+        renderer.draw(source.borders, this.borderMaterial);
+      }
+    }
+
+    // the light
+    const shift = sources.dem ? z - sources.dem[0] : 0;
+    const dem = sources.dem ? this.dems.get(key(...sources.dem))! : null;
+    const m = this.shadeMaterial;
+    const demScale = Math.pow(2, -shift);
+    const mask = (1 << shift) - 1;
+    m.setTexture('demTexture', dem?.texture ?? this.flatDem);
+    m.setFloat('demValid', dem?.texture ? 1 : 0);
+    m.setVector2('demOffset', this.demOffset.setValues((x & mask) * DEM_SIZE * demScale, (y & mask) * DEM_SIZE * demScale));
+    m.setFloat('demScale', demScale);
+    m.setFloat('relief', 1 + Math.max(RELIEF_LEVEL - z, 0) * RELIEF_PER_LEVEL);
+    m.setFloat('mapStyle', mapStyleWeight(z));
+    const light = lightLevels(z);
+    m.setFloat('neutral', light.neutral);
+    m.setFloat('boost', light.boost);
+    m.setFloat('demPixelMeters', EARTH_CIRCUMFERENCE_M / (DEM_SIZE * Math.pow(2, z - shift)));
+    m.setFloat('mercatorY', y / Math.pow(2, z));
+    m.setFloat('mercatorYStep', 1 / (TILE_TEXELS * Math.pow(2, z)));
+    renderer.blit(null, this.shadeTarget, m);
+
+    // into the slot: compressed to BC1 (the blocks buffer is used again by the next bake, after this copy in the same
+    // command encoder), or copied
+    const slotX = (entry.slot % this.slotsPerRow) * TILE_TEXELS, slotY = Math.floor(entry.slot / this.slotsPerRow) * TILE_TEXELS;
+    const bc1 = this.bc1;
+    if (bc1) {
+      bc1.shader.setTexture('source', this.shadeTarget.getView(0));
+      renderer.dispatchCompute(bc1.shader, TILE_TEXELS / 4 / 8, TILE_TEXELS / 4 / 8);
+      renderer.endPasses();
+      renderer.start().copyBufferToTexture(
+        { buffer: bc1.blocks, bytesPerRow: TILE_TEXELS / 4 * 8, rowsPerImage: TILE_TEXELS / 4 },
+        { texture: this.atlas.gpuTexture, origin: [slotX, slotY, 0] }, [TILE_TEXELS, TILE_TEXELS, 1],
+      );
+    } else {
+      renderer.endPasses();
+      renderer.start().copyTextureToTexture(
+        { texture: this.shadeTarget.gpuTexture }, { texture: this.atlas.gpuTexture, origin: [slotX, slotY, 0] }, [TILE_TEXELS, TILE_TEXELS, 1],
+      );
+    }
+    return true;
+  }
+
+  /**
+   * A free slot, else the one of the tile used longest ago that isn't wanted in this frame nor shown in the last (an
+   * ancestor in place of a tile not baked yet, see writeCells). -1 for none.
+   */
+  private takeSlot(): number {
+    const free = this.freeSlots.pop();
+    if (free !== undefined) return free;
+    let oldestKey: string | null = null, oldest = this.frame - 1;
+    for (const [k, entry] of this.entries) {
+      if (entry.used < oldest) {
+        oldest = entry.used;
+        oldestKey = k;
+      }
+    }
+    if (oldestKey === null) return -1;
+    const slot = this.entries.get(oldestKey)!.slot;
+    this.entries.delete(oldestKey);
+    return slot;
+  }
+
+  /** The vector and elevation tiles over their caps out, the ones used longest ago first (not the ones loading). */
+  private evictSources(): void {
+    const evict = <T extends { state: string; used: number }>(map: Map<string, T>, max: number, destroy: (source: T) => void) => {
+      if (map.size <= max) return;
+      // not those of the base levels: the stand-ins of last resort (see STAND_INS_PER_FRAME)
+      const done = [...map.entries()].filter(([k, s]) => s.state !== 'loading' && s.used < this.frame &&
+        parseInt(k) > BASE_LEVEL_MAX).sort((a, b) => a[1].used - b[1].used);
+      for (let i = 0; i < done.length && map.size > max; i++) {
+        destroy(done[i][1]);
+        map.delete(done[i][0]);
+      }
+    };
+    evict(this.vectors, VECTOR_CACHE_MAX, (s) => {
+      if (s.mesh) this.renderer.destroyAfterSubmit({ destroy: () => s.mesh!.destruct() });
+      if (s.borders) this.renderer.destroyAfterSubmit({ destroy: () => s.borders!.destruct() });
+    });
+    evict(this.dems, DEM_CACHE_MAX, (s) => s.texture && this.renderer.destroyAfterSubmit({ destroy: () => s.texture!.destruct() }));
+  }
+
+  /**
+   * The tiles in the atlas into the hash table the composite finds them in (farMapComposite.wgsl): per entry the
+   * level + 1 (0: empty), x, y and the slot, at hashTile of the tile with linear probing. Only when they changed.
+   */
+  private writeHash(): void {
+    let version = 0;
+    for (const entry of this.entries.values()) version = (version * 31 + entry.slot + 1) >>> 0;
+    version = (version + this.entries.size * 7919) >>> 0;
+    if (version === this.hashVersion) return;
+    this.hashVersion = version;
+    const table = this.hash;
+    table.fill(0);
+    const mask = HASH_SIZE - 1;
+    for (const [k, entry] of this.entries) {
+      const [z, x, y] = k.split('/').map(Number);
+      let i = hashTile(z, x, y) & mask;
+      for (let probe = 0; probe < HASH_PROBES && table[i * 4] !== 0; probe++) i = (i + 1) & mask;
+      if (table[i * 4] !== 0) continue;
+      table.set([z + 1, x, y, entry.slot], i * 4);
+    }
+    this.renderer.writeBuffer(this.hashBuffer, table);
+  }
+
+  /**
+   * The far map onto the screen (over what is there), with alpha fade. update first, with the same camera.
+   * fogStrength: the part of the distance fog of the 3D map drawn over it; atmosphere: of the haze of the globe's air,
+   * see farMapComposite.wgsl.
+   */
+  public draw(fade: number, fogStrength: number, atmosphere: number): void {
+    const m = this.compositeMaterial;
+    const v = this.view;
+    const vec = (a: Vec3) => new Vector3(a[0], a[1], a[2]);
+    m.setFloat('fogStrength', fogStrength);
+    m.setFloat('atmosphere', atmosphere);
+    m.setVector2('resolution', this.resolution.setValues(this.renderer.canvas.width, this.renderer.canvas.height));
+    m.setVector3('cameraRight', vec(v.right));
+    m.setVector3('cameraUp', vec(v.up));
+    m.setVector3('cameraForward', vec(v.forward));
+    m.setFloat('tanHalfFov', v.tanHalf);
+    m.setFloat('aspect', v.aspect);
+    m.setVector3('eye', vec(v.eye));
+    m.setFloat('radius', v.radius);
+    m.setFloat('pivotLat', v.globe.lat * Math.PI / 180);
+    // the pivot in tiles of LEVEL_MAX, the whole tiles and the part of one apart (an f32 can't hold both)
+    const n = Math.pow(2, LEVEL_MAX);
+    const lat = v.globe.lat * Math.PI / 180;
+    const px = (v.globe.lng + 180) / 360 * n, py = (1 - Math.asinh(Math.tan(lat)) / Math.PI) / 2 * n;
+    m.setVector2('pivotTile', new Vector2(Math.floor(px), Math.floor(py)));
+    m.setVector2('pivotTileFraction', new Vector2(px - Math.floor(px), py - Math.floor(py)));
+    m.setFloat('metersPerUnit', v.metersPerUnit);
+    m.setFloat('pixelAngle', v.pixelAngle);
+    m.setFloat('lodBias', this.lodBias);
+    m.setFloat('fade', fade);
+    m.setFloat('debugTiles', this.debugTiles ? 1 : 0);
+    this.renderer.blit(null, null, m, false);
+  }
+
+  public destruct(): void {
+    this.workers.destroy();
+    for (const s of this.vectors.values()) {
+      s.mesh?.destruct();
+      s.borders?.destruct();
+    }
+    for (const s of this.dems.values()) s.texture?.destruct();
+    this.atlas.destruct();
+    this.albedoTarget.destruct();
+    this.shadeTarget.destruct();
+    this.flatDem.destruct();
+    this.layerInfoNear.destroy();
+    this.layerInfoFar.destroy();
+    this.hashBuffer.destroy();
+    this.albedoMaterial.destruct();
+    this.borderMaterial.destruct();
+    this.mapColors.destroy();
+    this.shadeMaterial.destruct();
+    this.compositeMaterial.destruct();
+    this.bc1?.shader.destruct();
+    this.bc1?.blocks.destroy();
+  }
+}

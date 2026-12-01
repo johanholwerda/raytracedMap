@@ -41,6 +41,8 @@ export default class MapGBuffer {
   private readonly viewProjection = new Matrix4x4();
   // the albedo of each material (rgb, as the param, not squared), array<vec4<f32>> for the deferred shading
   public readonly paletteBuffer: GPUBuffer;
+  // goes up with every change of the palette: for what bakes its albedos (FarMap)
+  public paletteVersion = 0;
   private readonly palette = new Float32Array(MATERIAL_MAX * 4);
   //the includes of a shader that reads the gBuffer
   public static readonly readIncludes = [packing];
@@ -132,6 +134,7 @@ export default class MapGBuffer {
     colors.forEach((c, i) => this.palette.set([c[0], c[1], c[2], 1], (index + i) * 4));
     this.paletteCount += colors.length;
     this.renderer.writeBuffer(this.paletteBuffer, this.palette);
+    this.paletteVersion++;
     return index;
   }
 
@@ -139,6 +142,7 @@ export default class MapGBuffer {
   public setPaletteColor(index: number, color: [number, number, number]): void {
     this.palette.set([color[0], color[1], color[2], 1], index * 4);
     this.renderer.writeBuffer(this.paletteBuffer, this.palette);
+    this.paletteVersion++;
   }
 
   /** The index of a material of createMaterial, as getGBufferMaterial of mapGBufferPacking.wgsl reads it. */

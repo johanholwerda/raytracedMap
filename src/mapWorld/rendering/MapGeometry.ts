@@ -29,6 +29,7 @@ import { TREE_COLORS, TREE_CROWN_COLORS, TREE_TRUNK_COLOR } from '../map/worldTr
 import snow from './shaders/snow.wgsl?raw';
 import terrainMaterialMap from './shaders/terrainMaterialMap.wgsl?raw';
 import type { SnowParams } from '../map/snowLine';
+import type { FarMapPalette } from '../farMap/FarMap';
 
 // the ground layers the snow lies on (and the ground under them), see snow.wgsl. Not the water, the roads (cleared) or
 // the railways, nor the urban areas
@@ -362,6 +363,24 @@ export default class MapGeometry {
   /** The palette index of the ground (a texel of 0 in the groundAtlas), see MapGBuffer.paletteBuffer. */
   public get groundPaletteIndex(): number {
     return this.gBuffer.materialIndex(this.groundGBufferMaterial);
+  }
+
+  /** Where the far map takes the albedos of the layers, the ground and the roofs from (see FarMap). */
+  public get farPalette(): FarMapPalette {
+    const water: number[] = [];
+    this.layers.forEach((layer, i) => { if (layer.def.key === 'water' || layer.def.key === 'waterways') water.push(i); });
+    return {
+      buffer: this.gBuffer.paletteBuffer,
+      layers: this.layers.map(layer => this.gBuffer.materialIndex(layer.material)),
+      ground: this.groundPaletteIndex,
+      roof: this.gBuffer.materialIndex(this.cityGBufferMaterial),
+      water,
+    };
+  }
+
+  /** The palette version (see MapGBuffer.paletteVersion) and which layers are on: what the far map bakes. */
+  public get farLayers(): { paletteVersion: number; layers: boolean[] } {
+    return { paletteVersion: this.gBuffer.paletteVersion, layers: this.layers.map(layer => layer.enabled?.value ?? layer.def.defaultOn) };
   }
 
   /**

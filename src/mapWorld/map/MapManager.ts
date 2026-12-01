@@ -18,6 +18,7 @@ import TerrainHeightField from './TerrainHeightField';
 import type { CityMeshes } from '../rendering/MapGeometry';
 import { CAMERA_FOV, CAMERA_NEAR, startCameraView } from '../camera/MapCameraRig';
 import { parseUrlCamera, type UrlCamera } from '../MapUrlSync';
+import { FAR_BAND_END } from '../farMap/farMapCoords';
 
 // The frames the page draws with 1 map worker before the others join in, see startTiles: the first frames compile
 // the pipelines, which the GPU process does on the cores the workers would take
@@ -55,11 +56,13 @@ export default class MapManager {
   // The heights of the ground: the tiles are built on it while the elevation param is on, see setElevation
   public readonly elevation: ElevationClient = new ElevationClient();
   private bounds: LatLngBounds = DEFAULT_BOUNDS;
-  private tileService: OpenFreeMapTileService = new OpenFreeMapTileService();
+  public readonly tileService: OpenFreeMapTileService = new OpenFreeMapTileService();
   // the frames to draw before all map workers work, see startTiles
   private startFrames: number = START_FRAMES;
   // SSAO "loading" hysteresis across the short idle gaps between tile batches.
   private loadingCooldown: number = 0;
+  // the 3D tiles stream, see setStreaming3D
+  private streaming3D: boolean = true;
 
   private drawBuildings?: ParamBool;
   private elevationParam?: ParamBool;
@@ -145,9 +148,14 @@ export default class MapManager {
     const preview = new PreviewCamera(CAMERA_FOV, CAMERA_NEAR, Math.hypot(viewDistance, height), view.distance, view.pitch, view.yaw,
       size.width / Math.max(size.height, 1) || 1);
     this.tileStreamer.setViewDistanceMax(viewDistance);
-    this.tileStreamer.setTerrainStreamingEnabled(true);
-    this.tileStreamer.setCityStreamingEnabled(true);
-    this.tileStreamer.prefetch(preview);
+    // past the band of the far map no 3D tiles: they come when the camera zooms in (setStreaming3D)
+    if (view.distance >= FAR_BAND_END) {
+      this.streaming3D = false;
+    } else {
+      this.tileStreamer.setTerrainStreamingEnabled(true);
+      this.tileStreamer.setCityStreamingEnabled(true);
+      this.tileStreamer.prefetch(preview);
+    }
     return { urlCamera, city, time };
   }
 
@@ -156,6 +164,8 @@ export default class MapManager {
     const drawBuildings = layersGroup.addParamBool('buildings', true, { callback: () => {
       this.hooks.onContentChanged();
       if (drawBuildings.value) {
+        // not while only the far map is drawn: setStreaming3D turns it on
+        if (!this.streaming3D) return;
         this.tileStreamer.setCityStreamingEnabled(true);
         this.tileStreamer.resetStreamingPosition();
       } else {
@@ -192,14 +202,6 @@ export default class MapManager {
     if (!this.buildingsEnabled) return null;
     const s = this.tileStreamer;
     return { meshes: s.cityMeshes, slots: s.cityMeshSlots, tiles: s.cityMeshTiles, quantization: s.cityMeshQuantization, indexCounts: s.cityMeshIndexCounts };
-  }
-
-  /** Bounds centered on the camera pivot, keeping the current span. */
-  public currentViewBounds(pivot: Vector3): LatLngBounds {
-    const { lat, lng } = this.projection.worldToLatLng(pivot.x, pivot.z);
-    const halfLat = (this.bounds.north - this.bounds.south) * 0.5;
-    const halfLng = (this.bounds.east - this.bounds.west) * 0.5;
-    return { south: lat - halfLat, north: lat + halfLat, west: lng - halfLng, east: lng + halfLng };
   }
 
   /** Bounds centered on lat/lng with the DEFAULT_BOUNDS span (same world scale as NL). */
@@ -253,8 +255,23 @@ export default class MapManager {
   /** After setPlace: the tiles stream around the new center (the buildings while their param is on). */
   public restartStreaming(): void {
     this.tileStreamer.resetStreamingPosition();
+    if (!this.streaming3D) return;
     this.tileStreamer.setTerrainStreamingEnabled(true);
     if (this.buildingsEnabled) this.tileStreamer.setCityStreamingEnabled(true);
+  }
+
+  /**
+   * Whether the tiles of the 3D map stream: not while only the far map is drawn (past its band, see farMapCoords.ts),
+   * where the camera sees more tiles than could be loaded. The loaded ones stay for when the camera comes back.
+   */
+  public setStreaming3D(on: boolean): void {
+    if (on === this.streaming3D) return;
+    this.streaming3D = on;
+    this.tileStreamer.setTerrainStreamingEnabled(on);
+    this.tileStreamer.setCityStreamingEnabled(on && this.buildingsEnabled);
+    if (on) this.tileStreamer.resetStreamingPosition();
+    // what was still on its way would be thrown away when it comes in
+    else this.tileStreamer.cancelRequests();
   }
 
   /** The elevation param to the tiles: they all load again, on the heights or on the flat ground. */

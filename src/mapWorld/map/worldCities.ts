@@ -34,6 +34,11 @@ function loadTable(): Promise<CityTable> {
   return tablePromise;
 }
 
+/** Every city of worldCitiesData, the largest first. */
+export async function loadCities(): Promise<City[]> {
+  return (await loadTable()).cities;
+}
+
 /** Random city, weighted by sqrt(population). Optionally rejects cities for which `reject` is true (a few tries). */
 export async function pickRandomCity(reject?: (city: City) => boolean): Promise<City> {
   const { cities, cumulative } = await loadTable();
