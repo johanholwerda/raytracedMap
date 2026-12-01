@@ -26,6 +26,8 @@ const CAMERA_DISTANCE_MAX = 1e5;
 // million times the distance of the band)
 const ZOOM_STEP = 1.05;
 const FAR_ZOOM_STEP = 1.15;
+// past the band the zoom eases with a spring (1 / seconds, see PivotCamera.zoomSpring): its bigger steps would jolt
+const FAR_ZOOM_SPRING = 9;
 // what it starts with: the pitch and the distance (the yaw is 0), and its lens. Also where a flight lands (flyTo)
 export const CAMERA_PITCH_START = -.7;
 export const CAMERA_DISTANCE_START = 1;
@@ -50,6 +52,12 @@ const PICK_GROUND_STEP = .01;
 const PICK_GROUND_MIN_STEP_M = 1;
 
 export type CameraView = { pitch: number; yaw: number; distance: number };
+
+/**
+ * The camera in a frame fixed to the earth, see MapCameraRig.earthView: the eye and the axes of the view (back is
+ * along the view, toward the eye), the tan of half the vertical fov, the aspect ratio and the radius of the ground.
+ */
+export type EarthView = { eye: Vec3; back: Vec3; right: Vec3; up: Vec3; tanHalf: number; aspect: number; surface: number };
 
 /**
  * The pitch, the yaw and the distance the orbit camera starts with: the ones of the URL where it has them. Without a
@@ -136,9 +144,42 @@ export default class MapCameraRig {
     return this.flight !== null;
   }
 
+  /**
+   * The camera in a frame fixed to the earth (world units from its center, in the axes of latLngToUnit): it stays put
+   * when the globe turns under the pivot (a pan of the globe, a flight) or the projection recenters, as the world
+   * position doesn't. In the 3D map the frame of the globe follows the pivot (syncGlobe), its flat ground is taken as
+   * the sphere's tangent plane there, at the pivot's height.
+   */
+  public get earthView(): EarthView {
+    const camera = this.camera, g = this.globe, r = globeRadius(this.projection);
+    // from the frame of the pivot (x east, y up, z south) into the earth's
+    const toEarth = (x: number, y: number, z: number): Vec3 => [0, 1, 2].map((i) => x * g.east[i] + y * g.up[i] - z * g.north[i]) as Vec3;
+    const back = camera.worldForward, right = camera.worldRight, up = camera.worldUp, d = camera.distance;
+    const ground = camera.pivot.position.y;
+    return {
+      // the pivot is at up * (r + its height)
+      eye: toEarth(back.x * d, back.y * d + ground + r, back.z * d),
+      back: toEarth(back.x, back.y, back.z),
+      right: toEarth(right.x, right.y, right.z),
+      up: toEarth(up.x, up.y, up.z),
+      tanHalf: Math.tan(camera.projection.FOV * .5),
+      aspect: camera.projection.aspectRatio,
+      surface: r + ground,
+    };
+  }
+
   /** Where the flight under way goes, null without one. */
   public get destination(): { lat: number; lng: number } | null {
     return this.flight ? { lat: this.flight.lat, lng: this.flight.lng } : null;
+  }
+
+  /**
+   * The place a flight from the 3D map leaves, while it climbs (up to its top), null else: the far map the 3D map fades
+   * into on the way up, see FarMap.update.
+   */
+  public get leaving(): { lat: number; lng: number } | null {
+    const f = this.flight;
+    return f && f.origin && f.t < f.top ? f.origin : null;
   }
 
   /**
@@ -175,6 +216,7 @@ export default class MapCameraRig {
       from, to, inMap, fromWorld: [pivot.x, pivot.z], toWorld: [target.x, target.z], d0, peak, d1,
       lat, lng, yaw0, yaw1, pitch0: rotation.eulerXY.x, pitch1: view.pitch, seconds, t: 0, onTop: inMap ? undefined : onTop, onArrive,
       farPitch0: this.far ? rotation.eulerXY.x : NaN, sight,
+      origin: this.far || inMap ? null : { lat: this.globe.lat, lng: this.globe.lng },
       // the part of the time going up: as much as its part of the way up and down (in log of the distance)
       top: doublings > 1e-9 ? Math.log2(peak / d0) / doublings : 0,
     };
@@ -408,6 +450,7 @@ export default class MapCameraRig {
       this.lockedEuler = euler;
       if (orbitKeys && !locked) this.orbitKeys.update(stick);
       this.camera.zoomStep = this.far ? FAR_ZOOM_STEP : ZOOM_STEP;
+      this.camera.zoomSpring = this.far ? FAR_ZOOM_SPRING : null;
       this.camera.customPan = this.far ? this.globePan : null;
       // before the update, which sees whether the camera changed
       if (!this.far) this.followGround();
@@ -671,6 +714,8 @@ type Flight = {
   farPitch0: number;
   // a flight from the globe view: where the place was on the screen, null where it wasn't in sight (see sightStart)
   sight: Sight | null;
+  // from the 3D map up onto the globe: the place it leaves (the pivot on the globe at the start), else null
+  origin: { lat: number; lng: number } | null;
   onTop?: () => void;
   onArrive?: () => void;
 };

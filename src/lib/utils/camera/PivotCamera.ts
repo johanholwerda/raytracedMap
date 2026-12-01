@@ -33,6 +33,14 @@ export default class PivotCamera extends Camera {
   protected distanceLimit: Vector2 = new Vector2(0, 1e20);
   //the distance is divided or multiplied by this per step of the scroll wheel
   public zoomStep: number = 1.05;
+  /**
+   * null: the distance eases to the zoom target (lerp, the speed jumps at each wheel step). A number (1 / seconds): a
+   * critically damped spring on the log of the distance, the speed builds up and dies down without jumps, wheel steps
+   * blend into one move (for a big zoomStep, where each step of the lerp shows as a jolt).
+   */
+  public zoomSpring: number | null = null;
+  //the speed of the zoom: the log of the distance per second
+  protected zoomVelocity: number = 0;
 
   protected pinching: boolean = false;
   protected pinchStart0: Vector2 = new Vector2();
@@ -106,6 +114,7 @@ export default class PivotCamera extends Camera {
 
   public set distance(value: number) {
     this._zoomTargetDistance = value;
+    this.zoomVelocity = 0;
     this.view.setPositionValues(0, 0, value);
   }
 
@@ -141,16 +150,53 @@ export default class PivotCamera extends Camera {
 
   //moves the camera towards the zoom target distance
   protected updateZoom() {
-    if (this.distance != this._zoomTargetDistance) {
-      const speed = Math.min(this.renderer.time.dt * 6, 1);
-      let d = lerp(this.distance, this._zoomTargetDistance, speed);
-      //snap when close, for the zooming getter to be useful
-      const ratio = this.distance / this._zoomTargetDistance;
-      if (ratio > 0.999 && ratio < 1.001) {
-        d = this._zoomTargetDistance;
-      }
-      this.view.setPositionValues(0, 0, d);
+    if (this.distance == this._zoomTargetDistance) {
+      this.zoomVelocity = 0;
+      return;
     }
+    if (this.zoomSpring !== null) {
+      this.updateZoomSpring(this.zoomSpring);
+      return;
+    }
+    const dt = this.renderer.time.dt;
+    const speed = Math.min(dt * 6, 1);
+    let d = lerp(this.distance, this._zoomTargetDistance, speed);
+    //snap when close, for the zooming getter to be useful
+    const ratio = this.distance / this._zoomTargetDistance;
+    if (ratio > 0.999 && ratio < 1.001) {
+      d = this._zoomTargetDistance;
+    }
+    //the speed it moves at, for a spring that takes over (zoomSpring) to go on from
+    this.zoomVelocity = dt > 0 ? Math.log(d / this.distance) / dt : 0;
+    this.view.setPositionValues(0, 0, d);
+  }
+
+  /**
+   * The critically damped spring of zoomSpring (omega, 1 / seconds) on the log of the distance, solved exactly for the
+   * frame: no overshoot while the target only moves one way. Snaps when close and slow, for the zooming getter.
+   */
+  private updateZoomSpring(omega: number) {
+    const dt = Math.min(this.renderer.time.dt, .1);
+    const target = Math.log(this._zoomTargetDistance);
+    const x0 = Math.log(this.distance) - target, v0 = this.zoomVelocity;
+    const e = Math.exp(-omega * dt), b = v0 + omega * x0;
+    const x = (x0 + b * dt) * e;
+    let v = (v0 - omega * b * dt) * e;
+    let d = Math.exp(target + x);
+    if (Math.abs(x) < 1e-3 && Math.abs(v) < 2e-2) {
+      d = this._zoomTargetDistance;
+      v = 0;
+    }
+    //turning back toward the target can overshoot a little: not past the limits
+    const limited = clamp(d, this.distanceLimit.x, this.distanceLimit.y);
+    if (limited !== d) {
+      d = limited;
+      v = 0;
+      //a pinch sets a target past them: it would never be reached, the zoom never end
+      this._zoomTargetDistance = clamp(this._zoomTargetDistance, this.distanceLimit.x, this.distanceLimit.y);
+    }
+    this.zoomVelocity = v;
+    this.view.setPositionValues(0, 0, d);
   }
 
   //rotates the pivot to the rotation of the rotation controller

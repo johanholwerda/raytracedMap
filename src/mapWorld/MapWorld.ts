@@ -15,6 +15,7 @@ import type { LatLngBounds } from './map/geo';
 import MapManager from './map/MapManager';
 import MapCameraRig, { CAMERA_DISTANCE_START, CAMERA_PITCH_START, yawAwayFromSun } from './camera/MapCameraRig';
 import MapRenderer from './rendering/MapRenderer';
+import ZoomBlur from './rendering/zoomBlur/ZoomBlur';
 import MapUrlSync from './MapUrlSync';
 import MapWorldBench from './debug/MapWorldBench';
 import MapWorldVideo from './debug/MapWorldVideo';
@@ -75,10 +76,13 @@ export default class MapWorld {
   private mapManager: MapManager;
   private cameraRig!: MapCameraRig;
   private mapRenderer!: MapRenderer;
+  // the motion blur of the zoom, over the 3D map and the far map
+  private zoomBlur!: ZoomBlur;
   private urlSync?: MapUrlSync;
   private picker!: BuildingPicker;
   private ui!: MapWorldUI;
-  // the map from far above, past the band of farMapCoords.ts. Made the first time the camera reaches the band: its atlas
+  // the map from far above, past the band of farMapCoords.ts. Made the first time the camera reaches the band (or a
+  // flight leaves the 3D map, see drawFarMap): its atlas
   // (128 MB) and workers cost nothing on a page that is never zoomed out
   private farMap: FarMap | null = null;
   // the names of the cities on the far map in its map style, made with it
@@ -86,8 +90,10 @@ export default class MapWorld {
   private canvasParent!: HTMLElement;
   // the farMapTiles param: the edges of its tiles drawn
   private farTiles?: ParamBool;
-  // the fade of the far map by the camera distance (farBandFade) in the last frame, see updateFarBand
-  private farBandFade: number = 0;
+  // the fade of the far map by the camera distance (farBandFade) in the last frame (-1: before the first), see updateFarBand
+  private farBandFade: number = -1;
+  // the camera went into the crossfade of the band zooming out (and hasn't zoomed back in): no 3D tiles load
+  private farLeaving: boolean = false;
   // the far map is held over the 3D map while its tiles load: 1 when the camera comes back from the far map, down to 0
   // once the 3D tiles of the view are there
   private farHold: number = 0;
@@ -194,6 +200,7 @@ export default class MapWorld {
     this.cameraRig = new MapCameraRig(this.renderer, map.projection, map.heightField, () => !map.elevationEnabled,
       (origin, direction) => map.buildingsEnabled ? this.mapRenderer.skyLightmap.cityScene.pick(origin, direction)?.t ?? null : null);
     this.mapRenderer = new MapRenderer(this.renderer, preloader, this.camera, map.projection, map.heightField);
+    this.zoomBlur = new ZoomBlur(this.renderer, this.mapRenderer.skyLightmap.blueNoise);
     this.mapRenderer.onViewDistanceMaxChange = (distance) => {
       this.cameraRig.updateFarPlane(distance);
       map.tileStreamer.setViewDistanceMax(distance);
@@ -371,6 +378,7 @@ export default class MapWorld {
     this.applyTimeOfDay();
 
     this.mapRenderer.initPasses(paramGroup);
+    this.zoomBlur.init(paramGroup);
     this.mapManager.tileStreamer.init(paramGroup);
     this.applyQuality();
 
@@ -440,8 +448,10 @@ export default class MapWorld {
    * Where the camera is in the band of the far map (see farMapCoords.ts): the 3D tiles stream below its end (a camera
    * past it would see more of them than can be loaded), and when the camera comes back from past it, far from the center
    * of the map, the map centers on the pivot (as a picked place: its tiles load there). Then the far map stays over the
-   * 3D map until the tiles of the view are there, and fades out. Returns the fade of the far map over the 3D map, and
-   * whether the 3D map draws (the far map doesn't cover it all).
+   * 3D map until the tiles of the view are there, and fades out. Zooming out the 3D tiles stop at the start of the
+   * crossfade already: their fetches and builds held back the far map's, it faded in without its detail (a flight from a
+   * random city). Zooming back in they stream again. Returns the fade of the far map over the 3D map, and whether the 3D
+   * map draws (the far map doesn't cover it all).
    */
   private updateFarBand(): { fade: number; draw3D: boolean } {
     const map = this.mapManager;
@@ -456,8 +466,12 @@ export default class MapWorld {
       }
       this.farHold = 1;
     }
+    // which way the camera goes through the crossfade (not on the first frame: a camera that starts in it, from the URL,
+    // loads its 3D tiles); standing still it keeps the way it went
+    if (bandFade <= 0) this.farLeaving = false;
+    else if (this.farBandFade >= 0 && bandFade !== this.farBandFade) this.farLeaving = bandFade > this.farBandFade;
     this.farBandFade = bandFade;
-    map.setStreaming3D(bandFade < 1);
+    map.setStreaming3D(bandFade < 1 && !this.farLeaving);
     if (bandFade >= 1) {
       this.farHold = 0;
     } else if (this.farHold > 0 && map.tileStreamer.isViewIdle()) {
@@ -501,6 +515,10 @@ export default class MapWorld {
     }
     this.drew3D = far.draw3D;
     this.drawFarMap(far.fade, far.draw3D);
+    // Over all of the frame. A zoom moves the camera, so the frame drew the canvas: the 3D map draws it every frame, the
+    // far map when the camera moved.
+    this.zoomBlur.update(this.cameraRig.earthView, this.renderer.time.dt, far.fade);
+    this.zoomBlur.draw();
     map.frameSubmitted();
 
     if (this.screenshotRequested) {
@@ -557,11 +575,16 @@ export default class MapWorld {
    * 3D map with the fade. Past the band (no 3D map) only when the view or its tiles changed: the canvas keeps the last.
    */
   private drawFarMap(fade: number, drew3D: boolean): void {
-    if (this.cameraRig.band <= 0 && fade <= 0) {
+    const rig = this.cameraRig;
+    const destination = rig.destination, origin = rig.leaving;
+    // a flight on its way up out of the 3D map: the tiles of the place it leaves load before it reaches the band
+    const before = rig.band <= 0 && fade <= 0;
+    if (before) {
       this.farDrawnFade = -1;
       this.farLabels?.update(() => null, 0, false);
-      return;
+      if (!origin) return;
     }
+    const flight = destination ? { destination, origin, viewFirst: origin !== null && rig.band < 1 } : null;
     const canvas = this.renderer.canvas;
     if (!this.farMap) {
       const map = this.mapManager;
@@ -578,8 +601,13 @@ export default class MapWorld {
     }
     const farMap = this.farMap;
     farMap.setShading(this.mapRenderer.farShading);
-    const changed = farMap.update(this.camera, this.cameraRig.globe, canvas.width, canvas.height, this.cameraRig.destination);
-    if (fade > 0 && (drew3D || changed || this.camera.changed || fade !== this.farDrawnFade)) {
+    const changed = farMap.update(this.camera, rig.globe, canvas.width, canvas.height, flight, !before);
+    if (before) {
+      this.renderer.finish();
+      return;
+    }
+    // also on the frame after a zoom blurred one, without a change: the canvas would keep the blurred image
+    if (fade > 0 && (drew3D || changed || this.camera.changed || this.zoomBlur.applied || fade !== this.farDrawnFade)) {
       farMap.draw(fade, farFogStrength(this.camera.distance), farAtmosphere(this.camera.distance, this.mapManager.projection));
       this.farDrawnFade = fade;
     } else if (fade <= 0) {
@@ -599,6 +627,7 @@ export default class MapWorld {
     this.urlSync?.destruct();
     this.mapManager.destruct();
     this.mapRenderer?.destruct();
+    this.zoomBlur?.destruct();
     this.farMap?.destruct();
     this.farLabels?.destruct();
   }

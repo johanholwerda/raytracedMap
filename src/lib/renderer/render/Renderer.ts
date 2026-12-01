@@ -248,6 +248,8 @@ export default class Renderer {
     this.context.configure({
       device: this.device,
       format: this.options.format,
+      // COPY_SRC: a pass can read what the frame drew so far, like the zoom blur of the map
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
     });
 
     this.profiler.init(this.device, canvasParent);

@@ -172,6 +172,12 @@ type Sources = { vector: [number, number, number]; dem: [number, number, number]
 type VectorSource = { state: 'loading' | 'ready' | 'empty' | 'failed'; mesh: Mesh | null; borders: Mesh | null; used: number; failedAt: number };
 /** An elevation tile: its heights (null: none there, flat). */
 type DemSource = { state: 'loading' | 'ready' | 'failed'; texture: Texture2D | null; used: number; failedAt: number };
+/**
+ * A flight under way (MapCameraRig.flyTo), for the order the tiles load in (see update). destination: where it goes.
+ * origin: the place it leaves while it climbs out of the 3D map (null after): what the 3D map fades into. viewFirst:
+ * the tiles of the view before the destination's (in the crossfade, where the view is the one faded into).
+ */
+export type FarFlight = { destination: { lat: number; lng: number }; origin: { lat: number; lng: number } | null; viewFirst: boolean };
 /** The camera of a frame relative to the pivot on the globe (see setView). */
 type FarView = {
   globe: GlobeFrame; eye: Vec3; forward: Vec3; right: Vec3; up: Vec3; tanHalf: number; aspect: number; radius: number;
@@ -389,17 +395,22 @@ export default class FarMap {
   /**
    * The tiles of the view of the camera on the globe (selectTiles), what is asked of the workers, what is baked, and
    * the table the composite finds them in. Returns whether what draw shows changed: new tiles.
-   * destination: where a flight goes (MapCameraRig.destination): its tiles are asked for and baked first, after the
-   * base levels, coarse before fine (the way the camera comes down), so they are there when it arrives.
+   * flight: a flight under way. The tiles of the place it leaves first (before the base levels: those are 42 jobs, the
+   * crossfade came before they were done and showed only them), while it climbs out of the 3D map: the crossfade fades
+   * into them, and they are few. Then the base levels, those of the view in the crossfade (viewFirst),
+   * then those of the destination, coarse before fine (the way the camera comes down), so they are there when it
+   * arrives, then the rest of the view.
+   * view: false before the band (the 3D map only, a flight on its way up): only the base levels and the flight's
+   * tiles, the view there would want the finest level all over the 3D map.
    */
   public update(camera: MapCamera, globe: GlobeFrame, canvasWidth: number, canvasHeight: number,
-    destination: { lat: number; lng: number } | null = null): boolean {
+    flight: FarFlight | null = null, view = true): boolean {
     this.frame++;
     this.setView(camera, globe, canvasWidth, canvasHeight);
-    const leaves = this.selectTiles();
+    const leaves = view ? this.selectTiles() : [];
     // too many tiles for the atlas: coarser ones from the next frame on, back to the finest when there is room again
     if (leaves.length > this.slotCount * VIEW_SLOTS) this.lodBias += .25;
-    else if (leaves.length < this.slotCount * VIEW_SLOTS * .5) this.lodBias = Math.max(this.lodBias - .05, 0);
+    else if (view && leaves.length < this.slotCount * VIEW_SLOTS * .5) this.lodBias = Math.max(this.lodBias - .05, 0);
 
     // the tiles wanted, in the order they are asked for and baked: the base levels, then nearest first, coarse before
     // fine at the same distance (the ancestors of the tiles in view, with the distance of their nearest one: the
@@ -422,11 +433,24 @@ export default class FarMap {
       }
     }
     let order = [...wanted.values()].sort((a, b) => a[3] - b[3] || a[0] - b[0]);
-    if (destination) {
-      const first = this.destinationTiles(destination.lat, destination.lng);
-      const keys = new Set(first.map(([z, x, y]) => key(z, x, y)));
-      order = [...order.filter((t) => t[0] <= BASE_LEVEL_MAX), ...first,
-        ...order.filter((t) => t[0] > BASE_LEVEL_MAX && !keys.has(key(t[0], t[1], t[2])))];
+    if (flight) {
+      const base = order.filter((t) => t[0] <= BASE_LEVEL_MAX);
+      const rest = order.filter((t) => t[0] > BASE_LEVEL_MAX);
+      const origin = flight.origin ? this.destinationTiles(flight.origin.lat, flight.origin.lng) : [];
+      const groups = flight.viewFirst
+        ? [origin, base, rest, this.destinationTiles(flight.destination.lat, flight.destination.lng)]
+        : [origin, base, this.destinationTiles(flight.destination.lat, flight.destination.lng), rest];
+      // each tile once, where it first comes
+      const seen = new Set<string>();
+      order = [];
+      for (const group of groups) {
+        for (const t of group) {
+          const k = key(t[0], t[1], t[2]);
+          if (seen.has(k)) continue;
+          seen.add(k);
+          order.push(t);
+        }
+      }
     }
     for (const [z, x, y] of order) {
       const entry = this.entries.get(key(z, x, y));
@@ -466,7 +490,7 @@ export default class FarMap {
     return this.baked > 0;
   }
 
-  /** The tiles of the place a flight goes to, coarse before fine (see DESTINATION_LEVEL_MAX). z, x, y and 0. */
+  /** The tiles of the place a flight goes to (or leaves), coarse before fine (see DESTINATION_LEVEL_MAX). z, x, y and 0. */
   private destinationTiles(lat: number, lng: number): [number, number, number, number][] {
     const tiles: [number, number, number, number][] = [];
     const rad = Math.max(Math.min(lat, 85.05), -85.05) * Math.PI / 180;
