@@ -6,6 +6,7 @@ import { triangulate, Triangles } from '../map/triangulate';
 import { classifyFill, classifyLine, FILL_LAYERS, LINE_LAYERS, WORLD_LAYER_KEYS, type Props } from '../map/worldGeometryCore';
 import { terrariumUrl } from '../map/terrariumUrl';
 import { fetchCounted, setNetReporter, type NetSnapshot } from '../debug/netStats';
+import { EARTH_CIRCUMFERENCE_M, mercatorLat, TILE_TEXELS } from './farMapCoords';
 
 /*
 The far map's worker (see FarMap): what a tile of the far map is baked from, off the main thread. Fetches and builds,
@@ -15,8 +16,8 @@ several jobs at once (the fetches are what they wait for).
   vertex, the layers bottom first: a quad over the tile (GROUND_LAYER), WORLD_LAYER_KEYS, then the roofs of the
   buildings (ROOF_LAYER). The same classes as the 3D map (classifyFill, classifyLine of worldGeometryCore.ts), the lines
   as ribbons of their width in meters. Not draped on the ground: from above the heights don't matter. And apart from
-  those the borders of the countries and the states (not the ones at sea), for the map style only: ribbons
-  BORDER_TEXELS wide at the level of the tile, the layer BORDER_COUNTRY or BORDER_STATE.
+  those (when the job asks for them) the borders of the countries and the states (not the ones at sea), for the map
+  style only: ribbons BORDER_TEXELS wide at the level of the tile, the layer BORDER_COUNTRY or BORDER_STATE.
 - dem: a terrarium elevation tile (the same source as ElevationService) as heights in m, with a border of 1 pixel for
   the normals at its edges, carried on from its own edge (the height 2 * edge - inside: the slope at the edge goes on).
   It was a pixel of its 8 neighbours, which tripled the tiles downloaded (the tiles of a level of the far map are a
@@ -34,16 +35,13 @@ export const BORDER_STATE = 1;
 // the width of a border in texels of the tile (TILE_TEXELS across), by its layer, and the zoom the states start at
 const BORDER_TEXELS = [2.4, 1.3];
 const STATE_BORDER_ZOOM_MIN = 4;
-const TILE_TEXELS = 256;
 /** The pixels of an elevation tile across. */
 export const DEM_SIZE = 256;
 /** The heights of a dem job across: the tile and a border of a pixel. */
 export const DEM_BORDERED = DEM_SIZE + 2;
 
-const EARTH_CIRCUMFERENCE_M = 40075016.686;
-
 export type FarWorkerRequest =
-  | { type: 'vector'; id: number; url: string; z: number; x: number; y: number; buildings: boolean }
+  | { type: 'vector'; id: number; url: string; z: number; x: number; y: number; buildings: boolean; borders: boolean }
   | { type: 'dem'; id: number; z: number; x: number; y: number };
 
 /**
@@ -128,7 +126,7 @@ function pack(layers: LayerMesh[], order: number[]): { vertices: Float32Array; i
   return { vertices, indices };
 }
 
-function buildVector(bytes: Uint8Array, z: number, y: number, buildings: boolean):
+function buildVector(bytes: Uint8Array, z: number, y: number, buildings: boolean, withBorders: boolean):
   { vertices: Float32Array; indices: Uint32Array; borderVertices: Float32Array; borderIndices: Uint32Array } {
   const vt = new VectorTile(new PbfReader(bytes));
   const layers: LayerMesh[] = [];
@@ -169,7 +167,7 @@ function buildVector(bytes: Uint8Array, z: number, y: number, buildings: boolean
 
   // the width of the lines in tile units: meters over the size of the tile at its middle
   const n = Math.pow(2, z);
-  const midLat = Math.atan(Math.sinh(Math.PI * (1 - 2 * (y + .5) / n)));
+  const midLat = mercatorLat((y + .5) / n);
   const tileMeters = EARTH_CIRCUMFERENCE_M * Math.cos(midLat) / n;
   for (const name of LINE_LAYERS) {
     const layer = vt.layers[name];
@@ -205,9 +203,9 @@ function buildVector(bytes: Uint8Array, z: number, y: number, buildings: boolean
     }
   }
 
-  // the borders: states under the countries
+  // the borders: states under the countries. Only when the far map draws them (MAP_BORDERS of FarMap)
   const borders = [new LayerMesh(), new LayerMesh()];
-  const boundary = vt.layers.boundary;
+  const boundary = withBorders ? vt.layers.boundary : undefined;
   if (boundary) {
     const extent = boundary.extent || 4096;
     for (let i = 0; i < boundary.length; i++) {
@@ -249,7 +247,7 @@ async function vectorJob(job: Extract<FarWorkerRequest, { type: 'vector' }>): Pr
       times: { fetchMs: fetched - start, buildMs: 0, bytes: 0 } });
     return;
   }
-  const { vertices, indices, borderVertices, borderIndices } = buildVector(bytes, job.z, job.y, job.buildings);
+  const { vertices, indices, borderVertices, borderIndices } = buildVector(bytes, job.z, job.y, job.buildings, job.borders);
   const times = { fetchMs: fetched - start, buildMs: performance.now() - fetched, bytes: bytes.length };
   ctx.postMessage({ id: job.id, type: 'vector', vertices, indices, borderVertices, borderIndices, empty: false, times },
     [vertices.buffer, indices.buffer, borderVertices.buffer, borderIndices.buffer]);

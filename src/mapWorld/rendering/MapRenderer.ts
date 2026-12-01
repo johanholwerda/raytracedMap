@@ -201,9 +201,10 @@ export default class MapRenderer {
 
   /**
    * What the deferred shading lights the ground with and puts it on the screen with, for the far map to bake its tiles
-   * the same (see FarMap.setShading). The sky is updated in render: before its first frame, after a change of the sun.
+   * the same (see FarMap.setShading). Updates the sky first, as render does (the far map draws without the 3D map too):
+   * before its first frame, after a change of the sun.
    */
-  public get farShading(): FarMapShading {
+  public updateFarShading(): FarMapShading {
     const display = { exposure: this.exposure.value, contrast: this.contrast.value, toneMap: this.toneMap.value };
     // as render does: the map draws again when the sky changed
     if (this.sky.update(this.sun.lightDir, display)) this.dirty = true;

@@ -17,7 +17,8 @@
 // mixed by fade with its own.
 // Out: the color with alpha fade (1 in the holes), blended over the 3D map in the band.
 // Needs toneMap.wgsl and skyAtmosphere.wgsl (getSkyFogColor, toDisplay), with the uniforms and skyBuffer they read,
-// and farLightEncoding.wgsl.
+// farLightEncoding.wgsl, and the constants of FarMap (FAR_CONSTANTS): TILE_TEXELS, LEVEL_MAX, HASH_SIZE, HASH_PROBES
+// and EARTH_CIRCUMFERENCE_M.
 
 struct VertexInput {
   @location(0) position : vec3<f32>,
@@ -96,13 +97,7 @@ struct Uniforms {
 // the 3D map's gBuffer, x 0 (SURFACE_NONE) where it has no surface (see mapGBufferPacking.wgsl)
 @group(0) @binding(6) var gBufferTexture : texture_2d<u32>;
 
-const TILE_TEXELS = 256.;
-const LEVEL_MAX = 17;
-const HASH_SIZE = 4096u;
-const HASH_PROBES = 16u;
 const PI = 3.14159265;
-// the circumference of the earth (m) as farMapCoords.ts has it
-const EARTH_CIRCUMFERENCE_M = 40030173.6;
 // the air: its color, and the height (in radii) the glow around the globe fades over
 const AIR_COLOR = vec3<f32>(.42, .64, 1.);
 const AIR_HEIGHT = .03;
@@ -135,9 +130,9 @@ fn findTile(z : u32, x : u32, y : u32) -> i32 {
 }
 
 // The color at the point a (whole tiles of LEVEL_MAX, x wrapped) + f (the part of a tile) at the level, or of its
-// nearest ancestor in the atlas; alpha 0 where none is
-fn sampleLevel(level : i32, a : vec2<i32>, f : vec2<f32>) -> vec4<f32> {
-  for (var z = level; z >= 0; z--) {
+// nearest ancestor in the atlas down to the level minLevel; alpha 0 where none is
+fn sampleLevel(level : i32, minLevel : i32, a : vec2<i32>, f : vec2<f32>) -> vec4<f32> {
+  for (var z = level; z >= minLevel; z--) {
     let shift = u32(LEVEL_MAX - z);
     let tile = a >> vec2(shift);
     let slot = findTile(u32(z), u32(tile.x), u32(tile.y));
@@ -150,9 +145,13 @@ fn sampleLevel(level : i32, a : vec2<i32>, f : vec2<f32>) -> vec4<f32> {
     // inside the slot: the filter doesn't reach into the next one
     let texel = corner + clamp(inTile * TILE_TEXELS, vec2(.5), vec2(TILE_TEXELS - .5));
     let uv = texel / uniforms.atlasSize;
-    // the linear light of the tile (see farLightEncoding.wgsl) on the screen as the 3D map puts it there
-    let light = decodeLight(textureSampleLevel(atlas, atlasSampler, uv, 0.).rgb);
-    var c = toDisplay(light, uniforms.boost, uniforms.displayContrast, uniforms.displayToneMap > .5);
+    // the linear light of the tile (see farLightEncoding.wgsl) on the screen as the 3D map puts it there; not in the
+    // map style only (zoomed out far), mix leaves none of it there
+    var c = vec3<f32>(0.);
+    if (uniforms.mapStyle < 1.) {
+      let light = decodeLight(textureSampleLevel(atlas, atlasSampler, uv, 0.).rgb);
+      c = toDisplay(light, uniforms.boost, uniforms.displayContrast, uniforms.displayToneMap > .5);
+    }
     if (uniforms.mapStyle > 0.) {
       c = mix(c, textureSampleLevel(styleAtlas, atlasSampler, uv, 0.).rgb, uniforms.mapStyle);
     }
@@ -225,11 +224,18 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
     let level = clamp(log2(EARTH_CIRCUMFERENCE_M * cos(lat) / (TILE_TEXELS * texelMeters)), 0., f32(LEVEL_MAX));
     let l0 = min(i32(floor(level)), LEVEL_MAX - 1);
     let blend = level - f32(l0);
-    let c0 = sampleLevel(l0, a, f);
-    let c1 = sampleLevel(l0 + 1, a, f);
-    color = mix(c0.rgb, c1.rgb, blend);
-    if (c0.a == 0.) {
-      color = select(uniforms.spaceColor, c1.rgb, c1.a > 0.);
+    let c0 = sampleLevel(l0, 0, a, f);
+    // the finer level only from its own tile: the nearest ancestor it would fall back to is the one of c0
+    var c1 = vec4<f32>(0.);
+    if (blend > 0. || c0.a == 0.) {
+      c1 = sampleLevel(l0 + 1, l0 + 1, a, f);
+    }
+    if (c1.a == 0.) {
+      color = select(uniforms.spaceColor, c0.rgb, c0.a > 0.);
+    } else if (c0.a == 0.) {
+      color = c1.rgb;
+    } else {
+      color = mix(c0.rgb, c1.rgb, blend);
     }
   }
   // the air over the rim of the globe, more the more slant the view through it

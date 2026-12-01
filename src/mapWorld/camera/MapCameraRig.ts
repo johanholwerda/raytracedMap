@@ -193,7 +193,7 @@ export default class MapCameraRig {
   /**
    * Flies the camera to lat / lng, landing on the view (the pitch and the yaw of the 3D map there, the distance): up,
    * over the globe and down, the way flown while high, in log of the distance (flyTo of a slippy map). From the 3D map
-   * it first goes up out of it, down again the map centers on the place (MapWorld.updateFarBand). A short way from
+   * it first goes up out of it, down again the map centers on the place (FarMapLayer.updateBand). A short way from
    * the 3D map stays in it. Ends at the place, or when the user turns the wheel or presses on the map.
    * onTop: called at the top of the flight, on the globe, where a change of the light doesn't show on the 3D map (at
    * once for a way that stays in the 3D map; not when the flight ends before its top)

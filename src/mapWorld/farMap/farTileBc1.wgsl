@@ -3,12 +3,10 @@
 // the way). The 2 colors are the ends of the texels along the axis they spread most along (the principal axis of their
 // covariance, by power iteration), drawn in by 1/16 of the span: then the end colors fit the texels near them better.
 // Each texel takes the nearest of the 4. Out: per block 2 words as BC1 has them, the blocks row by row.
+// Needs the constants of FarMap (FAR_CONSTANTS): TILE_BLOCKS, the blocks of a tile across.
 
 @group(0) @binding(0) var source : texture_2d<f32>;
 @group(0) @binding(1) var<storage, read_write> blocks : array<vec2<u32>>;
-
-// the blocks of a tile across (256 texels / 4)
-const BLOCKS = 64u;
 
 fn to565(c : vec3<f32>) -> u32 {
   let q = vec3<u32>(round(clamp(c, vec3(0.), vec3(1.)) * vec3(31., 63., 31.)));
@@ -21,7 +19,7 @@ fn from565(v : u32) -> vec3<f32> {
 
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) id : vec3<u32>) {
-  if (id.x >= BLOCKS || id.y >= BLOCKS) {
+  if (id.x >= TILE_BLOCKS || id.y >= TILE_BLOCKS) {
     return;
   }
   var c : array<vec3<f32>, 16>;
@@ -62,7 +60,7 @@ fn main(@builtin(global_invocation_id) id : vec3<u32>) {
   var q1 = to565(mean + axis * (tMin + inset));
   if (q0 == q1) {
     // one color: every texel the first
-    blocks[id.y * BLOCKS + id.x] = vec2<u32>(q0 | (q1 << 16u), 0u);
+    blocks[id.y * TILE_BLOCKS + id.x] = vec2<u32>(q0 | (q1 << 16u), 0u);
     return;
   }
   // the first color the larger: the mode of 4 colors (not 3 and transparent)
@@ -88,5 +86,5 @@ fn main(@builtin(global_invocation_id) id : vec3<u32>) {
     }
     bits |= best << (i * 2u);
   }
-  blocks[id.y * BLOCKS + id.x] = vec2<u32>(q0 | (q1 << 16u), bits);
+  blocks[id.y * TILE_BLOCKS + id.x] = vec2<u32>(q0 | (q1 << 16u), bits);
 }

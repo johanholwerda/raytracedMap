@@ -36,10 +36,23 @@ export const RECENTER_DISTANCE = 5;
 export const EARTH_RADIUS_M = 6371008.8;
 /** Of the sphere: the circumference (m), as Web Mercator has it at the equator. */
 export const EARTH_CIRCUMFERENCE_M = 2 * Math.PI * EARTH_RADIUS_M;
+/** The texels of a tile of the far map across (FarMap), the same as the pixels of an elevation tile. */
+export const TILE_TEXELS = 256;
 
-function smoothstep(a: number, b: number, x: number): number {
+/** 0 at a, 1 at b, smooth between (a may be more than b: then it falls). */
+export function smoothstep(a: number, b: number, x: number): number {
   const t = Math.min(Math.max((x - a) / (b - a), 0), 1);
   return t * t * (3 - 2 * t);
+}
+
+/** The Web Mercator y of a latitude (radians): 0 at the top of the tiles (85.05 degrees north), 1 at the bottom. */
+export function mercatorY(lat: number): number {
+  return (1 - Math.asinh(Math.tan(lat)) / Math.PI) / 2;
+}
+
+/** The latitude (radians) at the Web Mercator y, see mercatorY. */
+export function mercatorLat(y: number): number {
+  return Math.atan(Math.sinh(Math.PI * (1 - 2 * y)));
 }
 
 /** Where the camera distance is in the band: 0 at its start (and below), 1 at its end (and above). */
