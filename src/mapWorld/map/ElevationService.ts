@@ -4,6 +4,7 @@ import { tileToLatLon, type TileCoord } from './geo';
 import { demPixelMeters, removeDemSpikes } from './demSpikes';
 import { COARSE_ZOOM, correctArcticDem, mayBeArcticDem } from './arcticDem';
 import { terrariumUrl } from './terrariumUrl';
+import { fetchCounted } from '../debug/netStats';
 
 /*
 The height of the ground, from the terrarium elevation tiles of the AWS Open Data terrain tiles (Mapzen, Tilezen joerd):
@@ -278,10 +279,9 @@ export default class ElevationService {
 
 /** The heights (m) of the terrarium tile z/x/y, clamped to the sea level. Null where there is none, rejects on a network error. */
 async function fetchHeights(z: number, x: number, y: number): Promise<Float32Array | null> {
-  const response = await fetch(terrariumUrl(z, x, y));
-  if (response.status === 404 || response.status === 403) return null;
-  if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
-  const png = await decodePngRgba8(await response.arrayBuffer());
+  const data = await fetchCounted('elevation', terrariumUrl(z, x, y), [403, 404]);
+  if (!data) return null;
+  const png = await decodePngRgba8(data);
   if (png.width !== DEM_SIZE || png.height !== DEM_SIZE) throw new Error(`elevation tile ${z}/${x}/${y} is ${png.width} x ${png.height}`);
   const heights = new Float32Array(DEM_SIZE * DEM_SIZE);
   const d = png.data;

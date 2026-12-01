@@ -28,7 +28,8 @@ import type TerrainLayerBuffer from '../rendering/TerrainLayerBuffer';
 import { jobClock } from './jobTimes';
 import type { JobTimes } from './jobTimes';
 import { GRID_VERTEX_FLOATS, TERRAIN_LOD_MAX } from './terrainGrid';
-import TileStreamerOverlay, { type TileJobRecord, type TileStreamerStats } from '../debug/TileStreamerOverlay';
+import TileStreamerOverlay, { type FarMapStats, type TileJobRecord, type TileStreamerStats } from '../debug/TileStreamerOverlay';
+import { netTotals } from '../debug/netStats';
 
 /** What the streamer needs to request tiles and have them built: nothing of the GPU, see WorldTileStreamer.prefetch. */
 export type WorldTileStreamerConfig = {
@@ -317,6 +318,8 @@ export default class WorldTileStreamer {
   private lastJob: TileJobRecord | null = null;
   private recentJobs: TileJobRecord[] = [];
   private static readonly RECENT_JOBS = 32;
+  /** The globe's part of the overlay (FarMap.getOverlayStats), set by MapWorld: it has its own tiles and workers. */
+  public farMapStats: (() => FarMapStats | null) | null = null;
   // of the last streamTiles: the tile around the pivot and the rings of the buildings, for the tiles in view
   private streamCenter: TileCoord | null = null;
   private cityRadius = 0;
@@ -657,6 +660,7 @@ export default class WorldTileStreamer {
     let cityMeshes = 0;
     for (const tile of this.loadedCityTiles.values()) cityMeshes += tile.bytes;
     return {
+      streaming: this.terrainStreamingEnabled || this.cityStreamingEnabled,
       idle: this.isIdle(),
       filling: this.filling,
       queuedView: this.fetchQueue.length - queued,
@@ -682,6 +686,8 @@ export default class WorldTileStreamer {
       cityTrace: [(this.cityScene?.usedVec4s ?? 0) * 16, this.cityScene?.capacityBytes ?? 0],
       last: this.lastJob,
       recent: this.recentJobs,
+      far: this.farMapStats?.() ?? null,
+      net: netTotals(),
     };
   }
 

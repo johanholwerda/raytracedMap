@@ -1,4 +1,5 @@
-import type { FarWorkerReply, FarWorkerRequest } from './farMapWorker';
+import type { FarWorkerMessage, FarWorkerReply, FarWorkerRequest } from './farMapWorker';
+import { receiveNetSnapshot } from '../debug/netStats';
 
 // Distributes jobs without an id (the pool gives them one)
 type Job = FarWorkerRequest extends infer R ? R extends { id: number } ? Omit<R, 'id'> : never : never;
@@ -16,7 +17,9 @@ export default class FarMapWorkers {
   constructor(count: number) {
     for (let i = 0; i < count; i++) {
       const worker = new Worker(new URL('./farMapWorker.ts', import.meta.url), { type: 'module' });
-      worker.onmessage = (e: MessageEvent<FarWorkerReply>) => {
+      const realm = `farMap${i}`;
+      worker.onmessage = (e: MessageEvent<FarWorkerMessage>) => {
+        if (e.data.type === 'net') return receiveNetSnapshot(realm, e.data.net);
         const job = this.pending.get(e.data.id);
         if (!job) return;
         this.pending.delete(e.data.id);
@@ -31,6 +34,10 @@ export default class FarMapWorkers {
   /** The jobs under way. */
   public get inFlight(): number {
     return this.pending.size;
+  }
+
+  public get size(): number {
+    return this.workers.length;
   }
 
   public run(job: Job): Promise<FarWorkerReply> {

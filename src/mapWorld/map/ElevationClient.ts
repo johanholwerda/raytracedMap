@@ -1,6 +1,7 @@
 import { ELEVATION_ZOOM } from './ElevationService';
 import type { FetchWorkerEvent, FetchWorkerMessage } from './tileFetchWorker';
 import type { TileCoord } from './geo';
+import { receiveNetSnapshot } from '../debug/netStats';
 
 /**
  * The main thread's side of the elevation: the elevation tiles are fetched, decoded and kept in the tile fetch worker
@@ -26,7 +27,9 @@ export default class ElevationClient {
     this.worker = new Worker(new URL('./tileFetchWorker.ts', import.meta.url), { type: 'module' });
     this.worker.onmessage = (e: MessageEvent<FetchWorkerEvent>) => {
       const msg = e.data;
-      if (msg.type === 'range') {
+      if (msg.type === 'net') {
+        receiveNetSnapshot('tileFetch', msg.net);
+      } else if (msg.type === 'range') {
         this.ranges.set(`${msg.x}/${msg.y}`, [msg.min, msg.max]);
         if (this.ranges.size > ElevationClient.RANGES_MAX) this.ranges.delete(this.ranges.keys().next().value as string);
       } else if (msg.lat === this.originLat && msg.lng === this.originLng) {

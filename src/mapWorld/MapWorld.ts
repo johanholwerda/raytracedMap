@@ -232,6 +232,8 @@ export default class MapWorld {
       sunGround: view.geometry.sunGroundBuffer,
       flatLayers: () => view.geometry.flatLayersWanted,
     });
+    // the globe's tiles in the streamer's overlay: they have their own workers (FarMap)
+    map.tileStreamer.farMapStats = () => this.farMap?.getOverlayStats() ?? null;
 
     const { urlCamera, city, time } = await tilesStarted;
     // not in a bench: its frames have to compare between runs

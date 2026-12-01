@@ -5,6 +5,7 @@ import { classifyPolygons, readRings, TileFeatures, type TileProjector } from '.
 import { triangulate, Triangles } from '../map/triangulate';
 import { classifyFill, classifyLine, FILL_LAYERS, LINE_LAYERS, WORLD_LAYER_KEYS, type Props } from '../map/worldGeometryCore';
 import { terrariumUrl } from '../map/terrariumUrl';
+import { fetchCounted, setNetReporter, type NetSnapshot } from '../debug/netStats';
 
 /*
 The far map's worker (see FarMap): what a tile of the far map is baked from, off the main thread. Fetches and builds,
@@ -45,20 +46,29 @@ export type FarWorkerRequest =
   | { type: 'dem'; id: number; z: number; x: number; y: number };
 
 /**
+ * What a job took in the worker, for the overlay: ms to fetch its data (a dem job: its tile and the 8 around it, those
+ * in the cache at once), ms to build from it, and the bytes of the vector tile (0 for a dem job).
+ */
+export type FarJobTimes = { fetchMs: number; buildMs: number; bytes: number };
+
+/**
  * vector: vertices x, y, layer (floats), triangles in layer order; the borders the same. empty: the server has no tile
  * there.
  * dem: DEM_BORDERED^2 heights (m, row 0 the north border), null where there is no elevation tile (the sea).
  */
 export type FarWorkerReply =
-  | { id: number; type: 'vector'; vertices: Float32Array; indices: Uint32Array; borderVertices: Float32Array; borderIndices: Uint32Array; empty: boolean }
-  | { id: number; type: 'dem'; heights: Float32Array | null }
+  | { id: number; type: 'vector'; vertices: Float32Array; indices: Uint32Array; borderVertices: Float32Array; borderIndices: Uint32Array; empty: boolean; times: FarJobTimes }
+  | { id: number; type: 'dem'; heights: Float32Array | null; times: FarJobTimes }
   | { id: number; type: 'error'; error: string };
+/** A reply, or the counts of the fetches of the worker (see netStats.ts). */
+export type FarWorkerMessage = FarWorkerReply | { type: 'net'; net: NetSnapshot };
 
 type WorkerCtx = {
   onmessage: ((e: MessageEvent<FarWorkerRequest>) => void) | null;
-  postMessage(message: FarWorkerReply, transfer?: Transferable[]): void;
+  postMessage(message: FarWorkerMessage, transfer?: Transferable[]): void;
 };
 const ctx = self as unknown as WorkerCtx;
+setNetReporter((net) => ctx.postMessage({ type: 'net', net }));
 
 // --- vector tiles ----------------------------------------------------------------
 
@@ -228,21 +238,19 @@ function buildVector(bytes: Uint8Array, z: number, y: number, buildings: boolean
 }
 
 async function vectorJob(job: Extract<FarWorkerRequest, { type: 'vector' }>): Promise<void> {
-  const response = await fetch(job.url);
-  const empty = () => ctx.postMessage({ id: job.id, type: 'vector', vertices: new Float32Array(0), indices: new Uint32Array(0),
-    borderVertices: new Float32Array(0), borderIndices: new Uint32Array(0), empty: true });
-  if (response.status === 404 || response.status === 204) {
-    empty();
-    return;
-  }
-  if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
-  const bytes = new Uint8Array(await response.arrayBuffer());
+  const start = performance.now();
+  const data = await fetchCounted('globeTiles', job.url, [204, 404]);
+  const fetched = performance.now();
+  const bytes = new Uint8Array(data ?? new ArrayBuffer(0));
   if (bytes.length === 0) {
-    empty();
+    ctx.postMessage({ id: job.id, type: 'vector', vertices: new Float32Array(0), indices: new Uint32Array(0),
+      borderVertices: new Float32Array(0), borderIndices: new Uint32Array(0), empty: true,
+      times: { fetchMs: fetched - start, buildMs: 0, bytes: 0 } });
     return;
   }
   const { vertices, indices, borderVertices, borderIndices } = buildVector(bytes, job.z, job.y, job.buildings);
-  ctx.postMessage({ id: job.id, type: 'vector', vertices, indices, borderVertices, borderIndices, empty: false },
+  const times = { fetchMs: fetched - start, buildMs: performance.now() - fetched, bytes: bytes.length };
+  ctx.postMessage({ id: job.id, type: 'vector', vertices, indices, borderVertices, borderIndices, empty: false, times },
     [vertices.buffer, indices.buffer, borderVertices.buffer, borderIndices.buffer]);
 }
 
@@ -261,10 +269,9 @@ function loadDem(z: number, x: number, y: number): Promise<Float32Array | null> 
     return cached;
   }
   const promise = (async () => {
-    const response = await fetch(terrariumUrl(z, x, y));
-    if (response.status === 404 || response.status === 403) return null;
-    if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
-    const png = await decodePngRgba8(await response.arrayBuffer());
+    const data = await fetchCounted('globeElevation', terrariumUrl(z, x, y), [403, 404]);
+    if (!data) return null;
+    const png = await decodePngRgba8(data);
     if (png.width !== DEM_SIZE || png.height !== DEM_SIZE) throw new Error(`elevation tile ${key} is ${png.width} x ${png.height}`);
     const heights = new Float32Array(DEM_SIZE * DEM_SIZE);
     const d = png.data;
@@ -279,6 +286,7 @@ function loadDem(z: number, x: number, y: number): Promise<Float32Array | null> 
 }
 
 async function demJob(job: Extract<FarWorkerRequest, { type: 'dem' }>): Promise<void> {
+  const start = performance.now();
   const n = 1 << job.z;
   const wrap = (x: number) => ((x % n) + n) % n;
   // the tile and its 8 neighbours, by (dy + 1) * 3 + dx + 1: none past the poles
@@ -286,9 +294,10 @@ async function demJob(job: Extract<FarWorkerRequest, { type: 'dem' }>): Promise<
     const y = job.y + dy;
     return y < 0 || y >= n ? Promise.resolve(null) : loadDem(job.z, wrap(job.x + dx), y);
   })));
+  const fetched = performance.now();
   const center = tiles[4];
   if (!center) {
-    ctx.postMessage({ id: job.id, type: 'dem', heights: null });
+    ctx.postMessage({ id: job.id, type: 'dem', heights: null, times: { fetchMs: fetched - start, buildMs: 0, bytes: 0 } });
     return;
   }
   const out = new Float32Array(DEM_BORDERED * DEM_BORDERED);
@@ -311,7 +320,8 @@ async function demJob(job: Extract<FarWorkerRequest, { type: 'dem' }>): Promise<
       out[j * DEM_BORDERED + i] = tile[py * DEM_SIZE + px];
     }
   }
-  ctx.postMessage({ id: job.id, type: 'dem', heights: out }, [out.buffer]);
+  const times = { fetchMs: fetched - start, buildMs: performance.now() - fetched, bytes: 0 };
+  ctx.postMessage({ id: job.id, type: 'dem', heights: out, times }, [out.buffer]);
 }
 
 ctx.onmessage = (e: MessageEvent<FarWorkerRequest>) => {

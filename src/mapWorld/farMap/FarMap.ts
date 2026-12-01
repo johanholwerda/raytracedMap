@@ -17,7 +17,8 @@ import type MapProjection from '../map/MapProjection';
 import type OpenFreeMapTileService from '../map/OpenFreeMapTileService';
 import { EARTH_CIRCUMFERENCE_M, globeRadius, latLngToUnit, type GlobeFrame, type Vec3 } from './farMapCoords';
 import FarMapWorkers from './FarMapWorkers';
-import { DEM_BORDERED, DEM_SIZE, GROUND_LAYER, ROOF_LAYER } from './farMapWorker';
+import { DEM_BORDERED, DEM_SIZE, GROUND_LAYER, ROOF_LAYER, type FarWorkerReply } from './farMapWorker';
+import type { FarJobRecord, FarMapStats } from '../debug/TileStreamerOverlay';
 import { WORLD_LAYER_KEYS } from '../map/worldGeometryCore';
 import { computeSky } from '../rendering/sky/atmosphere';
 import albedoShader from './farTileAlbedo.wgsl?raw';
@@ -168,8 +169,10 @@ export type FarMapPalette = { buffer: GPUBuffer; layers: number[]; ground: numbe
 type Entry = { slot: number; version: number; used: number; standIn: { vector: number; dem: number } | null };
 /** The sources a tile is baked from: the vector tile and the elevation tile (z, x, y), null for none (flat). */
 type Sources = { vector: [number, number, number]; dem: [number, number, number] | null };
-/** A vector tile: its mesh, or empty (the server has none: an ancestor's is drawn instead). */
-type VectorSource = { state: 'loading' | 'ready' | 'empty' | 'failed'; mesh: Mesh | null; borders: Mesh | null; used: number; failedAt: number };
+/** A vector tile: its mesh, or empty (the server has none: an ancestor's is drawn instead). bytes: of the meshes. */
+type VectorSource = {
+  state: 'loading' | 'ready' | 'empty' | 'failed'; mesh: Mesh | null; borders: Mesh | null; used: number; failedAt: number; bytes: number;
+};
 /** An elevation tile: its heights (null: none there, flat). */
 type DemSource = { state: 'loading' | 'ready' | 'failed'; texture: Texture2D | null; used: number; failedAt: number };
 /**
@@ -268,6 +271,17 @@ export default class FarMap {
   public baked = 0;
   /** The edges of the tiles drawn, see farMapComposite.wgsl. */
   public debugTiles = false;
+
+  // --- for the overlay (getOverlayStats): the tiles in view and wanted in the last update, its time, the jobs that
+  // came back
+  private lastLeaves: [number, number, number, number][] = [];
+  private lastWanted: [number, number, number, number][] = [];
+  private lastUpdate = -Infinity;
+  private bakedTotal = 0;
+  private jobCounts = { vector: 0, dem: 0, failed: 0 };
+  private lastJob: FarJobRecord | null = null;
+  private recentJobs: FarJobRecord[] = [];
+  private static readonly RECENT_JOBS = 32;
 
   constructor(private renderer: Renderer, private projection: MapProjection, private tileService: OpenFreeMapTileService,
     sky: MapSky, private palette: FarMapPalette) {
@@ -485,9 +499,102 @@ export default class FarMap {
       }
     }
     this.baked += standIns;
+    this.bakedTotal += this.baked;
+    this.lastLeaves = leaves;
+    this.lastWanted = order;
+    this.lastUpdate = performance.now();
     this.evictSources();
     this.writeHash();
     return this.baked > 0;
+  }
+
+  /** What the overlay shows (TileStreamerOverlay), see the class. Goes over the tiles wanted, so only for it. */
+  public getOverlayStats(): FarMapStats {
+    let inViewBaked = 0, inViewStandIn = 0, inViewMissing = 0;
+    for (const [z, x, y] of this.lastLeaves) {
+      const entry = this.entries.get(key(z, x, y));
+      if (!entry) inViewMissing++;
+      else if (entry.standIn) inViewStandIn++;
+      else inViewBaked++;
+    }
+    let queued = 0, retry = 0, loading = 0, toBake = 0, stale = 0;
+    for (const [z, x, y] of this.lastWanted) {
+      const entry = this.entries.get(key(z, x, y));
+      if (entry && !entry.standIn) {
+        if (entry.version !== this.bakeVersion) stale++;
+        continue;
+      }
+      const state = this.sourceState(z, x, y);
+      if (state === 'unrequested') queued++;
+      else if (state === 'failed') retry++;
+      else if (state === 'loading') loading++;
+      else toBake++;
+    }
+    const vectors = { ready: 0, empty: 0, loading: 0, failed: 0, max: VECTOR_CACHE_MAX, bytes: 0 };
+    for (const s of this.vectors.values()) {
+      vectors[s.state]++;
+      vectors.bytes += s.bytes;
+    }
+    const dems = { ready: 0, flat: 0, loading: 0, failed: 0, max: DEM_CACHE_MAX, bytes: 0 };
+    for (const s of this.dems.values()) {
+      if (s.state === 'ready' && !s.texture) dems.flat++;
+      else dems[s.state]++;
+      if (s.texture) dems.bytes += DEM_BORDERED * DEM_BORDERED * 4;
+    }
+    return {
+      active: performance.now() - this.lastUpdate < 1000,
+      zoom: this.zoom,
+      lodBias: this.lodBias,
+      inView: this.lastLeaves.length, inViewBaked, inViewStandIn, inViewMissing,
+      wanted: this.lastWanted.length, queued, retry, loading, toBake, stale,
+      jobs: this.workers.inFlight,
+      jobsMax: IN_FLIGHT_MAX,
+      workers: this.workers.size,
+      baked: this.baked,
+      bakedTotal: this.bakedTotal,
+      slots: [this.entries.size, this.slotCount],
+      // BC1: half a byte per texel
+      atlasBytes: ATLAS_WIDTH * ATLAS_HEIGHT * (this.bc1 ? .5 : 4),
+      vectors, dems,
+      vectorJobs: this.jobCounts.vector,
+      demJobs: this.jobCounts.dem,
+      failedJobs: this.jobCounts.failed,
+      last: this.lastJob,
+      recent: this.recentJobs,
+    };
+  }
+
+  /**
+   * For the overlay: whether the sources tile z/x/y is baked from (as prepare has them) are all loaded, one is loading,
+   * one failed and waits to be asked for again, or one isn't asked for yet. Asks for none.
+   */
+  private sourceState(z: number, x: number, y: number): 'ready' | 'loading' | 'failed' | 'unrequested' {
+    let [vz, vx, vy] = this.vectorSource(z, x, y);
+    let vector = this.vectors.get(key(vz, vx, vy));
+    while (vector?.state === 'empty' && vz > 0) {
+      vz--; vx >>= 1; vy >>= 1;
+      vector = this.vectors.get(key(vz, vx, vy));
+    }
+    const shift = Math.max(z - DEM_ZOOM_MAX, 0);
+    const states = [vector?.state, this.dems.get(key(z - shift, x >> shift, y >> shift))?.state];
+    if (states.includes(undefined)) return 'unrequested';
+    if (states.includes('failed')) return 'failed';
+    if (states.includes('loading')) return 'loading';
+    return 'ready';
+  }
+
+  /** A job that came back, for the overlay. started: performance.now() when it was asked for. */
+  private recordJob(k: string, kind: 'vector' | 'dem', started: number, reply: FarWorkerReply): void {
+    const failed = reply.type === 'error';
+    if (failed) this.jobCounts.failed++;
+    else this.jobCounts[kind]++;
+    const result = failed ? 'failed'
+      : reply.type === 'vector' ? (reply.empty ? 'empty' : 'ready')
+      : reply.type === 'dem' && !reply.heights ? 'flat' : 'ready';
+    const record: FarJobRecord = { key: k, kind, result, ms: performance.now() - started, times: failed ? null : reply.times };
+    this.lastJob = record;
+    this.recentJobs.push(record);
+    if (this.recentJobs.length > FarMap.RECENT_JOBS) this.recentJobs.shift();
   }
 
   /** The tiles of the place a flight goes to (or leaves), coarse before fine (see DESTINATION_LEVEL_MAX). z, x, y and 0. */
@@ -690,10 +797,12 @@ export default class FarMap {
   private requestVector(z: number, x: number, y: number): void {
     if (this.workers.inFlight >= IN_FLIGHT_MAX) return;
     const k = key(z, x, y);
-    const source: VectorSource = { state: 'loading', mesh: null, borders: null, used: this.frame, failedAt: 0 };
+    const source: VectorSource = { state: 'loading', mesh: null, borders: null, used: this.frame, failedAt: 0, bytes: 0 };
     this.vectors.set(k, source);
     const url = this.tileService.tileUrl({ z, x, y });
+    const started = performance.now();
     void this.workers.run({ type: 'vector', url, z, x, y, buildings: z >= BUILDINGS_ZOOM_MIN }).then((reply) => {
+      this.recordJob(k, 'vector', started, reply);
       if (this.vectors.get(k) !== source) return;
       if (reply.type !== 'vector') {
         source.state = 'failed';
@@ -711,7 +820,11 @@ export default class FarMap {
         return m;
       };
       source.mesh = mesh(reply.vertices, reply.indices);
-      if (reply.borderIndices.length) source.borders = mesh(reply.borderVertices, reply.borderIndices);
+      source.bytes = reply.vertices.byteLength + reply.indices.byteLength;
+      if (reply.borderIndices.length) {
+        source.borders = mesh(reply.borderVertices, reply.borderIndices);
+        source.bytes += reply.borderVertices.byteLength + reply.borderIndices.byteLength;
+      }
       source.state = 'ready';
     });
   }
@@ -721,7 +834,9 @@ export default class FarMap {
     const k = key(z, x, y);
     const source: DemSource = { state: 'loading', texture: null, used: this.frame, failedAt: 0 };
     this.dems.set(k, source);
+    const started = performance.now();
     void this.workers.run({ type: 'dem', z, x, y }).then((reply) => {
+      this.recordJob(k, 'dem', started, reply);
       if (this.dems.get(k) !== source) return;
       if (reply.type !== 'dem') {
         source.state = 'failed';

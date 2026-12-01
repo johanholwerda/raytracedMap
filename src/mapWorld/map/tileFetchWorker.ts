@@ -3,6 +3,7 @@ import type { TileGrid } from './ElevationService';
 import type { WorldBuildMessage, WorldBuildDone, WorldWorkerRequest } from './worldMapWorker';
 import { jobClock } from './jobTimes';
 import type { JobTimes } from './jobTimes';
+import { fetchCounted, setNetReporter, type NetSnapshot } from '../debug/netStats';
 
 /**
  * The tile fetch Web Worker: gets what a map tile is made of, off the main thread, and hands it to the workers that
@@ -36,10 +37,14 @@ export type FetchWorkerMessage =
   // the port of a build worker
   | { type: 'builder'; port: MessagePort };
 
-/** To the main thread. origin: its height (m above sea level). range: of elevation tile x, y, m above sea level. */
+/**
+ * To the main thread. origin: its height (m above sea level). range: of elevation tile x, y, m above sea level. net:
+ * the counts of the fetches of this worker, for the overlay (see netStats.ts).
+ */
 export type FetchWorkerEvent =
   | { type: 'origin'; lat: number; lng: number; height: number }
-  | { type: 'range'; x: number; y: number; min: number; max: number };
+  | { type: 'range'; x: number; y: number; min: number; max: number }
+  | { type: 'net'; net: NetSnapshot };
 
 /** From the pool, on its port. limit: the build workers that build at once (the tiles are fetched whatever it is). */
 export type FetchJobMessage =
@@ -64,6 +69,7 @@ type WorkerCtx = {
 const ctx = self as unknown as WorkerCtx;
 const service = new ElevationService();
 service.onTile = (x, y, min, max) => ctx.postMessage({ type: 'range', x, y, min, max });
+setNetReporter((net) => ctx.postMessage({ type: 'net', net }));
 
 // --- the heights
 
@@ -110,11 +116,8 @@ const ready: Ready[] = [];
 const pending = new Map<number, WorldWorkerRequest>();
 
 /** The vector tile, null when the server has none for it (open ocean at high zoom, ...). */
-async function fetchTile(url: string, signal: AbortSignal, low: boolean): Promise<ArrayBuffer | null> {
-  const response = await fetch(url, { signal, priority: low ? 'low' : 'auto' });
-  if (response.status === 204 || response.status === 404) return null;
-  if (!response.ok) throw new Error(`${response.status} ${response.statusText}`);
-  return response.arrayBuffer();
+function fetchTile(url: string, signal: AbortSignal, low: boolean): Promise<ArrayBuffer | null> {
+  return fetchCounted('mapTiles', url, [204, 404], { signal, priority: low ? 'low' : 'auto' });
 }
 
 function report(event: FetchJobEvent): void {
