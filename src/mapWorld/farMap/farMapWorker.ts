@@ -17,8 +17,11 @@ several jobs at once (the fetches are what they wait for).
   as ribbons of their width in meters. Not draped on the ground: from above the heights don't matter. And apart from
   those the borders of the countries and the states (not the ones at sea), for the map style only: ribbons
   BORDER_TEXELS wide at the level of the tile, the layer BORDER_COUNTRY or BORDER_STATE.
-- dem: a terrarium elevation tile (the same source as ElevationService) as heights in m, with a border of 1 pixel from
-  its neighbours, for the normals at its edges.
+- dem: a terrarium elevation tile (the same source as ElevationService) as heights in m, with a border of 1 pixel for
+  the normals at its edges, carried on from its own edge (the height 2 * edge - inside: the slope at the edge goes on).
+  It was a pixel of its 8 neighbours, which tripled the tiles downloaded (the tiles of a level of the far map are a
+  ring, most of their neighbours are out of it). Where 2 tiles meet the shading differs by at most 13 of 255 on a
+  pixel without them, not to be seen (the Alps from 8 km, the elevation tiles of z12 magnified 4 times).
  */
 
 /** The layer of the roofs: after the ground layers. */
@@ -34,11 +37,9 @@ const STATE_BORDER_ZOOM_MIN = 4;
 const TILE_TEXELS = 256;
 /** The pixels of an elevation tile across. */
 export const DEM_SIZE = 256;
-/** The heights of a dem job across: the tile and a pixel of its neighbours on each side. */
+/** The heights of a dem job across: the tile and a border of a pixel. */
 export const DEM_BORDERED = DEM_SIZE + 2;
 
-// decoded elevation tiles kept (256 KB each): a tile and its 8 neighbours, for the tiles in view at 2 zoom levels
-const DEM_CACHE_MAX = 96;
 const EARTH_CIRCUMFERENCE_M = 40075016.686;
 
 export type FarWorkerRequest =
@@ -46,8 +47,8 @@ export type FarWorkerRequest =
   | { type: 'dem'; id: number; z: number; x: number; y: number };
 
 /**
- * What a job took in the worker, for the overlay: ms to fetch its data (a dem job: its tile and the 8 around it, those
- * in the cache at once), ms to build from it, and the bytes of the vector tile (0 for a dem job).
+ * What a job took in the worker, for the overlay: ms to fetch its data, ms to build from it, and the bytes of the vector
+ * tile (0 for a dem job).
  */
 export type FarJobTimes = { fetchMs: number; buildMs: number; bytes: number };
 
@@ -256,68 +257,33 @@ async function vectorJob(job: Extract<FarWorkerRequest, { type: 'vector' }>): Pr
 
 // --- elevation -----------------------------------------------------------------
 
-// by z/x/y, LRU: a hit moves the key to the end
-const demCache = new Map<string, Promise<Float32Array | null>>();
-
-/** The heights (m, at least 0: the sea is flat) of the terrarium tile, null where there is none. Cached. */
-function loadDem(z: number, x: number, y: number): Promise<Float32Array | null> {
-  const key = `${z}/${x}/${y}`;
-  const cached = demCache.get(key);
-  if (cached) {
-    demCache.delete(key);
-    demCache.set(key, cached);
-    return cached;
-  }
-  const promise = (async () => {
-    const data = await fetchCounted('globeElevation', terrariumUrl(z, x, y), [403, 404]);
-    if (!data) return null;
-    const png = await decodePngRgba8(data);
-    if (png.width !== DEM_SIZE || png.height !== DEM_SIZE) throw new Error(`elevation tile ${key} is ${png.width} x ${png.height}`);
-    const heights = new Float32Array(DEM_SIZE * DEM_SIZE);
-    const d = png.data;
-    for (let i = 0; i < heights.length; i++) heights[i] = Math.max(d[i * 4] * 256 + d[i * 4 + 1] + d[i * 4 + 2] / 256 - 32768, 0);
-    return heights;
-  })();
-  demCache.set(key, promise);
-  // a network error: asked for again by the next job
-  promise.catch(() => { if (demCache.get(key) === promise) demCache.delete(key); });
-  while (demCache.size > DEM_CACHE_MAX) demCache.delete(demCache.keys().next().value as string);
-  return promise;
+/** The heights (m, at least 0: the sea is flat) of the terrarium tile, null where there is none. */
+async function loadDem(z: number, x: number, y: number): Promise<Float32Array | null> {
+  const data = await fetchCounted('globeElevation', terrariumUrl(z, x, y), [403, 404]);
+  if (!data) return null;
+  const png = await decodePngRgba8(data);
+  if (png.width !== DEM_SIZE || png.height !== DEM_SIZE) throw new Error(`elevation tile ${z}/${x}/${y} is ${png.width} x ${png.height}`);
+  const heights = new Float32Array(DEM_SIZE * DEM_SIZE);
+  const d = png.data;
+  for (let i = 0; i < heights.length; i++) heights[i] = Math.max(d[i * 4] * 256 + d[i * 4 + 1] + d[i * 4 + 2] / 256 - 32768, 0);
+  return heights;
 }
 
 async function demJob(job: Extract<FarWorkerRequest, { type: 'dem' }>): Promise<void> {
   const start = performance.now();
-  const n = 1 << job.z;
-  const wrap = (x: number) => ((x % n) + n) % n;
-  // the tile and its 8 neighbours, by (dy + 1) * 3 + dx + 1: none past the poles
-  const tiles = await Promise.all([-1, 0, 1].flatMap((dy) => [-1, 0, 1].map((dx) => {
-    const y = job.y + dy;
-    return y < 0 || y >= n ? Promise.resolve(null) : loadDem(job.z, wrap(job.x + dx), y);
-  })));
+  const tile = await loadDem(job.z, job.x, job.y);
   const fetched = performance.now();
-  const center = tiles[4];
-  if (!center) {
+  if (!tile) {
     ctx.postMessage({ id: job.id, type: 'dem', heights: null, times: { fetchMs: fetched - start, buildMs: 0, bytes: 0 } });
     return;
   }
+  // the tile, and around it its edge carried on: 2 * edge - inside (the pixel mirrored over the edge)
   const out = new Float32Array(DEM_BORDERED * DEM_BORDERED);
   for (let j = 0; j < DEM_BORDERED; j++) {
+    const py = j - 1, ey = Math.min(Math.max(py, 0), DEM_SIZE - 1), iy = 2 * ey - py;
     for (let i = 0; i < DEM_BORDERED; i++) {
-      // the pixel of the tile around, in tile pixels from the corner of the center one
-      let px = i - 1, py = j - 1;
-      const tx = px < 0 ? 0 : px >= DEM_SIZE ? 2 : 1;
-      const ty = py < 0 ? 0 : py >= DEM_SIZE ? 2 : 1;
-      let tile = tiles[ty * 3 + tx];
-      if (tile) {
-        px -= (tx - 1) * DEM_SIZE;
-        py -= (ty - 1) * DEM_SIZE;
-      } else {
-        // past the pole, or no neighbour: the edge of the center tile
-        tile = center;
-        px = Math.min(Math.max(px, 0), DEM_SIZE - 1);
-        py = Math.min(Math.max(py, 0), DEM_SIZE - 1);
-      }
-      out[j * DEM_BORDERED + i] = tile[py * DEM_SIZE + px];
+      const px = i - 1, ex = Math.min(Math.max(px, 0), DEM_SIZE - 1), ix = 2 * ex - px;
+      out[j * DEM_BORDERED + i] = 2 * tile[ey * DEM_SIZE + ex] - tile[iy * DEM_SIZE + ix];
     }
   }
   const times = { fetchMs: fetched - start, buildMs: performance.now() - fetched, bytes: 0 };

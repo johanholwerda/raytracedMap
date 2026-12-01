@@ -26,17 +26,25 @@ import borderShader from './farTileBorder.wgsl?raw';
 import shadeShader from './farTileShade.wgsl?raw';
 import compositeShader from './farMapComposite.wgsl?raw';
 import bc1Shader from './farTileBc1.wgsl?raw';
+import lightEncoding from './farLightEncoding.wgsl?raw';
 
 /** The texels of a tile across. The same as the pixels of an elevation tile: a tile at a zoom of the data is 1 to 1. */
 const TILE_TEXELS = 256;
 /** The finest level of the pyramid: the vector tiles end at VECTOR_ZOOM_MAX, the finer levels bake parts of those. */
 const LEVEL_MAX = 17;
 const VECTOR_ZOOM_MAX = 14;
-// the levels the vector tiles have buildings in (OpenMapTiles), drawn as roofs. Below them the urban areas are drawn
+// The vector tiles are made for 512 pixels across (OpenMapTiles, as MapLibre draws them): one of zoom z has the detail
+// of a tile of TILE_TEXELS at level z + 1. A level bakes the vector tile of its zoom less this: its own had 4 times the
+// tiles (and the bytes) for detail finer than its texels
+const VECTOR_LEVEL_OFFSET = 1;
+// the zooms the vector tiles have buildings in (OpenMapTiles), drawn as roofs. Below them the urban areas are drawn
 // whatever their param, or the cities would be gone from the map
 const BUILDINGS_ZOOM_MIN = 13;
-// The elevation tiles: those of the level up to the one the 3D map is built on (ElevationService's ELEVATION_ZOOM)
+// The elevation tiles: those of the level from DEM_ZOOM_MIN up to the one the 3D map is built on (ElevationService's
+// ELEVATION_ZOOM). The coarser levels are flat (see reliefScale): the elevation tiles were most of what the far map
+// downloaded (55 of 78 MB for a view down on Amsterdam, mostly z8 to z11 toward the horizon)
 const DEM_ZOOM_MAX = 12;
+const DEM_ZOOM_MIN = 10;
 /** The levels always wanted: the whole world at a few tiles, under everything that isn't loaded yet. */
 const BASE_LEVEL_MAX = 2;
 // The atlas: slots of TILE_TEXELS. 1024 on desktop, 256 on phones. With 512 a view of the globe tilted toward the
@@ -61,9 +69,15 @@ const HASH_PROBES = 16;
 // the jobs of the workers under way at most, and the tiles baked per frame at most
 const IN_FLIGHT_MAX = 16;
 const BAKES_PER_FRAME = 8;
+// The tiles of the view this many levels coarser (texels of 2^this pixels) during a flight, and while the far map is
+// held over the 3D map after one (see update). The level of a flight changes by 3 to 4 a second: the tiles of a level
+// were in view for a fraction of one, under the zoom blur, most came after it, and they were 2 thirds of the bytes of
+// a trip (Bogota, Amsterdam, Kathmandu). The places it leaves and goes to (destinationTiles) load as fine as before.
+// Held, the tiles came after the second or 2 it lasts as well
+const FLIGHT_VIEW_BIAS = 2;
 // A tile in view whose sources aren't loaded yet is baked from those of its nearest ancestors that are, the parts of
 // them it covers (a stand-in), and baked again when its own are there. Each level has its own look (the light and the
-// map style, see lightLevels and mapStyleWeight): an ancestor shown in its place instead had the look of a level
+// relief, see reliefScale): an ancestor shown in its place instead had the look of a level
 // coarser, the tiles still loading stood out from the others in another tint. These stand-ins per frame at most: 32
 // took 2 to 4.6 ms of the GPU (RTX 3080), for half a second after a jump
 const STAND_INS_PER_FRAME = isMobile() ? 8 : 32;
@@ -76,6 +90,9 @@ const RETRY_MS = 5000;
 // further out, where the slopes averaged over kilometers of a texel are too flat to see
 const RELIEF_LEVEL = 11;
 const RELIEF_PER_LEVEL = .5;
+// The relief fades out from RELIEF_FADE_FROM (all of it) to the level below DEM_ZOOM_MIN (flat, no elevation tiles): not
+// a step between the levels with relief and those without (the composite mixes 2 levels)
+const RELIEF_FADE_FROM = 12;
 // the space around the globe, and the poles past the Mercator tiles (85.05 degrees), as they go on the screen
 const SPACE_COLOR = '#05070d';
 const NORTH_POLE_COLOR = '#c9dce6';
@@ -84,11 +101,14 @@ const SOUTH_POLE_COLOR = '#edf2f5';
 /*
 The map style: zoomed out far the tiles turn from the colors of the 3D map (hard to tell a city from the fields from
 far above) into those of a map, with the borders of the countries and states and the cities in the colors of their
-built-up areas (FarMapLabels names them). By the level of the tile: the 3D map's colors from MAP_STYLE_FROM in, the map
-style from MAP_STYLE_TO out, between them mixed (and the 2 levels the composite mixes make it gradual).
+built-up areas (FarMapLabels names them). By the zoom of the view (mapStyle), the same in every tile: the 3D map's
+colors from MAP_STYLE_FROM in, the map style from MAP_STYLE_TO out, between them mixed. Each tile is baked in both, into
+2 atlases (by the level of the tile, the tiles of a view were at different points of the change).
  */
-const MAP_STYLE_FROM = 11;
-const MAP_STYLE_TO = 8;
+const MAP_STYLE_FROM = 15;
+const MAP_STYLE_TO = 12;
+// test: every level of the far map in the map style only, none of the 3D map's colors (the crossfade with the 3D map)
+const MAP_STYLE_ONLY = false;
 // the colors of the layers in the map style (#rrggbb, as they go on the screen), the land without a layer, the borders
 const MAP_COLORS: Record<string, string> = {
   urban: '#d9c3a8', farmland: '#eceed3', sand: '#f1e4c0', green: '#cde4b1', forest: '#b2cf9b', glacier: '#e9f2f5',
@@ -107,13 +127,17 @@ function hexColor(hex: string): Vector3 {
 }
 
 /*
-The light of the tiles: of the time of day near the 3D map (where they have to match it), from NEUTRAL_FROM out to
-NEUTRAL_TO a neutral one (lightLevels): a high sun from the north west (the way the map style shades the hills) in the
-sky of noon, the time of day no longer showing. In between, from BOOST_FROM out to BOOST_TO, the light of the time of
-day is brighter, up to BOOST_MAX times the exposure: past the band the fog of the 3D map that lightens it is gone.
+The light of the tiles: of the time of day (where they meet the 3D map they have to match it). By the zoom of the view
+(boost, the same in every tile, see mapStyle), from BOOST_FROM out to BOOST_TO, it is brighter, up to BOOST_MAX times
+the exposure: past the band the fog of the 3D map that lightens it is gone. The tiles hold linear light (times the
+exposure, see farLightEncoding.wgsl), the composite puts it on the screen as the 3D map does (toDisplay), with the boost.
+NEUTRAL_LIGHT: from the level NEUTRAL_LEVEL out the tiles were baked in a neutral light instead (a high sun from the
+north west, the way the map style shades the hills, in the sky of noon) and the boost by the level of the tile: a view
+had tiles of either look side by side, with a sharp edge between them (at sunrise the coarse ones far lighter). Off: the
+map style takes the time of day away as the view zooms out.
  */
-const NEUTRAL_FROM = 15;
-const NEUTRAL_TO = 15;
+const NEUTRAL_LIGHT = false;
+const NEUTRAL_LEVEL = 15;
 const BOOST_FROM = 15;
 const BOOST_TO = 13;
 const BOOST_MAX = 1.8;
@@ -128,9 +152,21 @@ function smoothRamp(from: number, to: number, level: number): number {
   return t * t * (3 - 2 * t);
 }
 
-/** The part of the neutral light and the boost of the exposure of a tile of the level, see NEUTRAL_FROM. */
-function lightLevels(level: number): { neutral: number; boost: number } {
-  return { neutral: smoothRamp(NEUTRAL_FROM, NEUTRAL_TO, level), boost: 1 + (BOOST_MAX - 1) * smoothRamp(BOOST_FROM, BOOST_TO, level) };
+/** The boost of the exposure at the zoom of the view (fractional level), see BOOST_FROM. */
+function boostAt(zoom: number): number {
+  return 1 + (BOOST_MAX - 1) * smoothRamp(BOOST_FROM, BOOST_TO, zoom);
+}
+
+/** The heights of a tile of the level times this, see RELIEF_LEVEL and RELIEF_FADE_FROM. */
+function reliefScale(level: number): number {
+  return (1 + Math.max(RELIEF_LEVEL - level, 0) * RELIEF_PER_LEVEL) * (1 - smoothRamp(RELIEF_FADE_FROM, DEM_ZOOM_MIN - 1, level));
+}
+
+/** The elevation tile of tile z/x/y: its own up to DEM_ZOOM_MAX, else its ancestor's there. Null below DEM_ZOOM_MIN. */
+function demSource(z: number, x: number, y: number): [number, number, number] | null {
+  if (z < DEM_ZOOM_MIN) return null;
+  const shift = Math.max(z - DEM_ZOOM_MAX, 0);
+  return [z - shift, x >> shift, y >> shift];
 }
 
 /** The part of the map style in a tile of the level (fractional: the zoom of the view), 0 to 1. */
@@ -146,8 +182,9 @@ export type FarMapShading = {
   contrast: number;
   toneMap: boolean;
   skyLight: number;
-  // the distanceFog param: not baked, the composite draws the fog
+  // the distanceFog and viewDistanceMax params: not baked, the composite draws the fog
   distanceFog: number;
+  viewDistanceMax: number;
   // MapSky.version and MapGBuffer.paletteVersion: the sky light and the albedos changed
   skyVersion: number;
   paletteVersion: number;
@@ -214,7 +251,7 @@ function hashTile(z: number, x: number, y: number): number {
  * 3 coarsest levels are always kept.
  *
  * A tile is baked from a vector tile of OpenFreeMap (up to z14, the finer levels bake a part of it) and an elevation tile
- * (terrarium, up to z12): fetched and built in the workers (farMapWorker.ts), kept as a mesh and a texture for the
+ * (terrarium, z10 to z12, the coarser levels flat): fetched and built in the workers (farMapWorker.ts), kept as a mesh and a texture for the
  * tiles around them, then 2 passes (farTileAlbedo.wgsl: the layers, farTileShade.wgsl: the light) and a copy into its
  * slot. The tiles in view that aren't baked go first, nearest to the eye first, coarse before fine.
  * When the light or the layers change (setShading) every tile is baked again as it is in view; until then it shows as
@@ -223,9 +260,11 @@ function hashTile(z: number, x: number, y: number): number {
 export default class FarMap {
   /** Whether the atlas is BC1 (see the class); false on the URL with ?farRgba, for comparing. */
   public static compressAtlas = true;
+  // the tiles lit like the 3D map, and in the map style (at the same slots), see mapStyle
   private readonly atlas: Texture2D | RenderTexture;
-  // BC1: the encoder of a shaded tile (farTileBc1.wgsl) and the blocks it writes, copied into the slot
-  private readonly bc1: { shader: ComputeShader; blocks: GPUBuffer } | null = null;
+  private readonly styleAtlas: Texture2D | RenderTexture;
+  // BC1: the encoder of a shaded tile (farTileBc1.wgsl) and the blocks it writes, copied into the slot: per atlas
+  private readonly bc1: { shader: ComputeShader; blocks: GPUBuffer[] } | null = null;
   private readonly slotsPerRow = ATLAS_WIDTH / TILE_TEXELS;
   private readonly slotCount = (ATLAS_WIDTH / TILE_TEXELS) * (ATLAS_HEIGHT / TILE_TEXELS);
   private readonly freeSlots: number[] = [];
@@ -252,6 +291,8 @@ export default class FarMap {
   private hashVersion = -1;
   // bound as the heights of a tile without an elevation tile
   private readonly flatDem: Texture2D;
+  // bound as the gBuffer of the composite when there is none (see draw)
+  private readonly noHoles: Texture2D;
   private readonly clearColor = new Color(0, 0, 0, 0);
   private readonly transform = new Vector4();
   private readonly demOffset = new Vector2();
@@ -260,6 +301,8 @@ export default class FarMap {
   private readonly view = {} as FarView;
   // log2 of the pixels a texel may be on the screen: up when the tiles in view don't fit the atlas, see update
   private lodBias = 0;
+  // the levels coarser the view's tiles are asked for, on top of lodBias (see FLIGHT_VIEW_BIAS)
+  private viewBias = 0;
 
   // the tiles are baked with this, see setShading
   private bakeVersion = 1;
@@ -267,6 +310,13 @@ export default class FarMap {
   private frame = 0;
   /** The level the view is at around the pivot, fractional (see levelAt). */
   public zoom = 0;
+  /**
+   * The part of the map style on the screen, by the zoom of the view (without lodBias: not with the tiles that fit the
+   * atlas), the same in every tile, see mapStyleWeight.
+   */
+  public mapStyle = 0;
+  // the exposure of the tiles' light times this, by the zoom of the view as mapStyle, see BOOST_FROM
+  private boost = 1;
   /** The tiles baked in the last update. */
   public baked = 0;
   /** The edges of the tiles drawn, see farMapComposite.wgsl. */
@@ -286,22 +336,26 @@ export default class FarMap {
   constructor(private renderer: Renderer, private projection: MapProjection, private tileService: OpenFreeMapTileService,
     sky: MapSky, private palette: FarMapPalette) {
     if (FarMap.compressAtlas && renderer.device.features.has('texture-compression-bc')) {
-      this.atlas = new Texture2D(renderer, ATLAS_WIDTH, ATLAS_HEIGHT, {
+      const atlas = () => new Texture2D(renderer, ATLAS_WIDTH, ATLAS_HEIGHT, {
         format: 'bc1-rgba-unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
       });
+      this.atlas = atlas();
+      this.styleAtlas = atlas();
       const shader = new ComputeShader(renderer, 'farTileBc1', bc1Shader, { kernel: 'main' });
       // 8 bytes per block of 4 x 4
-      const blocks = renderer.createBuffer(TILE_TEXELS * TILE_TEXELS / 2, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC, false, 'farTileBc1');
-      shader.setBuffer('blocks', blocks);
-      this.bc1 = { shader, blocks };
+      const blocks = () => renderer.createBuffer(TILE_TEXELS * TILE_TEXELS / 2, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC, false, 'farTileBc1');
+      this.bc1 = { shader, blocks: [blocks(), blocks()] };
     } else {
       this.atlas = new RenderTexture(renderer, ATLAS_WIDTH, ATLAS_HEIGHT, { formats: ['rgba8unorm'], depth: false });
+      this.styleAtlas = new RenderTexture(renderer, ATLAS_WIDTH, ATLAS_HEIGHT, { formats: ['rgba8unorm'], depth: false });
     }
     for (let i = this.slotCount - 1; i >= 0; i--) this.freeSlots.push(i);
     this.albedoTarget = new RenderTexture(renderer, TILE_TEXELS * 2, TILE_TEXELS * 2, { formats: ['rgba8unorm', 'rgba8unorm'], depth: false });
-    this.shadeTarget = new RenderTexture(renderer, TILE_TEXELS, TILE_TEXELS, { formats: ['rgba8unorm'], depth: false });
+    // lit, and the map style
+    this.shadeTarget = new RenderTexture(renderer, TILE_TEXELS, TILE_TEXELS, { formats: ['rgba8unorm', 'rgba8unorm'], depth: false });
     this.flatDem = new Texture2D(renderer, 1, 1, { format: 'r32float' });
     this.flatDem.setData(new Float32Array(1), 1, 1);
+    this.noHoles = new Texture2D(renderer, 1, 1, { format: 'rg32uint' });
 
     const layerCount = GROUND_LAYER + 1;
     this.layerInfoNear = renderer.createBuffer(layerCount * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, false, 'farLayerInfoNear');
@@ -331,7 +385,7 @@ export default class FarMap {
     this.borderMaterial.setVector3('countryColor', hexColor(MAP_COUNTRY_BORDER));
     this.borderMaterial.setVector3('stateColor', hexColor(MAP_STATE_BORDER));
 
-    this.shadeMaterial = new VertexFragmentShader(renderer, 'farTileShade', shadeShader, { includes: [toneMap, skyAtmosphere] });
+    this.shadeMaterial = new VertexFragmentShader(renderer, 'farTileShade', shadeShader, { includes: [toneMap, skyAtmosphere, lightEncoding] });
     this.shadeMaterial.depthWriteEnabled = false;
     this.shadeMaterial.depthCompare = 'always';
     this.shadeMaterial.setBuffer('materialPalette', palette.buffer);
@@ -352,12 +406,13 @@ export default class FarMap {
     this.shadeMaterial.setFloat('neutralSkyLight', NEUTRAL_SKY_LIGHT);
     sky.bind(this.shadeMaterial);
 
-    this.compositeMaterial = new VertexFragmentShader(renderer, 'farMapComposite', compositeShader, { includes: [toneMap, skyAtmosphere] });
+    this.compositeMaterial = new VertexFragmentShader(renderer, 'farMapComposite', compositeShader, { includes: [toneMap, skyAtmosphere, lightEncoding] });
     sky.bind(this.compositeMaterial);
     this.compositeMaterial.depthWriteEnabled = false;
     this.compositeMaterial.depthCompare = 'always';
     this.compositeMaterial.setAlphaBlending();
     this.compositeMaterial.setTexture('atlas', this.atlas);
+    this.compositeMaterial.setTexture('styleAtlas', this.styleAtlas);
     this.compositeMaterial.setSampler('atlasSampler', renderer.device.createSampler({
       magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge',
     }));
@@ -371,15 +426,19 @@ export default class FarMap {
 
   /**
    * The shading of the 3D map, every frame: when it changed since the tiles were baked, they are baked again (as they
-   * come into view), see the class.
+   * come into view), see the class. Not for the contrast and the tone mapping: the composite applies them (the tiles hold
+   * linear light, see farLightEncoding.wgsl).
    */
   public setShading(shading: FarMapShading): void {
     this.compositeMaterial.setFloat('distanceFog', shading.distanceFog);
+    this.compositeMaterial.setFloat('viewDistanceMax', shading.viewDistanceMax);
+    this.compositeMaterial.setFloat('displayContrast', shading.contrast);
+    this.compositeMaterial.setFloat('displayToneMap', shading.toneMap ? 1 : 0);
     this.compositeMaterial.setVector3('lightDirection', shading.lightDirection);
     const last = this.shading;
     const same = last != null && last.lightDirection.x === shading.lightDirection.x && last.lightDirection.y === shading.lightDirection.y &&
-      last.lightDirection.z === shading.lightDirection.z && last.exposure === shading.exposure && last.contrast === shading.contrast &&
-      last.toneMap === shading.toneMap && last.skyLight === shading.skyLight && last.skyVersion === shading.skyVersion &&
+      last.lightDirection.z === shading.lightDirection.z && last.exposure === shading.exposure &&
+      last.skyLight === shading.skyLight && last.skyVersion === shading.skyVersion &&
       last.paletteVersion === shading.paletteVersion && last.layers.every((on, i) => on === shading.layers[i]);
     if (same) return;
     this.shading = { ...shading, lightDirection: shading.lightDirection.clone(), layers: [...shading.layers] };
@@ -388,8 +447,6 @@ export default class FarMap {
     m.setVector3('lightDirection', shading.lightDirection);
     m.setFloat('skyLight', shading.skyLight);
     m.setFloat('exposure', shading.exposure);
-    m.setFloat('contrast', shading.contrast);
-    m.setFloat('toneMap', shading.toneMap ? 1 : 0);
     // the layers: near the levels with buildings (roofs), far the ones below them (urban areas always)
     const p = this.palette;
     const info = (urban: boolean) => {
@@ -416,10 +473,13 @@ export default class FarMap {
    * arrives, then the rest of the view.
    * view: false before the band (the 3D map only, a flight on its way up): only the base levels and the flight's
    * tiles, the view there would want the finest level all over the 3D map.
+   * held: the far map stays over the 3D map while its tiles load (MapWorld.updateFarBand), for a second or 2. The view
+   * of a flight, and the held one, is asked for coarser (FLIGHT_VIEW_BIAS).
    */
   public update(camera: MapCamera, globe: GlobeFrame, canvasWidth: number, canvasHeight: number,
-    flight: FarFlight | null = null, view = true): boolean {
+    flight: FarFlight | null = null, view = true, held = false): boolean {
     this.frame++;
+    this.viewBias = flight || held ? FLIGHT_VIEW_BIAS : 0;
     this.setView(camera, globe, canvasWidth, canvasHeight);
     const leaves = view ? this.selectTiles() : [];
     // too many tiles for the atlas: coarser ones from the next frame on, back to the finest when there is room again
@@ -553,8 +613,8 @@ export default class FarMap {
       baked: this.baked,
       bakedTotal: this.bakedTotal,
       slots: [this.entries.size, this.slotCount],
-      // BC1: half a byte per texel
-      atlasBytes: ATLAS_WIDTH * ATLAS_HEIGHT * (this.bc1 ? .5 : 4),
+      // the 2 atlases, BC1: half a byte per texel
+      atlasBytes: 2 * ATLAS_WIDTH * ATLAS_HEIGHT * (this.bc1 ? .5 : 4),
       vectors, dems,
       vectorJobs: this.jobCounts.vector,
       demJobs: this.jobCounts.dem,
@@ -575,8 +635,8 @@ export default class FarMap {
       vz--; vx >>= 1; vy >>= 1;
       vector = this.vectors.get(key(vz, vx, vy));
     }
-    const shift = Math.max(z - DEM_ZOOM_MAX, 0);
-    const states = [vector?.state, this.dems.get(key(z - shift, x >> shift, y >> shift))?.state];
+    const dem = demSource(z, x, y);
+    const states = [vector?.state, dem ? this.dems.get(key(...dem))?.state : 'ready'];
     if (states.includes(undefined)) return 'unrequested';
     if (states.includes('failed')) return 'failed';
     if (states.includes('loading')) return 'loading';
@@ -634,12 +694,15 @@ export default class FarMap {
     v.metersPerUnit = this.projection.metersPerUnit;
     // the level at the pivot, as the composite has it (levelAt)
     this.zoom = Math.max(this.levelAt(d, globe.lat), 0);
+    const viewZoom = this.levelAt(d, globe.lat, 0);
+    this.mapStyle = MAP_STYLE_ONLY ? 1 : mapStyleWeight(viewZoom);
+    this.boost = boostAt(viewZoom);
   }
 
   /** The level whose texels are a pixel (times the bias) at the distance (world units) at the latitude. */
-  private levelAt(distance: number, lat: number): number {
+  private levelAt(distance: number, lat: number, lodBias = this.lodBias): number {
     const v = this.view;
-    const texelMeters = distance * v.pixelAngle * v.metersPerUnit * Math.pow(2, this.lodBias);
+    const texelMeters = distance * v.pixelAngle * v.metersPerUnit * Math.pow(2, lodBias);
     return Math.log2(EARTH_CIRCUMFERENCE_M * Math.cos(lat * Math.PI / 180) / (TILE_TEXELS * texelMeters));
   }
 
@@ -662,7 +725,8 @@ export default class FarMap {
     // the angle from the point under the eye to its horizon
     const horizon = Math.acos(r / (r + Math.max(height, 0)));
     const angle = (a: Vec3, b: Vec3) => Math.acos(Math.max(-1, Math.min(1, a[0] * b[0] + a[1] * b[1] + a[2] * b[2])));
-    const threshold = Math.pow(2, this.lodBias);
+    // the composite has only lodBias: where the view's tiles are coarser (viewBias) it shows them in place of the finer
+    const threshold = Math.pow(2, this.lodBias + this.viewBias);
     const stack: [number, number, number][] = [[0, 0, 0]];
     const points: Vec3[] = [];
     while (stack.length) {
@@ -727,9 +791,12 @@ export default class FarMap {
     };
   }
 
-  /** The source of the vector layers of tile z/x/y: its own up to VECTOR_ZOOM_MAX, else of its ancestor there. */
+  /**
+   * The source of the vector layers of tile z/x/y: the vector tile of its ancestor VECTOR_LEVEL_OFFSET levels up, at
+   * most at VECTOR_ZOOM_MAX.
+   */
   private vectorSource(z: number, x: number, y: number): [number, number, number] {
-    const shift = Math.max(z - VECTOR_ZOOM_MAX, 0);
+    const shift = z - Math.min(Math.max(z - VECTOR_LEVEL_OFFSET, 0), VECTOR_ZOOM_MAX);
     return [z - shift, x >> shift, y >> shift];
   }
 
@@ -754,11 +821,11 @@ export default class FarMap {
       }
       break;
     }
-    const shift = Math.max(z - DEM_ZOOM_MAX, 0);
-    const dk = key(z - shift, x >> shift, y >> shift);
-    const dem = this.dems.get(dk);
+    const ds = demSource(z, x, y);
+    if (!ds) return ready;
+    const dem = this.dems.get(key(...ds));
     if (!dem || (dem.state === 'failed' && performance.now() - dem.failedAt > RETRY_MS)) {
-      this.requestDem(z - shift, x >> shift, y >> shift);
+      this.requestDem(...ds);
       ready = false;
     } else if (dem.state !== 'ready') {
       ready = false;
@@ -782,7 +849,7 @@ export default class FarMap {
       if (vz === 0) return null;
     }
     let dem: [number, number, number] | null = null;
-    for (let dz = Math.min(z, DEM_ZOOM_MAX); dz >= 0; dz--) {
+    for (let dz = Math.min(z, DEM_ZOOM_MAX); dz >= DEM_ZOOM_MIN; dz--) {
       const shift = z - dz;
       const source = this.dems.get(key(dz, x >> shift, y >> shift));
       if (source?.state === 'ready') {
@@ -879,9 +946,10 @@ export default class FarMap {
       const mask = (1 << levels) - 1;
       this.transform.setValues((x & mask) * size, (y & mask) * size, size, size);
       this.albedoMaterial.setVector4('transform', this.transform);
-      this.albedoMaterial.setBuffer('layerInfo', z >= BUILDINGS_ZOOM_MIN ? this.layerInfoNear : this.layerInfoFar);
+      // by the zoom of the vector tile: the one the buildings are in or not
+      this.albedoMaterial.setBuffer('layerInfo', vz >= BUILDINGS_ZOOM_MIN ? this.layerInfoNear : this.layerInfoFar);
       renderer.draw(source.mesh, this.albedoMaterial);
-      if (MAP_BORDERS && !standIn && source.borders && mapStyleWeight(z) > 0) {
+      if (MAP_BORDERS && !standIn && source.borders) {
         this.borderMaterial.setVector4('transform', this.transform);
         renderer.draw(source.borders, this.borderMaterial);
       }
@@ -897,33 +965,40 @@ export default class FarMap {
     m.setFloat('demValid', dem?.texture ? 1 : 0);
     m.setVector2('demOffset', this.demOffset.setValues((x & mask) * DEM_SIZE * demScale, (y & mask) * DEM_SIZE * demScale));
     m.setFloat('demScale', demScale);
-    m.setFloat('relief', 1 + Math.max(RELIEF_LEVEL - z, 0) * RELIEF_PER_LEVEL);
-    m.setFloat('mapStyle', mapStyleWeight(z));
-    const light = lightLevels(z);
-    m.setFloat('neutral', light.neutral);
-    m.setFloat('boost', light.boost);
+    m.setFloat('relief', reliefScale(z));
+    m.setFloat('neutral', NEUTRAL_LIGHT && z < NEUTRAL_LEVEL ? 1 : 0);
     m.setFloat('demPixelMeters', EARTH_CIRCUMFERENCE_M / (DEM_SIZE * Math.pow(2, z - shift)));
     m.setFloat('mercatorY', y / Math.pow(2, z));
     m.setFloat('mercatorYStep', 1 / (TILE_TEXELS * Math.pow(2, z)));
     renderer.blit(null, this.shadeTarget, m);
 
-    // into the slot: compressed to BC1 (the blocks buffer is used again by the next bake, after this copy in the same
-    // command encoder), or copied
+    // into the slot of each atlas: compressed to BC1 (the blocks buffers are used again by the next bake, after these
+    // copies in the same command encoder), or copied
     const slotX = (entry.slot % this.slotsPerRow) * TILE_TEXELS, slotY = Math.floor(entry.slot / this.slotsPerRow) * TILE_TEXELS;
+    const atlases = [this.atlas, this.styleAtlas];
     const bc1 = this.bc1;
     if (bc1) {
-      bc1.shader.setTexture('source', this.shadeTarget.getView(0));
-      renderer.dispatchCompute(bc1.shader, TILE_TEXELS / 4 / 8, TILE_TEXELS / 4 / 8);
+      for (let i = 0; i < 2; i++) {
+        bc1.shader.setTexture('source', this.shadeTarget.getView(i));
+        bc1.shader.setBuffer('blocks', bc1.blocks[i]);
+        renderer.dispatchCompute(bc1.shader, TILE_TEXELS / 4 / 8, TILE_TEXELS / 4 / 8);
+      }
       renderer.endPasses();
-      renderer.start().copyBufferToTexture(
-        { buffer: bc1.blocks, bytesPerRow: TILE_TEXELS / 4 * 8, rowsPerImage: TILE_TEXELS / 4 },
-        { texture: this.atlas.gpuTexture, origin: [slotX, slotY, 0] }, [TILE_TEXELS, TILE_TEXELS, 1],
-      );
+      const encoder = renderer.start();
+      for (let i = 0; i < 2; i++) {
+        encoder.copyBufferToTexture(
+          { buffer: bc1.blocks[i], bytesPerRow: TILE_TEXELS / 4 * 8, rowsPerImage: TILE_TEXELS / 4 },
+          { texture: atlases[i].gpuTexture, origin: [slotX, slotY, 0] }, [TILE_TEXELS, TILE_TEXELS, 1],
+        );
+      }
     } else {
       renderer.endPasses();
-      renderer.start().copyTextureToTexture(
-        { texture: this.shadeTarget.gpuTexture }, { texture: this.atlas.gpuTexture, origin: [slotX, slotY, 0] }, [TILE_TEXELS, TILE_TEXELS, 1],
-      );
+      const encoder = renderer.start();
+      for (let i = 0; i < 2; i++) {
+        encoder.copyTextureToTexture(
+          { texture: this.shadeTarget.getGPUTexture(i) }, { texture: atlases[i].gpuTexture, origin: [slotX, slotY, 0] }, [TILE_TEXELS, TILE_TEXELS, 1],
+        );
+      }
     }
     return true;
   }
@@ -993,10 +1068,13 @@ export default class FarMap {
   /**
    * The far map onto the screen (over what is there), with alpha fade. update first, with the same camera.
    * fogStrength: the part of the distance fog of the 3D map drawn over it; atmosphere: of the haze of the globe's air,
-   * see farMapComposite.wgsl.
+   * see farMapComposite.wgsl. holes: the gBuffer of the 3D map under it (this frame's): where it has no surface (tiles
+   * still loading) the far map is drawn whole, not with the fade, with the fog the 3D map would have there.
    */
-  public draw(fade: number, fogStrength: number, atmosphere: number): void {
+  public draw(fade: number, fogStrength: number, atmosphere: number, holes: GPUTextureView | null = null): void {
     const m = this.compositeMaterial;
+    m.setTexture('gBufferTexture', holes ?? this.noHoles);
+    m.setFloat('holes', holes ? 1 : 0);
     const v = this.view;
     const vec = (a: Vec3) => new Vector3(a[0], a[1], a[2]);
     m.setFloat('fogStrength', fogStrength);
@@ -1020,6 +1098,8 @@ export default class FarMap {
     m.setFloat('pixelAngle', v.pixelAngle);
     m.setFloat('lodBias', this.lodBias);
     m.setFloat('fade', fade);
+    m.setFloat('mapStyle', this.mapStyle);
+    m.setFloat('boost', this.boost);
     m.setFloat('debugTiles', this.debugTiles ? 1 : 0);
     this.renderer.blit(null, null, m, false);
   }
@@ -1032,9 +1112,11 @@ export default class FarMap {
     }
     for (const s of this.dems.values()) s.texture?.destruct();
     this.atlas.destruct();
+    this.styleAtlas.destruct();
     this.albedoTarget.destruct();
     this.shadeTarget.destruct();
     this.flatDem.destruct();
+    this.noHoles.destruct();
     this.layerInfoNear.destroy();
     this.layerInfoFar.destroy();
     this.hashBuffer.destroy();
@@ -1044,6 +1126,6 @@ export default class FarMap {
     this.shadeMaterial.destruct();
     this.compositeMaterial.destruct();
     this.bc1?.shader.destruct();
-    this.bc1?.blocks.destroy();
+    this.bc1?.blocks.forEach((b) => b.destroy());
   }
 }

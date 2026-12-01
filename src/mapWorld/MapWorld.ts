@@ -20,7 +20,7 @@ import MapUrlSync from './MapUrlSync';
 import MapWorldBench from './debug/MapWorldBench';
 import MapWorldVideo from './debug/MapWorldVideo';
 import BuildingPicker from './ui/BuildingPicker';
-import FarMap, { mapStyleWeight } from './farMap/FarMap';
+import FarMap from './farMap/FarMap';
 import FarMapLabels from './farMap/FarMapLabels';
 import { farAtmosphere, farBandFade, farFogStrength, RECENTER_DISTANCE } from './farMap/farMapCoords';
 import MapWorldUI from './ui/MapWorldUI';
@@ -604,14 +604,16 @@ export default class MapWorld {
     }
     const farMap = this.farMap;
     farMap.setShading(this.mapRenderer.farShading);
-    const changed = farMap.update(this.camera, rig.globe, canvas.width, canvas.height, flight, !before);
+    const changed = farMap.update(this.camera, rig.globe, canvas.width, canvas.height, flight, !before, this.farHold > 0);
     if (before) {
       this.renderer.finish();
       return;
     }
     // also on the frame after a zoom blurred one, without a change: the canvas would keep the blurred image
     if (fade > 0 && (drew3D || changed || this.camera.changed || this.zoomBlur.applied || fade !== this.farDrawnFade)) {
-      farMap.draw(fade, farFogStrength(this.camera.distance), farAtmosphere(this.camera.distance, this.mapManager.projection));
+      // where the 3D map has no tiles yet the far map is drawn whole (see FarMap.draw)
+      farMap.draw(fade, farFogStrength(this.camera.distance), farAtmosphere(this.camera.distance, this.mapManager.projection),
+        drew3D ? this.mapRenderer.farHoles : null);
       this.farDrawnFade = fade;
     } else if (fade <= 0) {
       this.farDrawnFade = -1;
@@ -619,7 +621,7 @@ export default class MapWorld {
     this.renderer.finish();
     // the names fade in over the second half of the map style
     this.camera.projection.resetJitter();
-    const labels = fade * Math.min(Math.max(mapStyleWeight(farMap.zoom) * 2 - 1, 0), 1);
+    const labels = fade * Math.min(Math.max(farMap.mapStyle * 2 - 1, 0), 1);
     this.farLabels?.update((lat, lng) => farMap.project(lat, lng), labels, this.camera.changed);
   }
 

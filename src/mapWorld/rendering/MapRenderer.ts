@@ -212,6 +212,7 @@ export default class MapRenderer {
       ...display,
       skyLight: this.skyLight.value,
       distanceFog: this.distanceFog.value,
+      viewDistanceMax: this.viewDistanceMax.value,
       skyVersion: this.sky.version,
       ...this.geometry.farLayers,
     };
@@ -223,6 +224,14 @@ export default class MapRenderer {
     this.sun.shadowMap.reset();
     this.taa.invalidate();
     this.ssao?.reset();
+  }
+
+  /**
+   * The gBuffer of the last frame, for the far map to see where the 3D map has no surface (its tiles not loaded there,
+   * see FarMap.draw). Null where there is none: the forward path, the geometry views.
+   */
+  public get farHoles(): GPUTextureView | null {
+    return this.forward || this.showGeometryView ? null : this.gBuffer.view;
   }
 
   /** The value of the viewDistanceMax param, see there. */

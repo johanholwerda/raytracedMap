@@ -40,6 +40,14 @@ const FLIGHT_SECONDS_MAX = 9;
 const FLIGHT_SECONDS_PER_DOUBLING = .525;
 const FLIGHT_PEAK_PER_UNIT = .8;
 const FLIGHT_GLOBE_MIN = 2;
+// The turn of the view from the pitch of the 3D map to the tilt of the globe (bandPitch) goes on past the band's end to
+// this distance: twice the band in log. Over the band alone it took a third of a second on a flight (up to 120 degrees
+// a second)
+const BAND_TURN_END = 4.5;
+// Coming down from a flight the view turns from the globe's (straight down) to the pitch it lands with in one go, from
+// this distance to the band's start (see flightArrivalPitch). Before, the tilt of the globe came back first (down to
+// the band's end) and the band's turn then went on from there: 2 turns, nearly at rest between them
+const ARRIVAL_TURN_START = 9;
 export const CAMERA_FOV = 1;
 export const CAMERA_NEAR = .01;
 // The orbit camera stays this far (m) above the ground under it and around it, see keepAboveGround. At least
@@ -215,7 +223,7 @@ export default class MapCameraRig {
     this.flight = {
       from, to, inMap, fromWorld: [pivot.x, pivot.z], toWorld: [target.x, target.z], d0, peak, d1,
       lat, lng, yaw0, yaw1, pitch0: rotation.eulerXY.x, pitch1: view.pitch, seconds, t: 0, onTop: inMap ? undefined : onTop, onArrive,
-      farPitch0: this.far ? rotation.eulerXY.x : NaN, sight,
+      farPitch0: this.far ? rotation.eulerXY.x : NaN, wayPitch: NaN, descending: false, sight,
       origin: this.far || inMap ? null : { lat: this.globe.lat, lng: this.globe.lng },
       // the part of the time going up: as much as its part of the way up and down (in log of the distance)
       top: doublings > 1e-9 ? Math.log2(peak / d0) / doublings : 0,
@@ -279,10 +287,14 @@ export default class MapCameraRig {
     const rotation = this.camera.rotationController;
     const yaw = f.yaw0 + (f.yaw1 - f.yaw0) * u;
     let pitch = f.inMap ? f.pitch0 + (f.pitch1 - f.pitch0) * u : rotation.eulerXY.x;
+    f.descending = s >= f.top;
     if (this.far) {
       if (Number.isNaN(f.farPitch0)) f.farPitch0 = rotation.eulerXY.x;
       pitch = f.farPitch0 + (PITCH_DOWN - f.farPitch0) * u;
-      if (s >= f.top) pitch += (bandPitch(f.pitch1, FAR_BAND_END) - pitch) * (1 - farTilt(this.camera.distance));
+      f.wayPitch = pitch;
+      // the controller: at the band's end the tilt the 3D map lands with, the pitch of the 3D map it hands over is
+      // then the one it lands with (the view comes down by flightArrivalPitch)
+      if (f.descending) pitch += (globeTiltOf(f.pitch1) - pitch) * (1 - farTilt(this.camera.distance));
     }
     rotation.eulerXY = new Vector2(pitch, yaw);
     rotation.resetSpeed();
@@ -484,8 +496,13 @@ export default class MapCameraRig {
     // switches it after the update): crossing the band's end it is the other one for a frame
     const d = this.camera.distance;
     let pitch = this.band >= 1
-      ? globePitch(this.far ? euler.x : bandPitch(euler.x, FAR_BAND_END), d)
+      ? globePitch(this.far ? euler.x : globeTiltOf(euler.x), d)
       : bandPitch(this.far ? pitch3DAtBandEnd(euler.x) : euler.x, d);
+    // a flight coming down: one turn to the pitch it lands with (the controller hands over to the 3D map on its way)
+    const f = this.flight;
+    if (f && !f.inMap && f.descending && !Number.isNaN(f.wayPitch) && d < ARRIVAL_TURN_START) {
+      pitch = flightArrivalPitch(f.wayPitch, f.pitch1, d);
+    }
     // far out the view turns straight down: the globe in the center of the screen (only the view, the controller
     // keeps the user's tilt for when the camera comes closer again)
     pitch += (PITCH_DOWN - pitch) * globeCentering(d, globeRadius(this.projection));
@@ -508,7 +525,7 @@ export default class MapCameraRig {
         // the pivot of the 3D map, before the globe leads
         this.syncGlobe();
         rotation.rotationLimitX = new Vector2(PITCH_DOWN, CAMERA_PITCH_MAX);
-        rotation.eulerXY = new Vector2(bandPitch(rotation.eulerXY.x, FAR_BAND_END), yaw);
+        rotation.eulerXY = new Vector2(globeTiltOf(rotation.eulerXY.x), yaw);
       } else {
         rotation.rotationLimitX = new Vector2(CAMERA_PITCH_MIN, CAMERA_PITCH_MAX);
         rotation.eulerXY = new Vector2(pitch3DAtBandEnd(rotation.eulerXY.x), yaw);
@@ -712,6 +729,10 @@ type Flight = {
   // the pitch of the globe view at the start (its tilt, eased down on the way); from the 3D map NaN until the camera is
   // past the band, then the tilt it got there
   farPitch0: number;
+  // the pitch of the way over the globe in the last frame past the band (NaN before), and whether the flight is on its
+  // way down: the view comes down from it, see flightArrivalPitch
+  wayPitch: number;
+  descending: boolean;
   // a flight from the globe view: where the place was on the screen, null where it wasn't in sight (see sightStart)
   sight: Sight | null;
   // from the 3D map up onto the globe: the place it leaves (the pivot on the globe at the start), else null
@@ -726,21 +747,32 @@ type Flight = {
  */
 type Sight = { unit: Vec3; x: number; y: number; length: number; horizonPart: number };
 
+/** Where the camera distance d is from the band's start (0, and below) to `end` (1, and above), in log. */
+function turnPart(d: number, end: number): number {
+  return Math.min(Math.max(Math.log(d / FAR_BAND_START) / Math.log(end / FAR_BAND_START), 0), 1);
+}
+
 /**
- * The pitch of the view in the band (at the camera distance d) from the pitch of the 3D map: the camera goes up over
- * the spot it had at the band's start (as far from the pivot over the ground), looking at the pivot. Eased in and out
- * over the band (the distance it goes up to smoothstepped): no kink where the orbit of the 3D map and the tilt of the
- * globe take over.
+ * The pitch of the view in the band and past it (at the camera distance d) from the pitch of the 3D map: the camera goes
+ * up over the spot it had at the band's start (as far from the pivot over the ground), as high as at the band's end,
+ * looking at the pivot. Eased in and out from the band's start to BAND_TURN_END (the height it goes up to
+ * smoothstepped): no kink where the orbit of the 3D map and the tilt of the globe take over. At BAND_TURN_END and past
+ * it the tilt of the globe it ends with.
  */
 function bandPitch(pitch3D: number, d: number): number {
-  const u = farBand(d);
+  const u = turnPart(d, BAND_TURN_END);
   const up = FAR_BAND_START + (FAR_BAND_END - FAR_BAND_START) * u * u * (3 - 2 * u);
   return -Math.acos(Math.min(FAR_BAND_START * Math.cos(pitch3D) / up, 1));
 }
 
+/** The tilt of the globe the turn of the band ends with for the pitch of the 3D map, see bandPitch. */
+function globeTiltOf(pitch3D: number): number {
+  return bandPitch(pitch3D, BAND_TURN_END);
+}
+
 // the tilts of the globe the band can end with: from the steepest pitch of the 3D map to its flattest
-const GLOBE_PITCH_STEEP = bandPitch(CAMERA_PITCH_MIN, FAR_BAND_END);
-const GLOBE_PITCH_FLAT = bandPitch(CAMERA_PITCH_MAX, FAR_BAND_END);
+const GLOBE_PITCH_STEEP = globeTiltOf(CAMERA_PITCH_MIN);
+const GLOBE_PITCH_FLAT = globeTiltOf(CAMERA_PITCH_MAX);
 
 /** The pitch of the 3D map whose band ends with the tilt of the globe `pitch` (brought into the range it can end with). */
 function pitch3DAtBandEnd(pitch: number): number {
@@ -750,12 +782,23 @@ function pitch3DAtBandEnd(pitch: number): number {
 }
 
 /**
- * The pitch of the view of the globe (at the camera distance d) from the user's: at the band's end in the range the
- * band can end with (going back into it has no jump), all of the user's from FAR_TILT_END on (farTilt).
+ * The pitch of the view of the globe (at the camera distance d, past the band's end) from the user's: the turn of the
+ * band goes on up to BAND_TURN_END (from where the band's end has it, see bandPitch), to the tilt in the range the
+ * band can end with (going back into it has no jump), and all of the user's from FAR_TILT_END on (farTilt).
  */
 function globePitch(pitch: number, d: number): number {
   const p = Math.min(Math.max(pitch, GLOBE_PITCH_STEEP), GLOBE_PITCH_FLAT);
-  return p + (pitch - p) * farTilt(d);
+  return bandPitch(pitch3DAtBandEnd(p), d) + (pitch - p) * farTilt(d);
+}
+
+/**
+ * The pitch of the view coming down from a flight (at the camera distance d): from the one of the way over the globe
+ * (wayPitch, straight down by then) to the one it lands with (pitch1), eased from ARRIVAL_TURN_START to the band's
+ * start: one turn.
+ */
+function flightArrivalPitch(wayPitch: number, pitch1: number, d: number): number {
+  const u = 1 - turnPart(d, ARRIVAL_TURN_START);
+  return wayPitch + (pitch1 - wayPitch) * u * u * (3 - 2 * u);
 }
 
 /**

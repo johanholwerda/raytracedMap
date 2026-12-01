@@ -8,8 +8,16 @@
 // small differences small (at the levels of the band a texel is under a meter, a 1e-7 of the earth).
 // The distance fog of the 3D map over it (getFog of deferredShading.wgsl, without the end at viewDistanceMax), times
 // fogStrength: all of it in the band, where the 2 maps have to match.
-// Out: the color with alpha fade, blended over the 3D map in the band.
-// Needs toneMap.wgsl and skyAtmosphere.wgsl (getSkyFogColor), with the uniforms and skyBuffer they read.
+// Each tile has 2 looks, in 2 atlases at the same slot: lit like the 3D map (linear light, put on the screen here with
+// toDisplay and the boost), and the map style. Mixed by mapStyle, the zoom of the view: the same in every tile,
+// whatever their levels.
+// Where the 3D map under it has no surface (holes: its gBuffer, the tiles not loaded there yet) it shows the sky at the
+// horizon, a flat haze with a sharp edge along the tiles: there the far map is drawn whole, in place of the 3D map,
+// with the fog the 3D map would have had there (getFog of deferredShading.wgsl, with the end at viewDistanceMax),
+// mixed by fade with its own.
+// Out: the color with alpha fade (1 in the holes), blended over the 3D map in the band.
+// Needs toneMap.wgsl and skyAtmosphere.wgsl (getSkyFogColor, toDisplay), with the uniforms and skyBuffer they read,
+// and farLightEncoding.wgsl.
 
 struct VertexInput {
   @location(0) position : vec3<f32>,
@@ -40,6 +48,13 @@ struct Uniforms {
   pixelAngle : f32,
   lodBias : f32,
   fade : f32,
+  // 0: lit like the 3D map, 1: the map style
+  mapStyle : f32,
+  // the exposure of the lit tiles times this (see FarMap.boost), and how they go on the screen: the contrast and the
+  // tone mapping (1: on) of toDisplay
+  boost : f32,
+  displayContrast : f32,
+  displayToneMap : f32,
   // the slots of the atlas per row, and the atlas size in texels
   slotsPerRow : f32,
   atlasSize : vec2<f32>,
@@ -53,6 +68,10 @@ struct Uniforms {
   // the fog per world unit of horizontal distance from the camera (the distanceFog param), and the part of it drawn
   distanceFog : f32,
   fogStrength : f32,
+  // the viewDistanceMax param of the 3D map, where its fog ends (0: not set)
+  viewDistanceMax : f32,
+  // 1: gBufferTexture is the 3D map's under the far map
+  holes : f32,
   lightDirection : vec3<f32>,
   sunLight : vec3<f32>,
   skySH0 : vec3<f32>,
@@ -72,6 +91,10 @@ struct Uniforms {
 // the tiles in the atlas (FarMap.writeHash): per entry the level + 1 (0: empty), x, y and the slot
 @group(0) @binding(3) var<storage, read> tiles : array<vec4<u32>>;
 @group(0) @binding(4) var<storage, read> skyBuffer : array<vec4<f32>>;
+// the map style of the tiles, at the slots of atlas
+@group(0) @binding(5) var styleAtlas : texture_2d<f32>;
+// the 3D map's gBuffer, x 0 (SURFACE_NONE) where it has no surface (see mapGBufferPacking.wgsl)
+@group(0) @binding(6) var gBufferTexture : texture_2d<u32>;
 
 const TILE_TEXELS = 256.;
 const LEVEL_MAX = 17;
@@ -126,7 +149,13 @@ fn sampleLevel(level : i32, a : vec2<i32>, f : vec2<f32>) -> vec4<f32> {
     let corner = vec2<f32>(f32(u32(slot) % u32(uniforms.slotsPerRow)), f32(u32(slot) / u32(uniforms.slotsPerRow))) * TILE_TEXELS;
     // inside the slot: the filter doesn't reach into the next one
     let texel = corner + clamp(inTile * TILE_TEXELS, vec2(.5), vec2(TILE_TEXELS - .5));
-    var c = textureSampleLevel(atlas, atlasSampler, texel / uniforms.atlasSize, 0.).rgb;
+    let uv = texel / uniforms.atlasSize;
+    // the linear light of the tile (see farLightEncoding.wgsl) on the screen as the 3D map puts it there
+    let light = decodeLight(textureSampleLevel(atlas, atlasSampler, uv, 0.).rgb);
+    var c = toDisplay(light, uniforms.boost, uniforms.displayContrast, uniforms.displayToneMap > .5);
+    if (uniforms.mapStyle > 0.) {
+      c = mix(c, textureSampleLevel(styleAtlas, atlasSampler, uv, 0.).rgb, uniforms.mapStyle);
+    }
     if (uniforms.debugTiles > 0.) {
       let edge = min(min(inTile.x, inTile.y), min(1. - inTile.x, 1. - inTile.y)) * TILE_TEXELS;
       c = select(c, mix(c, vec3(1., 0., 0.), .7), edge < 1.5);
@@ -207,7 +236,25 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
   let mu = clamp(dot(n, -rd), 0., 1.);
   color = mix(color, AIR_COLOR, uniforms.atmosphere * pow(1. - mu, 3.) * .85);
   // the fog of the 3D map in the band
-  let fog = (1. - exp(-length(hit.xz - eye.xz) * uniforms.distanceFog)) * uniforms.fogStrength;
+  let d = length(hit.xz - eye.xz);
+  let haze = 1. - exp(-d * uniforms.distanceFog);
+  var fog = haze * uniforms.fogStrength;
+  // in a hole of the 3D map, drawn whole: with the fog of the 3D map there (its end at viewDistanceMax) as the fade
+  // leaves it, the far map's own as the fade takes over
+  var opacity = uniforms.fade;
+  if (uniforms.holes > 0.) {
+    let size = vec2<f32>(textureDimensions(gBufferTexture));
+    let coord = vec2<u32>(min(input.position.xy * size / uniforms.resolution, size - 1.));
+    if (textureLoad(gBufferTexture, coord, 0).x == 0u) {
+      let end = select(1., 1. - smoothstep(.7 * uniforms.viewDistanceMax, uniforms.viewDistanceMax, d), uniforms.viewDistanceMax > 0.);
+      fog = mix(1. - (1. - haze) * end, fog, uniforms.fade);
+      opacity = 1.;
+    }
+  }
   color = mix(color, getSkyFogColor(rd), fog);
-  return vec4<f32>(color, uniforms.fade);
+  // debug: the holes of the 3D map magenta
+  if (uniforms.debugTiles > 0. && uniforms.holes > 0. && opacity == 1. && uniforms.fade < 1.) {
+    color = mix(color, vec3(1., 0., 1.), .4);
+  }
+  return vec4<f32>(color, opacity);
 }

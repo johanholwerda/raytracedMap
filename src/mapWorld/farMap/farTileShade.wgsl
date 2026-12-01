@@ -1,14 +1,14 @@
 // A tile of the far map, second pass (see FarMap.bake): its texels lit as the deferred shading lights the ground of the
-// 3D map, and put on the screen as it does (toDisplay): the color the far map shows, baked. A texel is the average of
-// 2 x 2 of the albedo pass. The normal is of the elevation tile: the gradient of its heights at its 4 pixels around the
+// 3D map, times the exposure, linear: the composite puts it on the screen (toDisplay, with the boost of the view). In
+// the 8 bits (and BC1) of the atlas as encodeLight. A texel is the average of 2 x 2 of the albedo pass. The normal is of the elevation tile: the gradient of its heights at its 4 pixels around the
 // texel, bilinear between them (as the 3D ground interpolates its vertex normals). Water is lit with the normal up. The
 // light: the sun on the normal, and the open sky (no buildings, no lightmap: its visibility is that of the open sky).
 // Further out the light turns neutral (by neutral): a high sun from the north west in a clear sky, whatever the time of
-// day, as the 3D map has it at noon (neutralSunLight, neutralSH0 to 8, worked out by FarMap). Between them the light of
-// the time of day is brighter (boost: times the exposure), where the fog of the 3D map no longer lightens it.
-// Mixed by mapStyle with the map style: the colors of the layers on a map (mapColors of the albedo pass, with the
-// borders), shaded by the hills as on a map, from the north west whatever the time of day.
-// Needs toneMap.wgsl and skyAtmosphere.wgsl (getSkyLight, toDisplay), with the uniforms and skyBuffer they read.
+// day, as the 3D map has it at noon (neutralSunLight, neutralSH0 to 8, worked out by FarMap).
+// Out: that in the first target, and in the second the map style: the colors of the layers on a map (mapColors of the
+// albedo pass, with the borders), shaded by the hills as on a map, from the north west whatever the time of day. The
+// composite mixes the 2 by the zoom of the view (FarMap.mapStyle), the same in every tile.
+// Needs skyAtmosphere.wgsl (getSkyLight), with the uniforms and skyBuffer it reads, and farLightEncoding.wgsl.
 
 struct VertexInput {
   @location(0) position : vec3<f32>,
@@ -33,8 +33,6 @@ struct Uniforms {
   skySH8 : vec3<f32>,
   skyLight : f32,
   exposure : f32,
-  contrast : f32,
-  toneMap : f32,
   // the palette index of the ground without a layer
   groundIndex : f32,
   // the elevation tile: the corner of the tile in its pixels, and its pixels per texel of the tile (1, or less when the
@@ -51,8 +49,6 @@ struct Uniforms {
   mercatorYStep : f32,
   // the heights times this
   relief : f32,
-  // 0: lit like the 3D map, 1: the map style
-  mapStyle : f32,
   // the neutral light: its part, its sun (toward it, and its light), its sky, its exposure and sky light scale
   neutral : f32,
   neutralLightDirection : vec3<f32>,
@@ -68,8 +64,6 @@ struct Uniforms {
   neutralSH8 : vec3<f32>,
   neutralExposure : f32,
   neutralSkyLight : f32,
-  // the exposure of the light of the time of day times this
-  boost : f32,
   // the map style of the land without a layer, as it goes on the screen
   mapGround : vec3<f32>,
 }
@@ -121,8 +115,13 @@ fn gradient(p : vec2<i32>) -> vec2<f32> {
   return vec2(gx, gy) * .5;
 }
 
+struct FragmentOutput {
+  @location(0) lit : vec4<f32>,
+  @location(1) styled : vec4<f32>,
+}
+
 @fragment
-fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
+fn fs_main(input : VertexOutput) -> FragmentOutput {
   let texel = vec2<i32>(input.position.xy);
   // the 2 x 2 of the albedo pass
   var sum = vec4<f32>(0.);
@@ -159,15 +158,18 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
 
   let l = uniforms.lightDirection;
   let c = albedo * (uniforms.sunLight * max(dot(n, l), 0.) + getSkyLight(n) * uniforms.skyLight);
-  var lit = toDisplay(c, uniforms.exposure * uniforms.boost, uniforms.contrast, uniforms.toneMap > .5);
+  var lit = max(c, vec3(0.)) * uniforms.exposure;
   if (uniforms.neutral > 0.) {
     let ln = uniforms.neutralLightDirection;
     let cn = albedo * (uniforms.neutralSunLight * max(dot(n, ln), 0.) + getNeutralSkyLight(n) * uniforms.neutralSkyLight);
-    lit = mix(lit, toDisplay(cn, uniforms.neutralExposure, uniforms.contrast, uniforms.toneMap > .5), uniforms.neutral);
+    lit = mix(lit, max(cn, vec3(0.)) * uniforms.neutralExposure, uniforms.neutral);
   }
   // the map style: its colors (the land where there was no vector tile), the hills shaded as flat is 1
   let mapColor = map.rgb + uniforms.mapGround * (1. - sum.a);
   let shade = mix(1., max(dot(n, MAP_LIGHT), 0.) / MAP_LIGHT.y, MAP_RELIEF);
   let styled = clamp(mapColor * shade, vec3(0.), vec3(1.));
-  return vec4<f32>(mix(lit, styled, uniforms.mapStyle), 1.);
+  var output : FragmentOutput;
+  output.lit = vec4<f32>(encodeLight(lit), 1.);
+  output.styled = vec4<f32>(styled, 1.);
+  return output;
 }
