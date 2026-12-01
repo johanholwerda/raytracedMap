@@ -421,6 +421,19 @@ export default class WorldTileStreamer {
     this.lastStreamPos = new Vector3(Infinity, 0, Infinity);
   }
 
+  /**
+   * The tiles asked for and not in yet: cancelled (their fetches aborted, not built), the waiting ones dropped. The loaded
+   * tiles stay. For when the streaming stops with the map kept (MapManager.setStreaming3D): without this the queue still
+   * fed the workers, and onTileResult threw away what came in.
+   */
+  public cancelRequests(): void {
+    for (const request of this.inFlight.values()) this.pool.cancel(request.job);
+    this.inFlight.clear();
+    this.fetchQueue = [];
+    this.wantedAt.clear();
+    this.needsRestream = true;
+  }
+
   /** The trees of the wood areas in the building tiles (see worldTrees.ts): the building tiles load again. */
   public setTreesEnabled(enabled: boolean): void {
     if (this.treesEnabled === enabled) return;

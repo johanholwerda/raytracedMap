@@ -10,7 +10,7 @@ import type { UrlCamera } from '../MapUrlSync';
 import AirplaneController from './AirplaneController';
 import OrbitKeyRotation from './OrbitKeyRotation';
 import {
-  FAR_BAND_END, FAR_BAND_START, farBand, farDistanceMax, farTilt, GlobeFrame, globeRadius, latLngToUnit, PITCH_DOWN, unitToLatLng, type Vec3,
+  FAR_BAND_END, FAR_BAND_START, farBand, farDistanceMax, farTilt, GlobeFrame, globeCentering, globeRadius, latLngToUnit, PITCH_DOWN, unitToLatLng, type Vec3,
 } from '../farMap/farMapCoords';
 
 // 1 / seconds: how fast the orbit pivot eases to the ground under it, and how close (m) it snaps onto it, see followGround
@@ -436,9 +436,12 @@ export default class MapCameraRig {
     // the controller has the pitch of the globe if the camera was past the band, else the 3D map's (updateFarMode
     // switches it after the update): crossing the band's end it is the other one for a frame
     const d = this.camera.distance;
-    const pitch = this.band >= 1
+    let pitch = this.band >= 1
       ? globePitch(this.far ? euler.x : bandPitch(euler.x, FAR_BAND_END), d)
       : bandPitch(this.far ? pitch3DAtBandEnd(euler.x) : euler.x, d);
+    // far out the view turns straight down: the globe in the center of the screen (only the view, the controller
+    // keeps the user's tilt for when the camera comes closer again)
+    pitch += (PITCH_DOWN - pitch) * globeCentering(d, globeRadius(this.projection));
     this.camera.pivot.euler = new Vector3(pitch, euler.y, 0);
   }
 

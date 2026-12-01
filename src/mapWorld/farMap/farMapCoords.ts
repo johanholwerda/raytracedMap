@@ -57,6 +57,20 @@ export function farTilt(distance: number): number {
   return smoothstep(FAR_BAND_END, FAR_TILT_END, distance);
 }
 
+/** From this camera distance (in radii of the earth) on, the view starts to turn straight down, see globeCentering. */
+const CENTER_START_RADII = .6;
+/** By this camera distance (in radii of the earth) the view looks straight down: the globe in the center of the screen. */
+const CENTER_END_RADII = 1.6;
+
+/**
+ * How far the view has turned from the user's tilt to straight down (0 none, 1 all): with the whole globe in view, a
+ * tilt only pushes it off the center of the screen (the camera looks at the pivot on the surface, not at the center of
+ * the earth). Looking straight down the pivot, the center of the earth is behind it.
+ */
+export function globeCentering(distance: number, radius: number): number {
+  return smoothstep(CENTER_START_RADII * radius, CENTER_END_RADII * radius, distance);
+}
+
 /**
  * The part of the distance fog of the 3D map the far map draws: all of it up to the end of the band, where the 2 maps
  * have to match, none from twice that distance on (the fog is of world units, far out it would cover the map).

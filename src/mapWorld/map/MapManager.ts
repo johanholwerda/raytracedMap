@@ -270,6 +270,8 @@ export default class MapManager {
     this.tileStreamer.setTerrainStreamingEnabled(on);
     this.tileStreamer.setCityStreamingEnabled(on && this.buildingsEnabled);
     if (on) this.tileStreamer.resetStreamingPosition();
+    // what was still on its way would be thrown away when it comes in
+    else this.tileStreamer.cancelRequests();
   }
 
   /** The elevation param to the tiles: they all load again, on the heights or on the flat ground. */

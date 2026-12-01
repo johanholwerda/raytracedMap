@@ -112,7 +112,7 @@ sky of noon, the time of day no longer showing. In between, from BOOST_FROM out 
 day is brighter, up to BOOST_MAX times the exposure: past the band the fog of the 3D map that lightens it is gone.
  */
 const NEUTRAL_FROM = 15;
-const NEUTRAL_TO = 11;
+const NEUTRAL_TO = 15;
 const BOOST_FROM = 15;
 const BOOST_TO = 13;
 const BOOST_MAX = 1.8;
