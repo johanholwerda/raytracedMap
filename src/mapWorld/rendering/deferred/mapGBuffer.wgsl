@@ -1,5 +1,5 @@
 // The gBuffer of MapWorld, see MapGBuffer.ts and the packing in mapGBufferPacking.wgsl. The targets are cleared to 0
-// and the depth to 1, which is the sky. The camera distance is the depth.
+// and the depth to 0 (reversed), which is the sky. The camera distance is the depth.
 // WALLS: the buildings and the trees, with the lightmap attribute (see city/cityLayout.ts) and in .w the feature id for
 // the selection highlight, or on a tree its palette entry (see map/worldTrees.ts), with the flat normal of the triangle.
 // Without it the ground layers and the ground quad, on the ground chart of the lightmap, with the smooth normal of the
@@ -55,6 +55,13 @@ struct Uniforms {
   // WALLS: the decoding of the unorm16 vertices of the mesh, see quantizeVertices in worldGeometryCore.ts
   positionScale : vec4<f32>,
   positionOffset : vec4<f32>,
+#ifndef WALLS
+  // of the depth of this pass, see MapGBuffer.depthParams: 1 / the view depth is depth * x + y
+  depthParams : vec2<f32>,
+  // x: how far (world units) the ground can be in front of a building (of view depth) or above a roof (of height) that
+  // still covers it, 0: no buildings. y: up to this far in front of the roof (of view depth). See buildingDepth
+  buildingBias : vec2<f32>,
+#endif
 #ifdef SNOW
   // the material of the snow (that of the glaciers), the snow line in world y, how far (m) the noise moves it, and the
   // meters per world unit
@@ -79,6 +86,21 @@ struct Uniforms {
 };
 
 @group(0) @binding(0) var<uniform> uniforms : Uniforms;
+
+#ifndef WALLS
+// The depth of the buildings alone (MapGBuffer.render draws them first, then copies the depth). The ground and its
+// layers leave the pixels where a building is less than buildingBias.x behind them to it, so they don't stick out of a
+// building they are just above (a roof under a coarse ground mesh, a wall on a slope), while a hill further in front of
+// it still covers it. A test in this shader, not a depth bias: the depth this pass stores stays that of the surface of
+// the pixel, which the readers make its position of
+@group(0) @binding(2) var buildingDepth : texture_depth_2d;
+// Target 0 of the buildings alone, for their normal (getGBufferNormal). Along a ray that skims the ground, the ground a
+// meter above a roof is many meters in front of it: where the building behind the ground is a roof, the ground also
+// leaves the pixel to it while it is less than buildingBias.x of height above the point of the roof on the ray (the
+// roof is flat, so that is its height above the roof), up to buildingBias.y in front of it. Not on a wall, whose part
+// under the ground would then show through the ground in front of it
+@group(0) @binding(3) var buildingSurface : texture_2d<u32>;
+#endif
 
 #ifdef GROUND_ATLAS
 // GROUND_ATLAS: the ground mesh of a far tile, with the material of its layers from the atlas (the palette index + 1, 0:
@@ -137,6 +159,26 @@ fn fs_main(input : VertexOutput) -> FragmentOutput {
     n = -n;
   }
 #else
+  if (uniforms.buildingBias.x > 0.) {
+    // the view depths of the building (b) and this fragment (g) from their depths: b - g < bias as 1/g - 1/b < bias / (g * b),
+    // where 1/g - 1/b is the difference of the 2 depths times depthParams.x: exact, no cancellation. A fragment behind
+    // the building goes too, which the depth test drops anyway
+    let coord = vec2<u32>(input.position.xy);
+    let building = textureLoad(buildingDepth, coord, 0);
+    let invDepth = vec2(input.position.z, building) * uniforms.depthParams.x + uniforms.depthParams.y;
+    let behind = (input.position.z - building) * uniforms.depthParams.x;
+    if (building > 0. && behind < uniforms.buildingBias.y * invDepth.x * invDepth.y) {
+      var covered = behind < uniforms.buildingBias.x * invDepth.x * invDepth.y;
+      if (!covered) {
+        // the height of this fragment above the point of the building on its ray: the y of that point is relative.y * b / g
+        let above = -input.relative.y * behind / invDepth.y;
+        covered = above < uniforms.buildingBias.x && unpackGBufferNormal(textureLoad(buildingSurface, coord, 0).y).y > .5;
+      }
+      if (covered) {
+        discard;
+      }
+    }
+  }
   var n = normalize(input.normal);
 #endif
   var id = SURFACE_GROUND;

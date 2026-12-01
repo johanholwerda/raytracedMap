@@ -595,7 +595,8 @@ export default class MapRenderer {
     if (newJitter) {
       // the far tiles into the ground atlas, before the pass
       this.geometry.prepareGBuffer(camera, blur, this.gBuffer.target.height);
-      this.gBuffer.render(camera, metersToNorm, () => this.geometry.drawGBuffer(camera, city, frame.selectedID));
+      this.gBuffer.render(camera, metersToNorm, city ? () => this.geometry.drawGBufferBuildings(camera, city, frame.selectedID) : null,
+        () => this.geometry.drawGBufferGround(camera));
     }
     if (plan.lightmapUpdating && newJitter) {
       lightmap.update({

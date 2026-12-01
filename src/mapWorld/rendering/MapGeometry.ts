@@ -316,17 +316,18 @@ export default class MapGeometry {
     this.stats = { meshCount: 0, vertexCount: 0, culledCount: 0 };
   }
 
-  /**
-   * The buildings (null: hidden) and the ground (terrain layers and quad) in view, front to back, with their gBuffer
-   * materials.
-   */
-  public drawGBuffer(camera: MapCamera, city: CityMeshes | null, selectedID: number): void {
-    if (city) this.drawBuildings(camera, city, selectedID, this.cityGBufferMaterial, true);
+  /** The buildings in view, front to back, with their gBuffer material: before the ground, see MapGBuffer.render. */
+  public drawGBufferBuildings(camera: MapCamera, city: CityMeshes, selectedID: number): void {
+    this.drawBuildings(camera, city, selectedID, this.cityGBufferMaterial, true);
+  }
+
+  /** The ground (terrain layers and quad) in view, front to back, with its gBuffer materials. */
+  public drawGBufferGround(camera: MapCamera): void {
     this.drawGround(camera, this.layers.map(layer => layer.material), this.groundGBufferMaterial, this.groundAtlasMaterial);
   }
 
   /**
-   * Before the gBuffer pass (drawGBuffer, drawTriangles): the far tiles into the groundAtlas, see atlasDistance. In passes
+   * Before the gBuffer pass (drawGBufferGround, drawTriangles): the far tiles into the groundAtlas, see atlasDistance. In passes
    * of its own. Returns whether what the gBuffer draws changed.
    */
   // blur: of the tilt-shift, see AtlasView. height: of the gBuffer, in pixels
@@ -384,7 +385,7 @@ export default class MapGeometry {
   }
 
   /**
-   * Like drawGBuffer, forward shaded into the current pass (the host starts it). The shading params and the shadow
+   * Like drawGBufferBuildings and drawGBufferGround, forward shaded into the current pass (the host starts it). The shading params and the shadow
    * map are on the materials already, see forwardMaterials.
    */
   public drawForward(camera: MapCamera, city: CityMeshes | null, selectedID: number): void {
