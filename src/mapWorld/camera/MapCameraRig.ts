@@ -35,9 +35,9 @@ export const CAMERA_DISTANCE_START = 1;
 // top in world units per world unit of the way, and at least so high that the way is flown on the globe: the middle of
 // the climb (in log) past 1.5 times the band's end. A way shorter than FLIGHT_GLOBE_MIN (world units) from the 3D map
 // stays in it
-const FLIGHT_SECONDS_MIN = 1.5;
-const FLIGHT_SECONDS_MAX = 6;
-const FLIGHT_SECONDS_PER_DOUBLING = .35;
+const FLIGHT_SECONDS_MIN = 2.25;
+const FLIGHT_SECONDS_MAX = 9;
+const FLIGHT_SECONDS_PER_DOUBLING = .525;
 const FLIGHT_PEAK_PER_UNIT = .8;
 const FLIGHT_GLOBE_MIN = 2;
 export const CAMERA_FOV = 1;

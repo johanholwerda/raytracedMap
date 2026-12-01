@@ -289,18 +289,19 @@ export default class MapWorld {
   private createVideo(): MapWorldVideo {
     const projection = this.mapManager.projection;
     // the plane of the app (the camera rig comes later than this), a place() shot changes them
-    let defaults: { minHeight: number; maxHeight: number; speed: number; cruisePitch: number } | undefined;
+    type PlaneDefaults = { minHeight: number; maxHeight: number; speed: number; cruisePitch: number };
+    let saved: PlaneDefaults | undefined;
     const airplane = () => {
       const plane = this.cameraRig.airplane;
-      defaults ??= { minHeight: plane.minHeight, maxHeight: plane.maxHeight, speed: plane.speed, cruisePitch: plane.cruisePitch };
-      return plane;
+      const defaults: PlaneDefaults = saved ??= { minHeight: plane.minHeight, maxHeight: plane.maxHeight, speed: plane.speed, cruisePitch: plane.cruisePitch };
+      return { plane, defaults };
     };
     return new MapWorldVideo(this.renderer, {
       findParam: (path) => this.findParam(path),
       step: () => this.update(),
       load: (lat, lng) => this.loadFromBounds(this.boundsAround(lat, lng)),
       place: (east, north, height, yaw, speed, pitch) => {
-        const plane = airplane();
+        const { plane, defaults } = airplane();
         if (!plane.active) plane.enter(projection.metersToNorm);
         // a shot may fly lower or higher than the keys can
         plane.minHeight = Math.min(defaults.minHeight, height);
@@ -310,7 +311,7 @@ export default class MapWorld {
         plane.place(east, -north, height * projection.metersToNorm, yaw);
       },
       view: (view) => {
-        const plane = airplane();
+        const { plane } = airplane();
         if (plane.active) plane.exit();
         this.cameraRig.applyUrlCamera(view);
         // exit() left its own zoom target, the orbit camera would ease to it
@@ -318,7 +319,7 @@ export default class MapWorld {
         this.camera.rotationController.resetSpeed();
       },
       fly: () => {
-        const plane = airplane();
+        const { plane, defaults } = airplane();
         Object.assign(plane, defaults);
         plane.enter(projection.metersToNorm);
       },
