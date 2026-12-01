@@ -208,8 +208,7 @@ export default class MapWorld {
       onToggleAirplane: () => this.cameraRig.toggleAirplane(),
       onGoToPlace: (place) => {
         LogGL.log(`[MapWorld] search: ${place.title} (${place.lat.toFixed(5)}, ${place.lng.toFixed(5)})`);
-        this.ui.showLocationTitle(place.title, place.subtitle);
-        this.flyTo(place.lat, place.lng);
+        this.flyTo(place.lat, place.lng, undefined, { title: place.title, subtitle: place.subtitle });
       },
     });
 
@@ -253,28 +252,30 @@ export default class MapWorld {
   private async goToRandomCity(): Promise<void> {
     const place = await this.mapManager.pickRandomPlace(this.camera.pivot.position);
     LogGL.log(`[MapWorld] random location: ${place.label}`);
-    this.ui.showLocationTitle(place.title, place.building);
     // another time of day too, at the top of the flight: high over the globe, where the change of the light doesn't show
     // on the 3D map (the param's callback applies it, the GUI follows). The map centers on the place when the flight
     // comes down, which sets the sun angles for its latitude
     let timeOfDay = randomTimeOfDay();
     for (let i = 0; i < 8 && timeOfDay === this.timeOfDay.value; i++) timeOfDay = randomTimeOfDay();
-    this.flyTo(place.lat, place.lng, timeOfDay);
+    this.flyTo(place.lat, place.lng, timeOfDay, { title: place.title, subtitle: place.building });
   }
 
   /**
    * Flies the camera to a place (MapCameraRig.flyTo): out of the 3D map onto the globe, over it and down, landing on the
    * view a place starts with, the yaw not into the sun (at the latitude of the place). timeOfDay: the time of day it
    * switches to at the top of the flight, where the 3D map isn't drawn (the yaw is turned away from its sun).
+   * label: the location title, faded in when the flight lands (the one of the place left goes at once).
    */
-  private flyTo(lat: number, lng: number, timeOfDay?: TimeOfDay): void {
+  private flyTo(lat: number, lng: number, timeOfDay?: TimeOfDay, label?: { title: string; subtitle?: string }): void {
+    this.ui.hideLocationTitle();
     // the elevation of the place, while the camera is on its way
     if (this.mapManager.elevationEnabled) this.mapManager.elevation.preload(lat, lng);
     const settings = timeOfDaySettings[timeOfDay ?? this.timeOfDay.value as TimeOfDay];
     const { angleX, angleY } = timeOfDaySunAngles(settings, lat);
     const yaw = yawAwayFromSun(CAMERA_PITCH_START, this.camera.rotationController.eulerXY.y, angleX, angleY, RANDOM_MIN_SUN_ANGLE);
     this.cameraRig.flyTo(lat, lng, { pitch: CAMERA_PITCH_START, yaw, distance: CAMERA_DISTANCE_START },
-      timeOfDay === undefined ? undefined : () => this.timeOfDay.setValue(timeOfDay));
+      timeOfDay === undefined ? undefined : () => this.timeOfDay.setValue(timeOfDay),
+      label ? () => this.ui.showLocationTitle(label.title, label.subtitle) : undefined);
   }
 
   /** The video mode: what MapWorldVideo needs of the map, the streaming and the plane. */
@@ -571,8 +572,7 @@ export default class MapWorld {
       if (!this.video && !this.bench) {
         this.farLabels = new FarMapLabels(this.canvasParent, this.renderer.canvas, (city) => {
           LogGL.log(`[MapWorld] city label: ${city.name}`);
-          this.ui.showLocationTitle(city.name, city.landmark || undefined);
-          this.flyTo(city.lat, city.lng);
+          this.flyTo(city.lat, city.lng, undefined, { title: city.name, subtitle: city.landmark || undefined });
         });
       }
     }

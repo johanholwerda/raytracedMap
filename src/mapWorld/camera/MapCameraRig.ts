@@ -148,8 +148,9 @@ export default class MapCameraRig {
    * the 3D map stays in it. Ends at the place, or when the user turns the wheel or presses on the map.
    * onTop: called at the top of the flight, on the globe, where a change of the light doesn't show on the 3D map (at
    * once for a way that stays in the 3D map; not when the flight ends before its top)
+   * onArrive: called when the flight lands on the place (not when the user ends it, or another flight replaces it)
    */
-  public flyTo(lat: number, lng: number, view: CameraView, onTop?: () => void): void {
+  public flyTo(lat: number, lng: number, view: CameraView, onTop?: () => void, onArrive?: () => void): void {
     if (this.airplane.active) this.toggleAirplane();
     const rotation = this.camera.rotationController;
     const from = latLngToUnit(this.globe.lat, this.globe.lng), to = latLngToUnit(lat, lng);
@@ -172,7 +173,7 @@ export default class MapCameraRig {
     const yaw1 = yaw0 + Math.atan2(Math.sin(view.yaw - yaw0), Math.cos(view.yaw - yaw0));
     this.flight = {
       from, to, inMap, fromWorld: [pivot.x, pivot.z], toWorld: [target.x, target.z], d0, peak, d1,
-      lat, lng, yaw0, yaw1, pitch0: rotation.eulerXY.x, pitch1: view.pitch, seconds, t: 0, onTop: inMap ? undefined : onTop,
+      lat, lng, yaw0, yaw1, pitch0: rotation.eulerXY.x, pitch1: view.pitch, seconds, t: 0, onTop: inMap ? undefined : onTop, onArrive,
       farPitch0: this.far ? rotation.eulerXY.x : NaN, sight,
       // the part of the time going up: as much as its part of the way up and down (in log of the distance)
       top: doublings > 1e-9 ? Math.log2(peak / d0) / doublings : 0,
@@ -243,7 +244,10 @@ export default class MapCameraRig {
     }
     rotation.eulerXY = new Vector2(pitch, yaw);
     rotation.resetSpeed();
-    if (f.t >= 1) this.flight = null;
+    if (f.t >= 1) {
+      this.flight = null;
+      f.onArrive?.();
+    }
     return sight ? { sight, u } : null;
   }
 
@@ -668,6 +672,7 @@ type Flight = {
   // a flight from the globe view: where the place was on the screen, null where it wasn't in sight (see sightStart)
   sight: Sight | null;
   onTop?: () => void;
+  onArrive?: () => void;
 };
 
 /**

@@ -463,7 +463,7 @@ export default class MapWorldUI {
     }, MapWorldUI.CONTROLS_HINT_MS);
   }
 
-  private hideLocationTitle(): void {
+  public hideLocationTitle(): void {
     clearTimeout(this.locationTitleTimer);
     this.locationTitleEl?.remove();
     this.locationTitleEl = undefined;
