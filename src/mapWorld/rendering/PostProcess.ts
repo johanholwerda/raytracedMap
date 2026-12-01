@@ -55,7 +55,8 @@ export default class PostProcess {
     if (postTarget) {
       // In a static view only the jitter, the AO and the lightmap's noise change: the blurs may lag a few frames. Not
       // the cars: they'd move in steps in the blurred rows.
-      this.tiltShift.draw(camera, !reusePost, null, !geometryChanged && !drawCars);
+      // The TAA output holds the depth of the image in its alpha, for the depth of field.
+      this.tiltShift.draw(camera, this.taa.output, !reusePost, null, !geometryChanged && !drawCars);
     } else {
       this.tiltShift.invalidate();
     }

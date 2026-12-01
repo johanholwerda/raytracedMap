@@ -16,6 +16,7 @@ import ssaoShader from './reprojectedSSAO.wgsl?raw';
 import compositeShader from './reprojectedSSAOComposite.wgsl?raw';
 import TAA, { STATIC_FRAMES } from '../taa/TAA';
 import MapGBuffer from '../deferred/MapGBuffer';
+import type { LightmapBlur } from '../virtualLightmap/VirtualLightmap';
 
 //(visibility, sample count, camera distance). The distance is the depth the history was made at, for the reprojection
 //test, the sky mask and the fog of the composite. f16 holds the count exactly and the distance to ~0.05%; the running
@@ -238,7 +239,7 @@ export default class ReprojectedSSAO {
    * @param taa  holds the matrices without jitter of this frame and the last
    * @param blur  the tilt-shift blur (TiltShift.getBlur), a pixel under it converges to fewer samples
    */
-  public update(camera: Camera, taa: TAA, mode: SSAOMode, gBuffer: MapGBuffer, blur: { slope: number; max: number }): void {
+  public update(camera: Camera, taa: TAA, mode: SSAOMode, gBuffer: MapGBuffer, blur: LightmapBlur): void {
     if (!this.active) {
       this.historyValid = false;
       return;
@@ -286,6 +287,7 @@ export default class ReprojectedSSAO {
     m.setFloat('quarterRateFrom', this.getRateBand(blur, QUARTER_RATE_FACTOR));
     m.setFloat('blurSlope', blur.slope);
     m.setFloat('blurMax', blur.max);
+    m.setFloat('blurFocus', blur.focus);
     m.setFloat('blurSamples', this.blurSamples.value);
     m.setFloat('countMin', COUNT_MIN);
     m.setTexture('gBuffer', gBuffer.view);
@@ -302,11 +304,12 @@ export default class ReprojectedSSAO {
   /**
    * The |ndc y| from which the blur factor blurSamples * sigma^2 reaches factor, 2 (off screen) when it never does.
    * Matches getCountLimit in reprojectedSSAO.wgsl: the count limit there is at most countLimit / factor from here on, so
-   * a row tracing 1 in factor frames reaches it in the same MAX_FRAMES frames as the sharp rows.
+   * a row tracing 1 in factor frames reaches it in the same MAX_FRAMES frames as the sharp rows. None with the blur by
+   * depth (blur.focus > 0): a sharp tower can reach into any row.
    */
-  private getRateBand(blur: { slope: number; max: number }, factor: number): number {
+  private getRateBand(blur: LightmapBlur, factor: number): number {
     const samples = this.blurSamples.value;
-    if (!this.blurRayRate.value || samples <= 0 || blur.slope <= 0) return 2;
+    if (!this.blurRayRate.value || samples <= 0 || blur.slope <= 0 || blur.focus > 0) return 2;
     const sigma = Math.sqrt(factor / samples);
     return sigma > blur.max ? 2 : sigma / blur.slope;
   }

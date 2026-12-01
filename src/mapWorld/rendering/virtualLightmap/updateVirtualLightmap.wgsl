@@ -40,6 +40,7 @@ struct Uniforms {
 	//the tilt shift blur: its sigma in pixels at |ndc y| = 1 and at most, 0 without blur. See getBlurPixels
 	blurSlope : f32,
 	blurMax : f32,
+	blurFocus : f32,
 	//texels per blur sigma, see getLevel
 	blurTexelScale : f32,
 	//the tiles of the top level BVH and its root, see CityScene.update

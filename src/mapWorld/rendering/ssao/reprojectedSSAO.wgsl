@@ -55,9 +55,11 @@ struct Uniforms {
   //the |ndc y| from which the rows trace every 2nd and every 4th frame, 2 for none, see getTrace
   halfRateFrom : f32,
   quarterRateFrom : f32,
-  //the tilt-shift blur: its sigma in pixels at |ndc y| = 1 and at most, see TiltShift.getBlur
+  //the tilt-shift blur: its sigma in pixels at |ndc y| = 1 (or per |blurFocus / view depth - 1| when blurFocus > 0)
+  //and at most, see TiltShift.getBlur
   blurSlope : f32,
   blurMax : f32,
+  blurFocus : f32,
   //pixels the blur averages per sigma^2, see getCountLimit
   blurSamples : f32,
   //the fewest samples a pixel converges to under the blur
@@ -96,9 +98,12 @@ fn loadViewDepth(coord : vec2<i32>) -> f32 {
 }
 
 //the samples the pixel converges to: fewer under the tilt-shift blur, which averages it with the pixels around it
-fn getCountLimit(uv : vec2<f32>) -> f32 {
-  let ndcY = abs(1.0 - 2.0 * uv.y);
-  let sigma = min(uniforms.blurSlope * ndcY, uniforms.blurMax);
+fn getCountLimit(uv : vec2<f32>, viewDepth : f32) -> f32 {
+  var defocus = abs(1.0 - 2.0 * uv.y);
+  if (uniforms.blurFocus > 0.0) {
+    defocus = abs(uniforms.blurFocus / viewDepth - 1.0);
+  }
+  let sigma = min(uniforms.blurSlope * defocus, uniforms.blurMax);
   return clamp(uniforms.countLimit / max(uniforms.blurSamples * sigma * sigma, 1.0), uniforms.countMin, uniforms.countLimit);
 }
 
@@ -227,7 +232,7 @@ fn fs_main(in : VertexOutput) -> @location(0) vec4<f32> {
   let count = min(history.y, uniforms.countMax);
   var countLimit = uniforms.countLimit;
   if (uniforms.converging != 0u) {
-    countLimit = getCountLimit(in.uv);
+    countLimit = getCountLimit(in.uv, viewDepth);
     if (count >= countLimit) {
       return vec4(history.x, count, d, 0.0);
     }

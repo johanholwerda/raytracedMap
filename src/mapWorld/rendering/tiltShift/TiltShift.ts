@@ -11,6 +11,19 @@ import SmolGaussianBlur from 'webGPU-framework/effects/blur/SmolGaussianBlur';
 import smolGaussianBlurShader from 'webGPU-framework/effects/blur/smolGaussianBlur.wgsl?raw';
 import hash from 'webGPU-framework/shaders/hash.wgsl?raw';
 import tiltShiftShader from './tiltShift.wgsl?raw';
+import MapGBuffer from '../deferred/MapGBuffer';
+
+/**
+ * The blur of the tilt-shift, for the passes that need less detail under it (getBlur). The sigma in pixels of a pixel
+ * at view depth z is min(slope * |focus / z - 1|, max) (depthFocus), or with focus 0 the one of the ground plane at its
+ * |ndc y|: min(slope * |ndc y|, max). ground: that slope of the ground plane in both, which flat ground below the
+ * horizon has either way. All 0 without blur.
+ */
+export type TiltShiftBlur = { slope: number; max: number; focus: number; ground: number };
+export const NO_BLUR: TiltShiftBlur = { slope: 0, max: 0, focus: 0, ground: 0 };
+//depthFocus: the largest level, in sigmas of the ground or the sky (whichever is more). Things nearer than the ground
+//at the bottom of the screen blur more, up to this
+const DEPTH_MAX_FACTOR = 2;
 
 //the blurred copies the composite mixes between, each half the radius of the next. Steps of 2x keep a crossfade
 //between two of them close to a gaussian, the first step from the sharp image included
@@ -47,6 +60,13 @@ const STALE_FRAMES_MAX = 3;
  * pass, and the bands of rows of the levels add up to about two screens of full resolution writes. The sharp image
  * stays at full resolution and the variance of the round trip is taken off the gaussians, so the blur keeps its
  * amount. Only the levels below 1.5 pixels are skipped (the sharp image is crossfaded a little further out instead).
+ *
+ * depthFocus takes the circle of confusion of each pixel from its depth instead of the ground plane: sigma =
+ * aperture * d * |1 / z - 1 / d| * height / (8 tan(fov / 2)), which is the same on the ground, but a tower at the focus
+ * distance stays sharp up to the top of the screen. The depth is the alpha of the TAA (see taa.wgsl), antialiased like
+ * the colors, so the edge of the sharp tower is too. Any row can then need any level: the levels are drawn over the
+ * whole screen. The levels still blur the sharp pixels into their neighbours: a tower bleeds into the blurred sky
+ * around it.
  */
 export default class TiltShift {
   private renderer: Renderer;
@@ -61,6 +81,7 @@ export default class TiltShift {
   private uvScale = new Vector2();
   private blurTexel = new Vector2();
   private sigmas = new Vector4();
+  private depthParams = new Vector2();
   //whether target holds the input draw() was last given, and the blurs were made from it with the current params
   private targetDrawn = false;
   private blursValid = false;
@@ -82,6 +103,8 @@ export default class TiltShift {
   private maxRadius!: ParamFloat;
   //the blurs at half the resolution, see the class comment
   public halfRes!: ParamBool;
+  //the blur of each pixel from its depth, see the class comment
+  private depthFocus!: ParamBool;
 
   constructor(renderer: Renderer) {
     this.renderer = renderer;
@@ -134,6 +157,7 @@ export default class TiltShift {
     this.maxRadius = pg.addParamFloat('maxRadius', 64, 0, 128, params);
     //the blur amount stays the same, but onChange has the host draw a static view again
     this.halfRes = pg.addParamBool('halfRes', false, params);
+    this.depthFocus = pg.addParamBool('depthFocus', true, params);
   }
 
   public get active(): boolean {
@@ -146,26 +170,52 @@ export default class TiltShift {
   }
 
   /**
-   * The blur as draw() makes it: the sigma in pixels at |ndc y| = 1 (slope) and the most sigma (max), so a pixel at ndc y
-   * gets min(slope * |ndc y|, max). 0 and 0 when there is no blur. For the city lightmap, which needs no finer lighting
+   * The blur as draw() makes it, see TiltShiftBlur. For the city lightmap and the AO, which need no finer lighting
    * than the blur leaves.
    */
-  public getBlur(camera: PivotCamera): { slope: number; max: number } {
-    if (!this.active) return { slope: 0, max: 0 };
+  public getBlur(camera: PivotCamera): TiltShiftBlur {
     // The target's height, which draw() blurs: renderer.height is the target of the last pass (a shadow cascade).
-    const slope = this.getSlope(camera, this.target.height);
-    const max = Math.min(slope, this.maxRadius.value);
-    return max < 0.25 ? { slope: 0, max: 0 } : { slope, max };
+    return this.active ? this.computeBlur(camera, this.target.height) : NO_BLUR;
+  }
+
+  private computeBlur(camera: PivotCamera, height: number): TiltShiftBlur {
+    const ground = this.getSlope(camera, height);
+    let slope = ground, focus = 0, max = Math.min(ground, this.maxRadius.value);
+    if (this.depthFocus.value) {
+      //the sigma per |focus / z - 1|: the pivot is on the view axis, at the view depth distance
+      slope = height * this.aperture.value / (8 * Math.tan(camera.projection.FOV / 2));
+      focus = Math.max(camera.distance, 1e-6);
+      max = Math.min(DEPTH_MAX_FACTOR * Math.max(ground, slope), this.maxRadius.value);
+    }
+    return max < 0.25 ? NO_BLUR : { slope, max, focus, ground };
   }
 
   //sigma in pixels at |ndcY| = 1, for a target of the height
   private getSlope(camera: PivotCamera, height: number): number {
-    const distance = Math.max(camera.distance, 1e-6);
-    //sin of the pitch, the pivot is on the ground
-    const sinPitch = Math.min(Math.max((camera.worldPosition.y - camera.pivot.worldPosition.y) / distance, 0.02), 1);
-    const cotPitch = Math.sqrt(1 - sinPitch * sinPitch) / sinPitch;
     //the aperture is aperture * distance, which cancels the distance of the circle of confusion
-    return height * this.aperture.value * cotPitch / 8;
+    return height * this.aperture.value * TiltShift.getCotPitch(camera) / 8;
+  }
+
+  //the cotangent of the pitch of the camera, the pivot is on the ground
+  private static getCotPitch(camera: PivotCamera): number {
+    const distance = Math.max(camera.distance, 1e-6);
+    const sinPitch = Math.min(Math.max((camera.worldPosition.y - camera.pivot.worldPosition.y) / distance, 0.02), 1);
+    return Math.sqrt(1 - sinPitch * sinPitch) / sinPitch;
+  }
+
+  /**
+   * With depthFocus: the reversed depth (see getGBufferDistance in mapGBufferPacking.wgsl) of the ground plane through
+   * the pivot at a pixel, out.x + out.y * ndc y, below 0 past the horizon (the sky). The TAA puts it where the gBuffer has
+   * no surface: the far map, drawn there on a globe that touches this plane at the pivot, would be blurred like the sky
+   * (see taa.wgsl). 0 and 0 otherwise: the sky.
+   */
+  public getGroundDepth(camera: PivotCamera, out: Vector2): Vector2 {
+    if (!this.active || !this.depthFocus.value) return out.setValues(0, 0);
+    const distance = Math.max(camera.distance, 1e-6);
+    const params = MapGBuffer.depthParams(camera, this.depthParams);
+    //1 / the view depth of the plane is (1 - ndc y * tan(fov / 2) * cot(pitch)) / distance, see the class comment
+    const tanCot = Math.tan(camera.projection.FOV / 2) * TiltShift.getCotPitch(camera);
+    return out.setValues((1 / distance - params.y) / params.x, -tanCot / (distance * params.x));
   }
 
   /** Call on a frame target is not drawn into for this effect, the next draw() then needs a new input. */
@@ -183,8 +233,10 @@ export default class TiltShift {
    *                    converge. The blurs are then made every STALE_FRAMES_MAX + 1 frames, the sharp image every
    *                    frame. They are made again on the first frame the input doesn't change, so the image the view
    *                    settles on has its own blurs.
+   * @param depth  the TAA output, the reversed depth of target in its alpha (see taa.wgsl), for depthFocus. Null: the
+   *               blur of the ground plane
    */
-  public draw(camera: PivotCamera, inputChanged: boolean, destination: RenderTexture | null = null, staticView: boolean = false): void {
+  public draw(camera: PivotCamera, depth: RenderTexture | null, inputChanged: boolean, destination: RenderTexture | null = null, staticView: boolean = false): void {
     const source = this.target;
     if (inputChanged) this.targetDrawn = true;
     const reuse = inputChanged ? staticView && this.blurAge < STALE_FRAMES_MAX : !this.blursStale;
@@ -193,6 +245,8 @@ export default class TiltShift {
         this.blurAge++;
         this.blursStale = true;
       }
+      //the TAA swaps its histories: the depth of this frame is in the other one
+      this.presentMaterial!.setTexture('depthTexture', depth ?? source);
       this.renderer.blit(source, destination, this.presentMaterial);
       return;
     }
@@ -200,13 +254,17 @@ export default class TiltShift {
     this.blurAge = 0;
     this.blursStale = false;
 
-    const slope = this.getSlope(camera, source.height);
-    const maxSigma = Math.min(slope, this.maxRadius.value);
-    if (!this.active || maxSigma < 0.25) {
+    let blur = this.active ? this.computeBlur(camera, source.height) : NO_BLUR;
+    //without the depth: the ground plane, as getBlur would have had it
+    if (blur.focus > 0 && !depth) blur = { ...blur, slope: blur.ground, focus: 0, max: Math.min(blur.ground, this.maxRadius.value) };
+    const { slope, focus } = blur;
+    const maxSigma = blur.max;
+    if (maxSigma < 0.25) {
       //the composite with slope 0 only copies and dithers (the last pass dithers, see tiltShift.wgsl). It skips the
-      //levels, but they need a binding
+      //levels and the depth, but they need a binding
       const material = this.material;
       for (let i = 0; i < BLUR_COUNT; i++) material.setTexture('blur' + i, source);
+      material.setTexture('depthTexture', source);
       material.setFloat('slope', 0);
       this.presentMaterial = material;
       this.renderer.blit(source, destination, material);
@@ -249,9 +307,9 @@ export default class TiltShift {
         continue;
       }
       //the composite reads a level where the sigma of the pixel lies between the levels on either side of it, which
-      //are two bands of rows (one around the center line for the first level drawn)
-      const lo = i > 0 ? requested[i - 1] : 0;
-      const hi = i < BLUR_COUNT - 1 ? requested[i + 1] : Infinity;
+      //are two bands of rows (one around the center line for the first level drawn). With the depth any row
+      const lo = i > 0 && focus === 0 ? requested[i - 1] : 0;
+      const hi = i < BLUR_COUNT - 1 && focus === 0 ? requested[i + 1] : Infinity;
       const blurred = this.blurred[i];
       blurred.setSize(blurSource.width, blurSource.height);
       //what the round trip through half resolution leaves of the variance, in pixels of blurSource. Only the largest
@@ -267,6 +325,9 @@ export default class TiltShift {
     material.setVector4('sigmas', this.sigmas);
     material.setFloat('sigma4', sigmas[4]);
     material.setFloat('slope', slope);
+    material.setFloat('focus', focus);
+    material.setVector2('depthParams', MapGBuffer.depthParams(camera, this.depthParams));
+    material.setTexture('depthTexture', depth ?? source);
     this.renderer.blit(source, destination, material);
   }
 

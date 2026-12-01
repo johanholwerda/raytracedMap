@@ -30,9 +30,9 @@ import MapGBuffer from './deferred/MapGBuffer';
 import MapWater from './deferred/MapWater';
 import ReprojectedSSAO, { SSAOMode } from './ssao/ReprojectedSSAO';
 import TAA from './taa/TAA';
-import TiltShift from './tiltShift/TiltShift';
+import TiltShift, { NO_BLUR } from './tiltShift/TiltShift';
+import type { TiltShiftBlur } from './tiltShift/TiltShift';
 import VirtualLightmap, { LightmapView } from './virtualLightmap/VirtualLightmap';
-import type { LightmapBlur } from './virtualLightmap/VirtualLightmap';
 import SunShadows from './sun/SunShadows';
 import MapSky from './sky/MapSky';
 import type { ShadowMapAhead } from './sun/ShadowMap';
@@ -443,7 +443,7 @@ export default class MapRenderer {
       this.wallAtlasView.draw(frame.lastCityTile, this.projection.metersToNorm);
     } else if (mode === DrawMode.LayerAtlas) {
       // the atlas for the camera, as the gBuffer would take it, in place of the scene
-      const blur = this.tiltShift.active ? this.tiltShift.getBlur(this.camera) : { slope: 0, max: 0 };
+      const blur = this.tiltShift.active ? this.tiltShift.getBlur(this.camera) : NO_BLUR;
       this.geometry.prepareGBuffer(this.camera, blur, this.gBuffer.target.height);
       this.layerAtlasView.draw();
     } else if (this.forward && !this.showGeometryView) {
@@ -593,7 +593,7 @@ export default class MapRenderer {
     const viewProjection = camera.viewProjection;
     // The texels of the lightmap follow the tilt-shift blur, the shading reads them with the same blur. The SSAO
     // converges to fewer samples under it.
-    const blur: LightmapBlur = this.tiltShift.active && !plan.shadowView ? this.tiltShift.getBlur(camera) : { slope: 0, max: 0 };
+    const blur: TiltShiftBlur = this.tiltShift.active && !plan.shadowView ? this.tiltShift.getBlur(camera) : NO_BLUR;
     const metersToNorm = this.projection.metersToNorm;
     const city = frame.city;
 
@@ -653,7 +653,11 @@ export default class MapRenderer {
         this.renderer.startRenderPass(this.sceneColorRT, { colorClear: false, depthClear: false });
         this.geometry.drawBoundingBoxes(viewProjection, city);
       }
-      if (!plan.showsLightmap) this.taa.resolve(camera, this.sceneColorRT, this.gBuffer.depthView, plan.isStatic);
+      if (!plan.showsLightmap) {
+        // the far map has no depth: the depth of field takes the ground plane for it
+        this.tiltShift.getGroundDepth(camera, this.taa.skyDepth);
+        this.taa.resolve(camera, this.sceneColorRT, this.gBuffer.depthView, plan.isStatic);
+      }
     }
   }
 

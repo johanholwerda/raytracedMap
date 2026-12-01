@@ -1,5 +1,6 @@
 // Tilt-shift composite: mixes the sharp image with five blurred copies of it by a circle of confusion that grows
-// linearly with the distance to the horizontal center line, see TiltShift.ts.
+// linearly with the distance to the horizontal center line, or (focus > 0) with the distance of the pixel's 1 / depth
+// to the one of the focus, see TiltShift.ts.
 // Needs hash.wgsl.
 
 // 1: the blurs are at half the resolution (the halfRes param of TiltShift), read bilinearly
@@ -10,11 +11,15 @@ struct Uniforms {
   sigmas : vec4<f32>,
   // the sigma of blur4, the largest
   sigma4 : f32,
-  // the sigma in pixels at the top and bottom edge of the screen (|ndc y| = 1)
+  // the sigma in pixels at the top and bottom edge of the screen (|ndc y| = 1). focus > 0: per |focus / z - 1|
   slope : f32,
   // HALF_RES: a pixel position times this is the uv of the blurs, 1 / (2 * their size). They are an exact 2:1
   // rectangle of the image from the top left (an odd last row/column falls off), see TiltShift.draw
   blurTexel : vec2<f32>,
+  // the view depth in focus, 0: the blur of the ground plane by ndc y
+  focus : f32,
+  // 1 / the view depth is depth * x + y, see getGBufferDistance in mapGBufferPacking.wgsl
+  depthParams : vec2<f32>,
 }
 
 @group(0) @binding(0) var<uniform> uniforms : Uniforms;
@@ -25,6 +30,8 @@ struct Uniforms {
 @group(0) @binding(5) var blur3 : texture_2d<f32>;
 @group(0) @binding(6) var blur4 : texture_2d<f32>;
 @group(0) @binding(7) var blurSampler : sampler;
+// focus > 0: the TAA output, the reversed depth of the image in its alpha, antialiased (0 on the sky)
+@group(0) @binding(8) var depthTexture : texture_2d<f32>;
 
 struct VertexInput {
   @location(0) position : vec3<f32>,
@@ -71,7 +78,8 @@ fn level(i : u32, coord : vec2<i32>, uv : vec2<f32>) -> vec4<f32> {
 //up the banding of the smooth gradients (the sky, the fog, the blurs), and its error doesn't depend on the color
 fn dither(c : vec4<f32>, coord : vec2<i32>) -> vec4<f32> {
   let r = hash22uf(vec2<u32>(coord));
-  return vec4<f32>(saturate(c.rgb + (r.x + r.y - 1.0) / 255.0), c.a);
+  // opaque: the alpha of the image is the depth of the TAA (see taa.wgsl), not a coverage
+  return vec4<f32>(saturate(c.rgb + (r.x + r.y - 1.0) / 255.0), 1.0);
 }
 
 @fragment
@@ -83,8 +91,14 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
 fn composite(input : VertexOutput, coord : vec2<i32>) -> vec4<f32> {
   // no blur (see TiltShift.draw): only the dither
   if (uniforms.slope == 0.0) { return textureLoad(texture, coord, 0); }
-  let ndcY = 1.0 - 2.0 * input.uv.y;
-  let s = min(uniforms.slope * abs(ndcY), uniforms.sigma4);
+  var defocus : f32;
+  if (uniforms.focus > 0.0) {
+    let inverseDepth = textureLoad(depthTexture, coord, 0).a * uniforms.depthParams.x + uniforms.depthParams.y;
+    defocus = abs(uniforms.focus * inverseDepth - 1.0);
+  } else {
+    defocus = abs(1.0 - 2.0 * input.uv.y);
+  }
+  let s = min(uniforms.slope * defocus, uniforms.sigma4);
   let v = s * s;
 
   // The first level i that blurs at least as much as this pixel needs, with the variances of the levels on either

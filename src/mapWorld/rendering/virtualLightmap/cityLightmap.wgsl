@@ -1,6 +1,6 @@
 //the levels, texels and tiles of the city lightmap, see VirtualLightmap.ts. Like virtualLightmap.wgsl of the irradiance
 //cache, with the charts of cityLightmapSurface.wgsl. Needs uniforms.cameraPosition, viewProjection, pixelSize,
-//pixelScale, texelsPerPixel, texelSizeMin, levelAngle, blurSlope, blurMax and blurTexelScale
+//pixelScale, texelsPerPixel, texelSizeMin, levelAngle, blurSlope, blurMax, blurFocus and blurTexelScale
 
 //texels along the side of the lightmap, which is square. The defaults are for the materials that are not set yet
 override LIGHTMAP_SIZE: u32 = 2048u;
@@ -38,17 +38,18 @@ fn tilePcg(x: u32) -> u32 {
 const LEVEL_ANGLE_MAX = 2.;
 
 //the sigma of the tilt shift blur at p in reference pixels (see VirtualLightmap.getPixelScale), like tiltShift.wgsl: it grows with
-//the distance to the horizontal center line of the screen. Behind the camera the most, a ray hit can be there
+//the distance to the horizontal center line of the screen, or (blurFocus > 0) with |blurFocus / view depth - 1|. Behind
+//the camera the most, a ray hit can be there
 fn getBlurPixels(p: vec3<f32>) -> f32 {
 	if(uniforms.blurSlope <= 0.){
 		return 0.;
 	}
 	let clip = uniforms.viewProjection * vec4(p, 1.);
-	var ndcY = 1e6;
+	var defocus = 1e6;
 	if(clip.w > 1e-6){
-		ndcY = abs(clip.y / clip.w);
+		defocus = select(abs(clip.y / clip.w), abs(uniforms.blurFocus / clip.w - 1.), uniforms.blurFocus > 0.);
 	}
-	return min(uniforms.blurSlope * ndcY, uniforms.blurMax) / uniforms.pixelScale;
+	return min(uniforms.blurSlope * defocus, uniforms.blurMax) / uniforms.pixelScale;
 }
 
 //the level of the texels at p with normal n, so there are texelsPerPixel texels per screen pixel, or a texel per

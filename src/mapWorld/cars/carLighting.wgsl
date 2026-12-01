@@ -30,6 +30,7 @@ struct Uniforms {
   levelAngle : f32,
   blurSlope : f32,
   blurMax : f32,
+  blurFocus : f32,
   blurTexelScale : f32,
   searchCount : u32,
   accumulationMax : f32,

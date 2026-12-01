@@ -40,6 +40,11 @@ export default class TAA {
   public readonly cameraPositionOld = new Vector3();
   private readonly inverseView = new Matrix4x4();
   private readonly inverseProjection = new Matrix4x4();
+  /**
+   * The reversed depth the alpha of the output has where the gBuffer has no surface: x + y * ndc y, at least 0 (the
+   * sky). 0 and 0: the sky everywhere there. See TiltShift.getGroundDepth.
+   */
+  public readonly skyDepth = new Vector2();
 
   constructor(renderer: Renderer) {
     this.renderer = renderer;
@@ -93,7 +98,7 @@ export default class TAA {
     this.staticFrames = 0;
   }
 
-  /** The latest resolved image. */
+  /** The latest resolved image, with the reversed depth of the gBuffer in its alpha, resolved like the colors. */
   public get output(): RenderTexture {
     return this.histories[this.historyIndex];
   }
@@ -149,6 +154,7 @@ export default class TAA {
     this.material.setFloat('staticWeight', staticWeight);
     this.material.setBinding('depthTexture', depth);
     this.material.setVector2('depthParams', MapGBuffer.depthParams(camera));
+    this.material.setVector2('skyDepth', this.skyDepth);
     this.material.setTexture('source', source);
     this.material.setTexture('history', this.histories[1 - this.historyIndex]);
     this.renderer.blit(null, current, this.material);

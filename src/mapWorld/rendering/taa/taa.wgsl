@@ -7,6 +7,10 @@
 //frames, no clipping, which converges to a supersampled image. In between (CAMERA_STILL): the image changes under a
 //camera that doesn't move (the lightmap converges after a drag), blended and clipped like motion but without the
 //reprojection, which was .13 of the .31 ms of this pass at 4K
+//The alpha is the reversed depth of the gBuffer (0 on the sky), resolved like the colors: antialiased, for the depth of
+//field of the tilt-shift (TiltShift.ts). Moving, its history is read bilinearly and clamped to the min and max of the
+//3x3 neighbourhood. 1 / the view depth is linear in it, so its average is the one of 1 / the view depth. Where the
+//gBuffer has no surface it is the one of skyDepth (the ground plane under the far map), see loadAlphaDepth
 
 struct Uniforms {
 	inverseProjection : mat4x4<f32>,
@@ -21,6 +25,8 @@ struct Uniforms {
 	clipGamma : f32,
 	//see getGBufferDistance
 	depthParams : vec2<f32>,
+	//the reversed depth of the alpha where the gBuffer has no surface: max(x + y * ndc y, 0), see TAA.skyDepth
+	skyDepth : vec2<f32>,
 }
 
 //the camera is where it was the frame before (both matrices without jitter are the same): nothing reprojects. A
@@ -96,6 +102,15 @@ fn sampleHistory(uv : vec2<f32>) -> vec3<f32> {
 	return max(result / weightSum, vec3(0.));
 }
 
+//the reversed depth of the alpha at a pixel whose gBuffer depth is depth: skyDepth where it has no surface
+fn getAlphaDepth(depth : f32, coord : vec2<i32>) -> f32 {
+	if(depth > 0.){
+		return depth;
+	}
+	let ndcY = 1. - 2. * (f32(coord.y) + .5) / uniforms.resolution.y;
+	return max(uniforms.skyDepth.x + uniforms.skyDepth.y * ndcY, 0.);
+}
+
 fn luma(c : vec3<f32>) -> f32 {
 	return dot(c, vec3(.2126, .7152, .0722));
 }
@@ -104,24 +119,29 @@ fn luma(c : vec3<f32>) -> f32 {
 fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
 	let coord = vec2<i32>(input.position.xy);
 	let current = textureLoad(source, coord, 0).rgb;
+	let gBufferDepth = textureLoad(depthTexture, coord, 0);
+	let depth = getAlphaDepth(gBufferDepth, coord);
 	if(uniforms.historyValid == 0u){
-		return vec4(current, 1.);
+		return vec4(current, depth);
 	}
 
 	//static: the same pixel, the jitter offsets of the frames average in it
 	if(uniforms.staticWeight > 0.){
-		let previous = textureLoad(history, coord, 0).rgb;
-		return vec4(mix(previous, current, uniforms.staticWeight), 1.);
+		let previous = textureLoad(history, coord, 0);
+		return mix(previous, vec4(current, depth), uniforms.staticWeight);
 	}
 
 	var historyColor : vec3<f32>;
+	var historyDepth : f32;
 	if(CAMERA_STILL){
 		//the image changes but the camera didn't move: the reprojected uv would be the pixel's own, where the catmull-rom
 		//filter is the texel itself. 1 load instead of the depth, the reprojection and the 5 taps
-		historyColor = max(textureLoad(history, coord, 0).rgb, vec3(0.));
+		let h = textureLoad(history, coord, 0);
+		historyColor = max(h.rgb, vec3(0.));
+		historyDepth = h.a;
 	}else{
 		let uv = (vec2<f32>(coord) + .5) / uniforms.resolution;
-		var d = getGBufferDistance(textureLoad(depthTexture, coord, 0), uv, uniforms.inverseProjection, uniforms.depthParams);
+		var d = getGBufferDistance(gBufferDepth, uv, uniforms.inverseProjection, uniforms.depthParams);
 		//the sky: far away, only the rotation of the camera moves it
 		if(d <= 0.){
 			d = 1000.;
@@ -129,19 +149,25 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
 		let p = uniforms.cameraPosition + getRay(uv) * d;
 		let uvOld = uv + projectToUV(uniforms.viewProjectionOldNoJitter, p) - projectToUV(uniforms.viewProjectionNoJitter, p);
 		if(any(uvOld < vec2(0.)) || any(uvOld >= vec2(1.))){
-			return vec4(current, 1.);
+			return vec4(current, depth);
 		}
 		historyColor = sampleHistory(uvOld);
+		historyDepth = textureSampleLevel(history, linearSampler, uvOld, 0.).a;
 	}
 
 	let maxCoord = vec2<i32>(uniforms.resolution) - 1;
 	var m1 = vec3(0.);
 	var m2 = vec3(0.);
+	var depthMin = depth;
+	var depthMax = depth;
 	for(var i = 0; i < 9; i++){
 		let c = clamp(coord + vec2(i % 3 - 1, i / 3 - 1), vec2(0), maxCoord);
 		let s = rgbToYCoCg(textureLoad(source, c, 0).rgb);
 		m1 += s;
 		m2 += s * s;
+		let z = getAlphaDepth(textureLoad(depthTexture, c, 0), c);
+		depthMin = min(depthMin, z);
+		depthMax = max(depthMax, z);
 	}
 	m1 /= 9.;
 	let sigma = sqrt(max(m2 / 9. - m1 * m1, vec3(0.)));
@@ -150,5 +176,6 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
 
 	let wCurrent = (1. - uniforms.feedback) / (1. + luma(current));
 	let wPrevious = uniforms.feedback / (1. + luma(previous));
-	return vec4((current * wCurrent + previous * wPrevious) / (wCurrent + wPrevious), 1.);
+	let resolvedDepth = mix(clamp(historyDepth, depthMin, depthMax), depth, 1. - uniforms.feedback);
+	return vec4((current * wCurrent + previous * wPrevious) / (wCurrent + wPrevious), resolvedDepth);
 }

@@ -329,12 +329,14 @@ export default class MapGeometry {
    * Before the gBuffer pass (drawGBuffer, drawTriangles): the far tiles into the groundAtlas, see atlasDistance. In passes
    * of its own. Returns whether what the gBuffer draws changed.
    */
-  // blur: of the tilt-shift, see AtlasView. height: of the gBuffer, in pixels
-  public prepareGBuffer(camera: MapCamera, blur: { slope: number; max: number }, height: number): boolean {
+  // blur: of the tilt-shift (TiltShift.getBlur), the atlas takes the one of the ground plane, see AtlasView. height: of
+  // the gBuffer, in pixels
+  public prepareGBuffer(camera: MapCamera, blur: { ground: number; max: number }, height: number): boolean {
     const layers = this.layers.map(layer => ({ enabled: layer.enabled.value, buffer: layer.buffer }));
     const changed = this.groundAtlas.update({
       eye: camera.worldPosition, frustum: this.frustum, viewProjection: camera.viewProjection,
-      pixelsPerUnit: height / (2 * Math.tan(camera.projection.FOV / 2)), texelPixels: this.elevation ? this.atlasTexelPixels : 0, blur,
+      pixelsPerUnit: height / (2 * Math.tan(camera.projection.FOV / 2)), texelPixels: this.elevation ? this.atlasTexelPixels : 0,
+      blur: { slope: blur.ground, max: blur.max },
     }, this.groundBuffer, layers);
     if (this.groundAtlas.flatDataChanged) this.flatAtlasChanged = true;
     return changed;

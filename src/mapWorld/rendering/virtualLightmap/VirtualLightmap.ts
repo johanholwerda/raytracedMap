@@ -43,8 +43,8 @@ const PACKED_ACCUMULATION_MAX = 508;
 //packedTexels: the sun rays count as this many paths (PACKED_SUN_SCALE of skyVisibilityTexel.wgsl)
 const PACKED_SUN_SCALE = 4;
 
-/** The blur of the tilt shift, see TiltShift.getBlur. */
-export type LightmapBlur = { slope: number; max: number };
+/** The blur of the tilt shift, see TiltShift.getBlur (TiltShiftBlur). */
+export type LightmapBlur = { slope: number; max: number; focus: number };
 
 /** The debug views of the deferred shading of the lightmap: the override LIGHTMAP_VIEW of deferredShading.wgsl. */
 export enum LightmapView {
@@ -551,6 +551,7 @@ export default class VirtualLightmap {
       m.setFloat('levelAngle', this.levelAngle.value);
       m.setFloat('blurSlope', blur.slope);
       m.setFloat('blurMax', blur.max);
+      m.setFloat('blurFocus', blur.focus);
       m.setFloat('blurTexelScale', this.blurTexelScale.value);
       m.setFloat('searchCount', this.searchCount.value);
       m.setFloat('accumulationMax', this.getAccumulationMax());
@@ -652,6 +653,7 @@ export default class VirtualLightmap {
     this.setAll('levelAngle', this.levelAngle.value);
     this.setAll('blurSlope', frame.blur.slope);
     this.setAll('blurMax', frame.blur.max);
+    this.setAll('blurFocus', frame.blur.focus);
     this.setAll('blurTexelScale', this.blurTexelScale.value);
     this.setAll('sampleCount', sampleCount);
     this.setAll('accumulationMax', this.getAccumulationMax());
