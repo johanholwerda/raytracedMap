@@ -40,7 +40,7 @@ const CITY_BUFFER_BYTES = 128 * 1024 * 1024;
 //the frame budget of the trace (traceFrameBudget, see updateTraceScale): the least part of traceSamplesMax it takes, how
 //fast the part goes to the one that fits (per frame read back), and the time of the trace below which a frame says
 //nothing about it
-const TRACE_SCALE_MIN = .1;
+const TRACE_SCALE_MIN = .25;
 const TRACE_SCALE_DOWN = .5;
 const TRACE_SCALE_UP = .15;
 const TRACE_TIMED_MIN_MS = .2;
@@ -117,13 +117,6 @@ export default class VirtualLightmap {
   private claimShader: ComputeShader;
   private selectShader: ComputeShader;
   private traceShader: ComputeShader;
-  // DEBUG (mobile-perf): the trace shader and the ?traceVariant ones, see useTraceVariant
-  public readonly traceVariants: ComputeShader[] = [];
-  public readonly claimVariants: ComputeShader[] = [];
-  public useTraceVariant(index: number): void {
-    this.traceShader = this.traceVariants[index];
-    this.claimShader = this.claimVariants[index];
-  }
   //packedTexels: clears the sun fields when the sun moves
   private clearSunShader: ComputeShader;
   //the ones above, which update waits for (see ComputeShader.asyncPipeline)
@@ -253,23 +246,6 @@ export default class VirtualLightmap {
     this.traceShader = new ComputeShader(renderer, 'traceVirtualLightmap', source, { ...options, kernel: 'trace_main' });
     this.clearSunShader = new ComputeShader(renderer, 'clearSunVirtualLightmap', source, { ...options, kernel: 'clear_sun_main' });
     this.pipelineShaders = [this.claimShader, this.selectShader, this.traceShader, this.clearSunShader];
-    // DEBUG (mobile-perf): ?traceVariant=NAME:1,NAME2:4 (repeatable), trace shaders with other defines, made with the
-    // others so every uniform reaches them. Swap in with __mapWorld.mapRenderer.skyLightmap.useTraceVariant(i)
-    for (const spec of new URLSearchParams(window.location.search).getAll('traceVariant')) {
-      const extra: Record<string, number> = {};
-      for (const kv of spec.split(',').filter(Boolean)) {
-        const [k, v] = kv.split(':');
-        extra[k] = Number(v ?? 1);
-      }
-      const variant = new ComputeShader(renderer, 'traceVirtualLightmap', source, { includes, defines: { ...defines, ...extra }, asyncPipeline: true, kernel: 'trace_main' });
-      this.traceVariants.push(variant);
-      this.pipelineShaders.push(variant);
-      const claimVariant = new ComputeShader(renderer, 'claimVirtualLightmap', source, { includes, defines: { ...defines, ...extra }, asyncPipeline: true, kernel: 'claim_main' });
-      this.claimVariants.push(claimVariant);
-      this.pipelineShaders.push(claimVariant);
-    }
-    this.traceVariants.unshift(this.traceShader);
-    this.claimVariants.unshift(this.claimShader);
     this.updateShaders = [...this.pipelineShaders];
     for (const s of this.updateShaders) {
       s.setConstant('WORK_GROUP_SIZE_X', this.workGroupSizeX);

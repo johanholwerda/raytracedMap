@@ -63,11 +63,9 @@ fn hitsBuilding(ro: vec3<f32>, rd: vec3<f32>, r0: vec4<f32>, r2: vec4<f32>) -> b
 	let top = r0.y;
 	let edgeStart = bitcast<u32>(r0.z);
 	let edgeCount = bitcast<u32>(r0.w) & CITY_EDGE_COUNT_MASK;
-#ifndef NO_BUILDING_OBB
 	if(!hitsBuildingBox(ro, rd, r0, r2)){
 		return false;
 	}
-#endif
 
 	var tCap = -1.;
 	if(rd.y < 0. && ro.y >= top){
