@@ -119,8 +119,10 @@ export default class VirtualLightmap {
   private traceShader: ComputeShader;
   // DEBUG (mobile-perf): the trace shader and the ?traceVariant ones, see useTraceVariant
   public readonly traceVariants: ComputeShader[] = [];
+  public readonly claimVariants: ComputeShader[] = [];
   public useTraceVariant(index: number): void {
     this.traceShader = this.traceVariants[index];
+    this.claimShader = this.claimVariants[index];
   }
   //packedTexels: clears the sun fields when the sun moves
   private clearSunShader: ComputeShader;
@@ -262,8 +264,12 @@ export default class VirtualLightmap {
       const variant = new ComputeShader(renderer, 'traceVirtualLightmap', source, { includes, defines: { ...defines, ...extra }, asyncPipeline: true, kernel: 'trace_main' });
       this.traceVariants.push(variant);
       this.pipelineShaders.push(variant);
+      const claimVariant = new ComputeShader(renderer, 'claimVirtualLightmap', source, { includes, defines: { ...defines, ...extra }, asyncPipeline: true, kernel: 'claim_main' });
+      this.claimVariants.push(claimVariant);
+      this.pipelineShaders.push(claimVariant);
     }
     this.traceVariants.unshift(this.traceShader);
+    this.claimVariants.unshift(this.claimShader);
     this.updateShaders = [...this.pipelineShaders];
     for (const s of this.updateShaders) {
       s.setConstant('WORK_GROUP_SIZE_X', this.workGroupSizeX);

@@ -3,9 +3,10 @@
  * dispatch a pass of its own while it records). Like the Profiler, every pass writes its start and its end to queries of
  * its own (2 per pass) and only the queries written in the frame are resolved: the frame is the time from the start of
  * its first pass to the end of its last one, the gaps between its submits included; the pass asked for with
- * passWrites(true) is passMs. On an S23 (Adreno, Vulkan) a pass writing only its end, a query written twice in a frame,
- * or resolving a query not written in the frame lost the device within a minute. Read back a few frames later: reading
- * has the latest times, and the frame index they are of.
+ * passWrites(true) is passMs. On an S23 (Adreno, Vulkan) the frame timer of before lost the device within a minute: most
+ * passes wrote only their end, to 1 query shared by all, and the queries resolved included some not written in the
+ * frame; this one, like the Profiler, didn't (which of those it was isn't known). Free: on the S23 the frames took as
+ * long with it off. Read back a few frames later: reading has the latest times, and the frame index they are of.
  * Off while the Profiler records (a pass has 1 set of timestamp writes), and without the timestamp-query feature.
  */
 export type GpuFrameTiming = {
