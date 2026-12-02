@@ -480,6 +480,7 @@ export default class MapWorld {
     this.cameraRig.update(this.video?.stick ?? this.ui?.joystickValue, !this.video && !this.bench);
     this.cameraRig.updateFarPlane(this.mapRenderer.viewDistance);
     const far = this.far.updateBand();
+    this.ui?.setFlyState(this.cameraRig.band <= 0, this.cameraRig.airplane.active);
 
     const tilesLoading = map.update(this.renderer.time.dt, this.mapRenderer.sun.lightDir);
     this.mapRenderer.updateFrustum();

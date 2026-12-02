@@ -43,6 +43,10 @@ export default class MapWorldUI {
   private joystick?: Joystick;
   private static readonly CONTROLS_HINT_MS = 8000;
   private controlsHintEl?: HTMLDivElement;
+  // the Fly / Orbit button, see setFlyState
+  private airplaneButton!: HTMLButtonElement;
+  private flyAvailable: boolean = true;
+  private flying: boolean = false;
 
   constructor(private parent: HTMLElement, private callbacks: MapWorldUICallbacks) {
     this.buttonBar = this.createButtonBar();
@@ -90,12 +94,28 @@ export default class MapWorldUI {
     this.createSearchBox(bar);
     this.createButton(bar, 'Random', () => this.callbacks.onRandomCity());
     const airplane = this.createButton(bar, 'Fly', () => {
-      const flying = this.callbacks.onToggleAirplane();
-      airplane.textContent = flying ? 'Orbit' : 'Fly';
+      this.setFlyState(this.flyAvailable, this.callbacks.onToggleAirplane());
       // the arrow keys and space would otherwise act on the focused button
       airplane.blur();
     });
+    this.airplaneButton = airplane;
     return bar;
+  }
+
+  /**
+   * Each frame: whether the plane can take off (not in the band of the far map or past it, see MapCameraRig.toggleAirplane)
+   * and whether it flies. Where it can't the button is hidden (keeping its room, the bar doesn't jump while zooming).
+   */
+  public setFlyState(available: boolean, flying: boolean): void {
+    available ||= flying;
+    if (available !== this.flyAvailable) {
+      this.flyAvailable = available;
+      this.airplaneButton.style.visibility = available ? '' : 'hidden';
+    }
+    if (flying !== this.flying) {
+      this.flying = flying;
+      this.airplaneButton.textContent = flying ? 'Orbit' : 'Fly';
+    }
   }
 
   private createButton(parent: HTMLElement, label: string, onClick: () => void): HTMLButtonElement {
