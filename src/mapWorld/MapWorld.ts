@@ -172,8 +172,10 @@ export default class MapWorld {
     // for video/tileLatency.mjs, which reads the timings and moves the camera
     if (urlParams.has('tileTimings') || urlParams.has('remote')) (window as any).__mapWorld = this;
     if (urlParams.has('video')) this.video = this.createVideo();
-    // ?farRgba: the far map's atlas uncompressed, for comparing with BC1
+    // ?farRgba: the far map's atlas uncompressed, for comparing with BC1 or ETC2
     if (urlParams.has('farRgba')) FarMap.compressAtlas = false;
+    // ?farEtc2: the atlas in ETC2 (off by default, too slow to encode), also where the device has BC1
+    if (urlParams.has('farEtc2')) FarMap.useEtc2 = true;
     this.renderer.setClearColor(0, 0, 0, 1);
 
     this.cameraRig = new MapCameraRig(this.renderer, map.projection, map.heightField, () => !map.elevationEnabled,

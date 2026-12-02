@@ -208,6 +208,8 @@ export default class Renderer {
     this.options.requiredFeatures.push('primitive-index');
     //BC compressed textures (desktop GPUs), for what compresses its textures when the device has it
     this.options.requiredFeatures.push('texture-compression-bc');
+    //ETC2 compressed textures (phones; the far map uses them only on request, see FarMap.useEtc2)
+    this.options.requiredFeatures.push('texture-compression-etc2');
 
     this.options.requiredFeatures = this.checkRequiredFeaturesAgainstAdapterFeatures(adapter, this.options.requiredFeatures);
 

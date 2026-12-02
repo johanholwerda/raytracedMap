@@ -27,6 +27,7 @@ import borderShader from './farTileBorder.wgsl?raw';
 import shadeShader from './farTileShade.wgsl?raw';
 import compositeShader from './farMapComposite.wgsl?raw';
 import bc1Shader from './farTileBc1.wgsl?raw';
+import etc2Shader from './farTileEtc2.wgsl?raw';
 import lightEncoding from './farLightEncoding.wgsl?raw';
 
 // TILE_TEXELS (farMapCoords.ts): the same as the pixels of an elevation tile, a tile at a zoom of the data is 1 to 1
@@ -49,8 +50,8 @@ const DEM_ZOOM_MIN = 10;
 const BASE_LEVEL_MAX = 2;
 // The atlas: slots of TILE_TEXELS. 1024 on desktop, 256 on phones. With 512 a view of the globe tilted toward the
 // horizon needed more tiles than fit, and took coarser ones (see lodBias). 2 of them (lit and the map style), BC1 where
-// the device has the feature (desktop, see FarMap.compressAtlas): 2 x 32 MB, else rgba8: 2 x 256 MB on desktop, 2 x 64 MB
-// on phones
+// the device has the feature (desktop, Adreno, see FarMap.compressAtlas): 2 x 32 MB on desktop, 2 x 8 MB on phones, else
+// rgba8: 2 x 256 MB on desktop, 2 x 64 MB on phones. ETC2 only on request (FarMap.useEtc2)
 const ATLAS_WIDTH = isMobile() ? 4096 : 8192;
 const ATLAS_HEIGHT = isMobile() ? 4096 : 8192;
 // The tiles of the place a flight goes to (see update): the one it is in at the levels from above the base ones to
@@ -270,13 +271,28 @@ function hashTile(z: number, x: number, y: number): number {
  * it was. The slots go to the tiles that were in view longest ago.
  */
 export default class FarMap {
-  /** Whether the atlas is BC1 (see the class); false on the URL with ?farRgba, for comparing. */
+  /**
+   * Whether the atlas is compressed, BC1 or ETC2 (see ATLAS_WIDTH); false on the URL with ?farRgba, for comparing.
+   */
   public static compressAtlas = true;
+  /**
+   * ETC2 for the atlas, even where the device has BC1 too (Adreno has both): on the URL with ?farEtc2. Off by default:
+   * the encoding is too slow (see encoder: on the S23 a zoom out hitched, 35 frames over 50 ms against BC1's 12), the
+   * devices without BC1 (iPhone) take rgba8.
+   */
+  public static useEtc2 = false;
   // the tiles lit like the 3D map, and in the map style (at the same slots), see mapStyle
   private readonly atlas: Texture2D | RenderTexture;
   private readonly styleAtlas: Texture2D | RenderTexture;
-  // BC1: the encoder of a shaded tile (farTileBc1.wgsl) and the blocks it writes, copied into the slot: per atlas
-  private readonly bc1: { shader: ComputeShader; blocks: GPUBuffer[] } | null = null;
+  // BC1 or ETC2: the encoder of a shaded tile (farTileBc1.wgsl, farTileEtc2.wgsl) and the blocks it writes, copied into
+  // the slot: per atlas. Both 8 bytes per block of 4 x 4. The cost of a tile of the atlas (RTX 3080, 128 tiles of a
+  // zoom out from z9 to z16, the error against the shaded tile in PSNR): BC1 .0027 ms, 37.5 dB. ETC2 .060 ms, 38.2 dB,
+  // the modes (part of the blocks, rms) planar 47% (1.1), differential 39% (3.9), T 7% (4.6), H 5% (5.0), individual 2%
+  // (5.2). Every mode tried for every block: .061 ms, the same error (the skips of farTileEtc2.wgsl save little). Without
+  // T and H: .042 ms, 37.7 dB. On a Galaxy S23 (Adreno 740, which has BC1 too, see useEtc2; 64 tiles from z12 to z15):
+  // BC1 .024 ms, 38.6 dB; ETC2 1.97 ms, 38.9 dB, of which the plane .13 ms, ETC1 most of the rest; ETC1 with one step
+  // (not 2) 1.18 ms, 38.6 dB; without T and H 1.51 ms, 38.2 dB
+  private readonly encoder: { shader: ComputeShader; blocks: GPUBuffer[] } | null = null;
   private readonly slotsPerRow = ATLAS_WIDTH / TILE_TEXELS;
   private readonly slotCount = (ATLAS_WIDTH / TILE_TEXELS) * (ATLAS_HEIGHT / TILE_TEXELS);
   private readonly freeSlots: number[] = [];
@@ -358,16 +374,20 @@ export default class FarMap {
 
   constructor(private renderer: Renderer, private projection: MapProjection, private tileService: OpenFreeMapTileService,
     sky: MapSky, private palette: FarMapPalette) {
-    if (FarMap.compressAtlas && renderer.device.features.has('texture-compression-bc')) {
+    const features = renderer.device.features;
+    const etc2 = FarMap.useEtc2 && features.has('texture-compression-etc2');
+    const bc1 = features.has('texture-compression-bc') && !etc2;
+    if (FarMap.compressAtlas && (bc1 || etc2)) {
+      const name = bc1 ? 'farTileBc1' : 'farTileEtc2';
       const atlas = () => new Texture2D(renderer, ATLAS_WIDTH, ATLAS_HEIGHT, {
-        format: 'bc1-rgba-unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+        format: bc1 ? 'bc1-rgba-unorm' : 'etc2-rgb8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
       });
       this.atlas = atlas();
       this.styleAtlas = atlas();
-      const shader = new ComputeShader(renderer, 'farTileBc1', bc1Shader, { kernel: 'main', includes: [FAR_CONSTANTS] });
+      const shader = new ComputeShader(renderer, name, bc1 ? bc1Shader : etc2Shader, { kernel: 'main', includes: [FAR_CONSTANTS] });
       // 8 bytes per block of 4 x 4
-      const blocks = () => renderer.createBuffer(TILE_TEXELS * TILE_TEXELS / 2, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC, false, 'farTileBc1');
-      this.bc1 = { shader, blocks: [blocks(), blocks()] };
+      const blocks = () => renderer.createBuffer(TILE_TEXELS * TILE_TEXELS / 2, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC, false, name);
+      this.encoder = { shader, blocks: [blocks(), blocks()] };
     } else {
       this.atlas = new RenderTexture(renderer, ATLAS_WIDTH, ATLAS_HEIGHT, { formats: ['rgba8unorm'], depth: false });
       this.styleAtlas = new RenderTexture(renderer, ATLAS_WIDTH, ATLAS_HEIGHT, { formats: ['rgba8unorm'], depth: false });
@@ -669,8 +689,8 @@ export default class FarMap {
       baked: this.baked,
       bakedTotal: this.bakedTotal,
       slots: [this.entries.size, this.slotCount],
-      // the 2 atlases, BC1: half a byte per texel
-      atlasBytes: 2 * ATLAS_WIDTH * ATLAS_HEIGHT * (this.bc1 ? .5 : 4),
+      // the 2 atlases, BC1 or ETC2: half a byte per texel
+      atlasBytes: 2 * ATLAS_WIDTH * ATLAS_HEIGHT * (this.encoder ? .5 : 4),
       vectors, dems,
       vectorJobs: this.jobCounts.vector,
       demJobs: this.jobCounts.dem,
@@ -1028,23 +1048,23 @@ export default class FarMap {
     m.setFloat('mercatorYStep', 1 / (TILE_TEXELS * Math.pow(2, z)));
     renderer.blit(null, this.shadeTarget, m);
 
-    // into the slot of each atlas: compressed to BC1 (the blocks buffers are used again by the next bake, after these
-    // copies in the same command encoder), or copied
+    // into the slot of each atlas: compressed to BC1 or ETC2 (the blocks buffers are used again by the next bake, after
+    // these copies in the same command encoder), or copied
     const slotX = (entry.slot % this.slotsPerRow) * TILE_TEXELS, slotY = Math.floor(entry.slot / this.slotsPerRow) * TILE_TEXELS;
     const atlases = [this.atlas, this.styleAtlas];
-    const bc1 = this.bc1;
-    if (bc1) {
+    const compress = this.encoder;
+    if (compress) {
       for (let i = 0; i < 2; i++) {
-        bc1.shader.setTexture('source', this.shadeTarget.getView(i));
-        bc1.shader.setBuffer('blocks', bc1.blocks[i]);
+        compress.shader.setTexture('source', this.shadeTarget.getView(i));
+        compress.shader.setBuffer('blocks', compress.blocks[i]);
         // workgroups of 8 x 8 blocks of 4 x 4 texels
-        renderer.dispatchCompute(bc1.shader, TILE_TEXELS / 4 / 8, TILE_TEXELS / 4 / 8);
+        renderer.dispatchCompute(compress.shader, TILE_TEXELS / 4 / 8, TILE_TEXELS / 4 / 8);
       }
       renderer.endPasses();
       const encoder = renderer.start();
       for (let i = 0; i < 2; i++) {
         encoder.copyBufferToTexture(
-          { buffer: bc1.blocks[i], bytesPerRow: TILE_TEXELS / 4 * 8, rowsPerImage: TILE_TEXELS / 4 },
+          { buffer: compress.blocks[i], bytesPerRow: TILE_TEXELS / 4 * 8, rowsPerImage: TILE_TEXELS / 4 },
           { texture: atlases[i].gpuTexture, origin: [slotX, slotY, 0] }, [TILE_TEXELS, TILE_TEXELS, 1],
         );
       }
@@ -1180,7 +1200,7 @@ export default class FarMap {
     this.mapColors.destroy();
     this.shadeMaterial.destruct();
     this.compositeMaterial.destruct();
-    this.bc1?.shader.destruct();
-    this.bc1?.blocks.forEach((b) => b.destroy());
+    this.encoder?.shader.destruct();
+    this.encoder?.blocks.forEach((b) => b.destroy());
   }
 }
