@@ -53,7 +53,7 @@ fn getBuildingHit(ro : vec3<f32>, rd : vec3<f32>, r0 : vec4<f32>) -> RecordHit {
   let base = r0.x;
   let top = r0.y;
   let edgeStart = bitcast<u32>(r0.z);
-  let edgeCount = bitcast<u32>(r0.w);
+  let edgeCount = bitcast<u32>(r0.w) & CITY_EDGE_COUNT_MASK;
   var tCap = -1.;
   if (rd.y < 0. && ro.y >= top) {
     tCap = (top - ro.y) / rd.y;
@@ -126,7 +126,7 @@ fn getTreeHitDistance(ro : vec3<f32>, rd : vec3<f32>, r0 : vec4<f32>, r1 : vec4<
 // trace kept no face: the face of the hit itself is getBuildingHitFace
 fn getBuildingFace(p : vec3<f32>, rd : vec3<f32>, r0 : vec4<f32>) -> CityFace {
   let edgeStart = bitcast<u32>(r0.z);
-  let edgeCount = bitcast<u32>(r0.w);
+  let edgeCount = bitcast<u32>(r0.w) & CITY_EDGE_COUNT_MASK;
   var nearest = min(abs(p.y - r0.y), abs(p.y - r0.x));
   // a cap: the roof when the ray comes down on it
   var face = CityFace(vec3(0., -sign(rd.y), 0.), select(CITY_FACE_NONE, CITY_FACE_ROOF, rd.y < 0.), 0.);

@@ -9,6 +9,10 @@ const MIN_DIST: f32 = 2e-5;
 //-k), see CityTraceBlock in cityLayout.ts
 const CITY_LEAF = 0x80000000u;
 const CITY_TREE = 0x80000000u;
+//the edge count of a building record (r0.w), and the ratio of the sides of its oriented box above it in
+//CITY_OBB_RATIO_STEPS, see CityTraceBlock in cityLayout.ts
+const CITY_EDGE_COUNT_MASK = 0xFFFFu;
+const CITY_OBB_RATIO_SCALE = 1. / 32767.;
 //the top level BVH (the tiles) and the BVH of a tile (a dense one is about 16 deep) on 1 stack. Only 32 is safe (the
 //most depth, see BLOCK_DEPTH_MAX and TOP_DEPTH_MAX in cityLayout.ts): a push past the end drops the far child, which
 //misses its buildings. On real rays of Amsterdam and New York 8 missed 2-3 hits in a million, 16 none, and on an S23
@@ -51,13 +55,19 @@ whether the ray hits a building: its footprint (with its holes) extruded from it
 intersectBuilding in cityTrace.wgsl. A wall the ray crosses between the base and the roof ends it in the loop over the
 edges. Else the point where the ray crosses the plane of the roof (from above) or of the floor (from below) is inside the
 footprint, even-odd, which takes all edges.
-r0: the building record (base, top, edgeStart, edgeCount)
+r0: the building record (base, top, edgeStart, edgeCount | ratio << 16), r2 its oriented box (center.xz, u.xz), see
+CityTraceBlock. A ray that misses the box (from base to top) misses the building without the edges
  */
-fn hitsBuilding(ro: vec3<f32>, rd: vec3<f32>, r0: vec4<f32>) -> bool {
+fn hitsBuilding(ro: vec3<f32>, rd: vec3<f32>, r0: vec4<f32>, r2: vec4<f32>) -> bool {
 	let base = r0.x;
 	let top = r0.y;
 	let edgeStart = bitcast<u32>(r0.z);
-	let edgeCount = bitcast<u32>(r0.w);
+	let edgeCount = bitcast<u32>(r0.w) & CITY_EDGE_COUNT_MASK;
+#ifndef NO_BUILDING_OBB
+	if(!hitsBuildingBox(ro, rd, r0, r2)){
+		return false;
+	}
+#endif
 
 	var tCap = -1.;
 	if(rd.y < 0. && ro.y >= top){
@@ -117,13 +127,27 @@ fn hitsTree(ro: vec3<f32>, rd: vec3<f32>, r0: vec4<f32>, r1: vec4<f32>) -> bool 
 	return (crown.y > MIN_DIST && crown.x <= crown.y) || (trunk.y > MIN_DIST && trunk.x <= trunk.y);
 }
 
+//whether the ray reaches the oriented box of a building record (r0, r2, see hitsBuilding) further than MIN_DIST: in
+//the frame of the box (like hitsTree) the slabs along u, along u turned by 90 degrees, and in y from base to top
+fn hitsBuildingBox(ro: vec3<f32>, rd: vec3<f32>, r0: vec4<f32>, r2: vec4<f32>) -> bool {
+	let u = r2.zw;
+	let v = vec2(-u.y, u.x);
+	let w = ro.xz - r2.xy;
+	let p = vec3(dot(w, u), ro.y, dot(w, v));
+	let d = vec3(dot(rd.xz, u), rd.y, dot(rd.xz, v));
+	let ratio = f32(bitcast<u32>(r0.w) >> 16u) * CITY_OBB_RATIO_SCALE;
+	let invD = getInverseDirection(d);
+	let t = intersectAABB(p * invD, invD, vec3(-1., r0.x, -ratio), vec3(1., r0.y, ratio));
+	return t.y > MIN_DIST && t.x <= t.y;
+}
+
 //whether the ray hits the building or tree of a record
 fn hitsRecord(ro: vec3<f32>, rd: vec3<f32>, record: u32) -> bool {
 	let r0 = cityBuffer[record];
 	if(bitcast<u32>(r0.w) >= CITY_TREE){
 		return hitsTree(ro, rd, r0, cityBuffer[record + 1u]);
 	}
-	return hitsBuilding(ro, rd, r0);
+	return hitsBuilding(ro, rd, r0, cityBuffer[record + 2u]);
 }
 
 //The node a ray from ro along rd starts at (invRd: getInverseDirection): the root of the top level BVH, or the root of
