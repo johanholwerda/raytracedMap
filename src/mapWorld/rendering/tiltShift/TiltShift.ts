@@ -73,7 +73,7 @@ export default class TiltShift {
   public readonly target: RenderTexture;
   //called when a param changes the blur (getBlur), which the AO and the lightmap of the host follow
   public onChange: (() => void) | null = null;
-  // off: no blur, whatever the params. The free camera (WASD) looks level, where the ground plane of the lens would
+  // off: no blur, whatever the params. The free camera (drone) looks level, where the ground plane of the lens would
   // blur everything
   private _suppressed = false;
 

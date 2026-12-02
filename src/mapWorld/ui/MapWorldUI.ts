@@ -21,7 +21,7 @@ export type MapWorldUICallbacks = {
 };
 
 /**
- * The DOM overlays of MapWorld: the button bar (city search, random city, orbit / fly / WASD), the OpenStreetMap attribution
+ * The DOM overlays of MapWorld: the button bar (city search, random city, orbit / fly / drone), the OpenStreetMap attribution
  * and the tile error toasts. The whole world is on the map itself, zoomed out: see FarMap.
  */
 export default class MapWorldUI {
@@ -94,12 +94,12 @@ export default class MapWorldUI {
     this.parent.appendChild(bar);
     this.createSearchBox(bar);
     this.createButton(bar, 'Random', () => this.callbacks.onRandomCity());
-    const labels: Record<CameraMode, string> = { orbit: 'Orbit', fly: 'Fly', wasd: 'WASD' };
+    const labels: Record<CameraMode, string> = { orbit: 'Orbit', fly: 'Fly', drone: 'Drone' };
     for (const mode of Object.keys(labels) as CameraMode[]) {
       const button = this.createButton(bar, labels[mode], () => {
         const now = this.callbacks.onSetCameraMode(mode);
         this.setCameraModeState(this.modesAvailable, now);
-        if (now === 'wasd' && mode === 'wasd') this.showControlsHint('WASD to move, Q / E down / up, Shift faster, drag to look');
+        if (now === 'drone' && mode === 'drone') this.showControlsHint('WASD to move, Q / E down / up, Shift faster, drag to look');
         // the arrow keys and space would otherwise act on the focused button
         button.blur();
       });

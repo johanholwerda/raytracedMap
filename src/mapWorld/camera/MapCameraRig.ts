@@ -9,7 +9,7 @@ import type { ShadowMapAhead } from '../rendering/sun/ShadowMap';
 import type { UrlCamera } from '../MapUrlSync';
 import AirplaneController from './AirplaneController';
 import OrbitKeyRotation from './OrbitKeyRotation';
-import WasdController from './WasdController';
+import DroneController from './DroneController';
 import {
   FAR_BAND_END, FAR_BAND_START, farBand, farDistanceMax, farTilt, GlobeFrame, globeCentering, globeRadius, latLngToUnit, PITCH_DOWN, unitToLatLng, type Vec3,
 } from '../farMap/farMapCoords';
@@ -62,8 +62,8 @@ const PICK_GROUND_MIN_STEP_M = 1;
 
 export type CameraView = { pitch: number; yaw: number; distance: number };
 
-/** What moves the camera: the orbit camera, the plane (the Fly button) or the free camera (the WASD button). */
-export type CameraMode = 'orbit' | 'fly' | 'wasd';
+/** What moves the camera: the orbit camera, the plane (the Fly button) or the free camera (the Drone button). */
+export type CameraMode = 'orbit' | 'fly' | 'drone';
 
 /**
  * The camera in a frame fixed to the earth, see MapCameraRig.earthView: the eye and the axes of the view (back is
@@ -86,15 +86,15 @@ export function startCameraView(urlCamera: UrlCamera | null, metersToNorm: numbe
 
 /**
  * The camera of the map and what moves it: the orbit camera (MapCamera) that rides the ground, the airplane mode
- * (the Fly button: flies with WASD / the arrows), the free camera (the WASD button: moves with the keys, looks with a
+ * (the Fly button: flies with WASD / the arrows), the free camera (the Drone button: moves with the keys, looks with a
  * drag) and the keys / touch joystick that rotate the orbit camera.
  */
 export default class MapCameraRig {
   public readonly camera: MapCamera;
   // the airplane button: flies the camera with WASD / the arrows instead of orbiting
   public readonly airplane: AirplaneController;
-  // the WASD button: moves the eye with the keys, a drag looks around
-  public readonly wasd: WasdController;
+  // the Drone button: moves the eye with the keys / the joystick, a drag looks around
+  public readonly drone: DroneController;
   // not flying: WASD / the arrows and the touch joystick rotate the orbit camera
   private orbitKeys: OrbitKeyRotation;
   /**
@@ -144,9 +144,9 @@ export default class MapCameraRig {
     this.camera.pivot.position = new Vector3(0, 0, 0);
     this.airplane = new AirplaneController(renderer, this.camera);
     this.airplane.ground = (x, z) => this.heightField.heightAt(x, z);
-    this.wasd = new WasdController(renderer, this.camera);
-    this.wasd.ground = (x, z) => this.heightField.heightAt(x, z) ?? (this.flatGround() ? 0 : null);
-    this.wasd.obstacle = (origin, direction, maxT) => this.buildingDistance(origin, direction, maxT, false);
+    this.drone = new DroneController(renderer, this.camera);
+    this.drone.ground = (x, z) => this.heightField.heightAt(x, z) ?? (this.flatGround() ? 0 : null);
+    this.drone.obstacle = (origin, direction, maxT) => this.buildingDistance(origin, direction, maxT, false);
     this.orbitKeys = new OrbitKeyRotation(renderer, this.camera);
     // the wheel: ends a flight, and in the globe view zooms toward what is under the cursor
     renderer.mouseListener.addWheelEvent(() => {
@@ -429,7 +429,7 @@ export default class MapCameraRig {
    * the sunAngleX/Y params (elevation, heading), see timeOfDaySunAngles. Only the yaw turns, the pitch stays.
    */
   public turnAwayFromSun(sunAngleX: number, sunAngleY: number, minAngle: number): void {
-    const free = this.airplane.active ? this.airplane : this.wasd.active ? this.wasd : null;
+    const free = this.airplane.active ? this.airplane : this.drone.active ? this.drone : null;
     const euler = this.camera.rotationController.eulerXY;
     const pitch = free ? free.viewPitch : euler.x;
     const yaw = free ? free.heading : euler.y;
@@ -444,7 +444,7 @@ export default class MapCameraRig {
 
   /** What moves the camera now. */
   public get mode(): CameraMode {
-    return this.airplane.active ? 'fly' : this.wasd.active ? 'wasd' : 'orbit';
+    return this.airplane.active ? 'fly' : this.drone.active ? 'drone' : 'orbit';
   }
 
   /**
@@ -456,12 +456,12 @@ export default class MapCameraRig {
     if (mode !== 'orbit' && this.band > 0) return this.mode;
     this.airplane.exit();
     // the bank the plane (or the free camera) had: eased out by the one taking over, see AirplaneController.exitBank
-    if (this.wasd.active) this.airplane.exitBank = this.wasd.bank;
-    this.wasd.exit(this.projection.metersToNorm);
+    if (this.drone.active) this.airplane.exitBank = this.drone.bank;
+    this.drone.exit(this.projection.metersToNorm);
     this.orbitKeys.reset();
     if (mode === 'fly') this.airplane.enter(this.projection.metersToNorm);
-    else if (mode === 'wasd') {
-      this.wasd.enter(this.airplane.exitBank);
+    else if (mode === 'drone') {
+      this.drone.enter(this.airplane.exitBank);
       this.airplane.exitBank = 0;
     }
     return this.mode;
@@ -470,7 +470,7 @@ export default class MapCameraRig {
   /** The projection is centered elsewhere: the pivot on the new center, the plane keeps flying around it. */
   public recenter(): void {
     if (this.airplane.active) this.airplane.recenter();
-    if (this.wasd.active) this.wasd.recenter();
+    if (this.drone.active) this.drone.recenter();
     this.camera.pivot.position = new Vector3(0, 0, 0);
     this.globe.set(this.projection.latMid, this.projection.lngMid);
     this.camera.setDistanceLimit(CAMERA_DISTANCE_MIN, farDistanceMax(this.projection));
@@ -485,9 +485,9 @@ export default class MapCameraRig {
     if (this.airplane.active) {
       this.band = 0;
       this.airplane.update(this.projection.metersToNorm, stick);
-    } else if (this.wasd.active) {
+    } else if (this.drone.active) {
       this.band = 0;
-      this.wasd.update(this.projection.metersToNorm, stick);
+      this.drone.update(this.projection.metersToNorm, stick);
     } else {
       // in the band the keys don't rotate, and what the mouse or the fingers turn of the rotation is undone after the
       // update: back below the band the camera has the pitch and the yaw it had going into it

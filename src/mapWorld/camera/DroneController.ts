@@ -14,7 +14,7 @@ const KEYS = {
   fast: ['ShiftLeft', 'ShiftRight'],
 };
 const ALL_KEYS = Object.values(KEYS).flat();
-// see WasdController.pushOut and clearanceAround: 8 directions level, 8 each 45 degrees up and down, down and up (unit
+// see DroneController.pushOut and clearanceAround: 8 directions level, 8 each 45 degrees up and down, down and up (unit
 // vectors). The near plane reaches out diagonally too: over a roof edge, under an overhang
 const PUSH_DIRECTIONS: [number, number, number][] = [
   ...[0, 1, -1].flatMap((elevation) => Array.from({ length: 8 }, (_, i): [number, number, number] => {
@@ -25,7 +25,7 @@ const PUSH_DIRECTIONS: [number, number, number][] = [
 ];
 
 /**
- * The WASD button: a free camera. W/S (or up/down) moves along the view, A/D (or left/right) sideways, E / space up and
+ * The Drone button: a free camera. W/S (or up/down) moves along the view, A/D (or left/right) sideways, E / space up and
  * Q down, shift faster; a drag looks around. The speed goes with the height over the ground: slow in the streets, fast
  * high up.
  *
@@ -33,16 +33,16 @@ const PUSH_DIRECTIONS: [number, number, number][] = [
  * hits the ground (at most PIVOT_MAX_M away), so the tile streaming, the shadows and the tilt-shift that work around the
  * pivot at the camera distance keep working.
  */
-export default class WasdController {
+export default class DroneController {
   // m/s at full input: the height over the ground times speedPerHeight, at least minSpeed; shift times fastFactor
   public minSpeed = 12;
   public speedPerHeight = 1.2;
   public fastFactor = 4;
   // m: the eye stays this far above the ground, and at most maxHeight above it (the far map's band is not for this mode)
-  public clearance = 10;
+  public clearance = 20;
   // m: the eye stays this far from the buildings, see move and pushOut
   public buildingClearance = 5;
-  // Both clearances are at least this many near planes: the corners of the near plane reach ~1.5 of it from the eye
+  // The building clearance is at least this many near planes (the ground one twice that): the corners of the near plane reach ~1.5 of it from the eye
   // (fov 1, a wide screen), closer they cut into the wall. The near plane is 0.01 world units, ~9 m in Amsterdam
   private readonly clearanceNear = 1.6;
   // 1 / seconds: approaching a building or the ground, the speed toward it is at most the gap left to the clearance
@@ -201,12 +201,14 @@ export default class WasdController {
     const previous = [this.x, this.y, this.z];
     const nearMargin = this.clearanceNear * this.camera.projection.near;
     const margin = Math.max(this.buildingClearance * metersToNorm, nearMargin);
-    this.brake(margin * this.brakeMargin, Math.max(this.clearance * metersToNorm, nearMargin), metersToNorm);
+    // over the terrain twice the near planes of the buildings' margin: low over the ground it went too close
+    const groundMargin = Math.max(this.clearance * metersToNorm, 2 * nearMargin);
+    this.brake(margin * this.brakeMargin, groundMargin, metersToNorm);
     this.move(this.velocity.x * dt, this.velocity.y * dt, this.velocity.z * dt, margin);
     const ground = this.ground(this.x, this.z);
     if (ground !== null) {
       // the ground pushes up (a hill ahead), the max height down: also into a building above, rarely
-      this.y = clamp(this.y, ground + Math.max(this.clearance * metersToNorm, nearMargin), ground + this.maxHeight * metersToNorm);
+      this.y = clamp(this.y, ground + groundMargin, ground + this.maxHeight * metersToNorm);
     }
     this.pushOut(margin);
     // Where pushOut couldn't make room (a gap or a courtyard narrower than twice the margin: it ends up halfway, the

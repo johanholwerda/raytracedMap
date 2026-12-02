@@ -64,7 +64,7 @@ function removeMobileConsole(): void {
  *
  * The parts:
  *  - MapManager: the map data (the place, the tile streaming, the heights of the ground), it starts before the GPU
- *  - MapCameraRig: the orbit camera riding the ground, the airplane mode and the free (WASD) camera
+ *  - MapCameraRig: the orbit camera riding the ground, the airplane mode and the free (drone) camera
  *  - MapRenderer: draws the frame (the shadows, the deferred or the forward path, the post), with the shading params
  *  - MapUrlSync, BuildingPicker and MapWorldUI (the DOM overlays)
  * This class starts them, ties them together (a new place, the elevation, the quality, the time of day) and runs the
@@ -481,7 +481,7 @@ export default class MapWorld {
     this.cameraRig.updateFarPlane(this.mapRenderer.viewDistance);
     const far = this.far.updateBand();
     this.ui?.setCameraModeState(this.cameraRig.band <= 0, this.cameraRig.mode);
-    this.mapRenderer.tiltShift.suppressed = this.cameraRig.mode === 'wasd';
+    this.mapRenderer.tiltShift.suppressed = this.cameraRig.mode === 'drone';
 
     const tilesLoading = map.update(this.renderer.time.dt, this.mapRenderer.sun.lightDir);
     this.mapRenderer.updateFrustum();
