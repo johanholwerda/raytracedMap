@@ -346,6 +346,11 @@ export default class Renderer {
   }
 
   public update(time: number) {
+    //the GPU times of the frame before, of all of its submits (finish can be called more than once in a frame). Work
+    //recorded since its last submit is submitted first, its passes are of that frame too
+    this.finish();
+    this.profiler.endFrame();
+
     this.time.update(time);
 
     //work recorded between frames (a texture that finished loading generates its mipmaps, a video copies a frame)
@@ -430,8 +435,6 @@ export default class Renderer {
     this.uniformUploadSize = 0;
     this.uniformEpoch++;
 
-    const resolution = this.profiler.resolve(this._commandEncoder);
-
     this.device.queue.submit([this._commandEncoder.finish()]);
 
     //right after the submit the buffer can be replaced: the work that used it is submitted and nothing of the next
@@ -441,10 +444,6 @@ export default class Renderer {
     }
     //the next command encoder can reuse the whole buffer: its writeBuffer is ordered after this submit
     this.uniformDataOffset = 0;
-
-    if (resolution) {
-      this.profiler.read(resolution.queryReadBuffer, resolution.queryLabels, resolution.bufferIndex, resolution.frameCounter);
-    }
 
     this._commandEncoder = null;
     this.currentRenderTexture = this.renderTexture;

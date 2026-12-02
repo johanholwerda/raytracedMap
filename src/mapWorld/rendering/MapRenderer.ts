@@ -31,6 +31,7 @@ import MapWater from './deferred/MapWater';
 import ReprojectedSSAO, { SSAOMode } from './ssao/ReprojectedSSAO';
 import TAA from './taa/TAA';
 import TiltShift from './tiltShift/TiltShift';
+import ScreenComposite, { ScreenMode } from './screenComposite/ScreenComposite';
 import VirtualLightmap, { LightmapView } from './virtualLightmap/VirtualLightmap';
 import type { LightmapBlur } from './virtualLightmap/VirtualLightmap';
 import SunShadows from './sun/SunShadows';
@@ -76,10 +77,11 @@ export type MapFrame = {
  * (DeferredShading) with the light of the virtual lightmap, the reprojected SSAO over it, and TAA instead of
  * MSAA, then the PostProcess (the AO composite, the cars and the tilt-shift). The forward quality takes the
  * ForwardPath instead. It owns the passes, what is drawn (MapGeometry, CarTraffic), the sun (SunShadows), the water
- * (MapWater), the snow (MapSnow) and the params of the shading.
+ * (MapWater), the snow (MapSnow), the params of the shading and the last pass onto the screen (ScreenComposite).
  *
  * A frame: the shadows (shadow map, terrain sun), then the forward path, the deferred path or a debug view. The
  * deferred path decides what it does at its start (beginDeferredFrame), draws the scene (drawDeferredScene) and the post.
+ * Then (present) the image onto the screen, with the far map, which is prepared in between.
  */
 export default class MapRenderer {
   public readonly geometry: MapGeometry;
@@ -96,6 +98,12 @@ export default class MapRenderer {
   public readonly snow: MapSnow;
   // the sky of the atmosphere for the sun of SunShadows: the sky, its light, the sun light and the end of the fog
   public readonly sky: MapSky;
+  // the last pass onto the screen: the tilt-shift of the 3D map and the far map (FarMap binds into it), see present
+  public readonly screen: ScreenComposite;
+  // the 3D map of the last render went into the screen composite (the tilt-shift's prepare), not onto the canvas (the
+  // debug views), and the deferred path drew it
+  private mapInComposite: boolean = false;
+  private drewDeferred: boolean = false;
   private gBuffer: MapGBuffer;
   private deferred: DeferredShading;
   private wallAtlasView: WallAtlasView;
@@ -137,7 +145,8 @@ export default class MapRenderer {
     private heightField: TerrainHeightField) {
     if (SSAO_ENABLED) this.ssao = new ReprojectedSSAO(renderer, preloader);
     this.taa = new TAA(renderer);
-    this.tiltShift = new TiltShift(renderer);
+    this.screen = new ScreenComposite(renderer);
+    this.tiltShift = new TiltShift(renderer, this.screen.material);
     // The AO converges to fewer samples under the blur, the lightmap texels follow it too
     this.tiltShift.onChange = () => {
       this.ssao?.reset();
@@ -191,6 +200,8 @@ export default class MapRenderer {
     this.forwardPath = new ForwardPath(renderer, this.geometry);
     this.sky = new MapSky(renderer);
     for (const material of this.shadingMaterials) this.sky.bind(material);
+    // the far map's air and fog
+    this.sky.bind(this.screen.material);
     this.post = new PostProcess(renderer, this.taa, this.tiltShift, this.traffic, this.gBuffer, this.sceneColorRT);
   }
 
@@ -229,7 +240,7 @@ export default class MapRenderer {
 
   /**
    * The gBuffer of the last frame, for the far map to see where the 3D map has no surface (its tiles not loaded there,
-   * see FarMap.draw). Null where there is none: the forward path, the geometry views.
+   * see FarMap.prepareComposite). Null where there is none: the forward path, the geometry views.
    */
   public get farHoles(): GPUTextureView | null {
     return this.forward || this.showGeometryView ? null : this.gBuffer.view;
@@ -422,8 +433,10 @@ export default class MapRenderer {
     this.geometry.updateFrustum(this.camera);
   }
 
-  /** Draws the frame. */
+  /** Draws the frame of the 3D map, present puts it on the screen. */
   public render(frame: MapFrame): void {
+    this.mapInComposite = false;
+    this.drewDeferred = false;
     // Only the deferred path draws the cars.
     if (!this.forward && !this.showGeometryView) {
       this.traffic.update(this.renderer.time.dt, this.camera, this.renderer.canvas.height);
@@ -508,6 +521,9 @@ export default class MapRenderer {
     const strength = this.shadowMode === ShadowMode.None ? 0 : this.sun.shadowStrength.value;
     const renderMap = this.forwardPath.draw(this.camera, frame.city, frame.selectedID, strength,
       this.drawMode.value === DrawMode.BoundingBoxes, changed);
+    // onto the screen as it is, without the blur
+    this.tiltShift.prepareSharp(this.forwardPath.image);
+    this.mapInComposite = true;
     this.frameState = {
       newJitter: false, lightmapUpdating: false, ssaoAccumulating: false, renderMap, tilesLoading: frame.tilesLoading, cameraMoving: frame.cameraMoving,
     };
@@ -520,9 +536,28 @@ export default class MapRenderer {
     const { newJitter, lightmapUpdating, ssaoAccumulating, renderMap } = plan;
     this.frameState = { newJitter, lightmapUpdating, ssaoAccumulating, renderMap, tilesLoading: frame.tilesLoading, cameraMoving: frame.cameraMoving };
     this.drawDeferredScene(plan, frame);
-    this.post.draw(plan, this.camera, this.distanceFog.value, this.viewDistanceMax.value);
+    this.mapInComposite = this.post.draw(plan, this.camera, this.distanceFog.value, this.viewDistanceMax.value);
+    this.drewDeferred = true;
+  }
+
+  /**
+   * The frame onto the canvas, after render and the far map's part (FarMap.prepareComposite): the last pass (ScreenComposite)
+   * with the 3D map through the tilt-shift, the far map mixed over it, or the far map alone. Then the debug panel of the
+   * lightmap over everything, and the frame is submitted.
+   * @param drew3D render drew the 3D map in this frame
+   * @param far the far map goes on the screen in this frame: over the 3D map, or alone without it
+   */
+  public present(drew3D: boolean, far: boolean): void {
+    const screen = this.screen;
+    if (drew3D && this.mapInComposite) {
+      screen.draw(far ? ScreenMode.Composite : ScreenMode.Map3D);
+    } else if (far) {
+      // over the debug views, which drew onto the canvas themselves
+      screen.draw(ScreenMode.FarMap, drew3D);
+    }
     // over everything of the frame, when its param is on
-    this.skyLightmap.drawRayGraph();
+    if (drew3D && this.drewDeferred) this.skyLightmap.drawRayGraph();
+    this.renderer.finish();
   }
 
   /**
@@ -668,6 +703,7 @@ export default class MapRenderer {
     this.water.destruct();
     this.skyLightmap.destruct();
     this.tiltShift.destruct();
+    this.screen.destruct();
     this.sun.destruct();
     this.sky.destruct();
     this.wallAtlasView.destruct();

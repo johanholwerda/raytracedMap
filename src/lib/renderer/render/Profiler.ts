@@ -153,7 +153,27 @@ export default class Profiler {
         return null;
     }
 
-    public resolve(commandEncoder: GPUCommandEncoder) {
+    /**
+     * Once per frame, after its last submit (Renderer.update calls it as the next frame starts): the timestamps of all
+     * the passes of the frame, whatever the submits they were in (a query set keeps its values across submits), are
+     * resolved in an encoder of their own and read back. Per submit, a frame of 2 submits showed as 2 frames: the
+     * passes listed went back and forth between them, and the totals were of half a frame.
+     */
+    public endFrame() {
+        // nothing to resolve: only the visibility of the panel
+        if (!this.querySet || !this.enabled || this.currentQueryIndex === 0) {
+            this.resolve(null);
+            return;
+        }
+        const commandEncoder = this.device.createCommandEncoder({ label: 'profiler' });
+        const resolution = this.resolve(commandEncoder);
+        this.device.queue.submit([commandEncoder.finish()]);
+        if (resolution) {
+            this.read(resolution.queryReadBuffer, resolution.queryLabels, resolution.bufferIndex, resolution.frameCounter);
+        }
+    }
+
+    private resolve(commandEncoder: GPUCommandEncoder | null) {
         if (!this.querySet) {
             if (this.debugDiv) this.debugDiv.style.display = 'none';
             return;
@@ -192,7 +212,7 @@ export default class Profiler {
         let queryLabels: string[] = [];
         let bufferIndex: number = -1;
 
-        if (this.querySet && this.currentQueryIndex > 0 && this.queryResolveBuffer) {
+        if (commandEncoder && this.querySet && this.currentQueryIndex > 0 && this.queryResolveBuffer) {
             const available = this.getAvailableReadBuffer();
             if (!available) {
                 // All buffers are in use, skip this frame's profiling read
@@ -220,7 +240,7 @@ export default class Profiler {
         return { queryReadBuffer, queryLabels, bufferIndex, frameCounter };
     }
 
-    public async read(queryReadBuffer: GPUBuffer | null, queryLabels: string[], bufferIndex: number = -1, frameCounter: number = -1) {
+    private async read(queryReadBuffer: GPUBuffer | null, queryLabels: string[], bufferIndex: number = -1, frameCounter: number = -1) {
         if (queryReadBuffer && bufferIndex >= 0) {
             try {
                 await queryReadBuffer.mapAsync(GPUMapMode.READ);

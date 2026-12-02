@@ -1,89 +1,49 @@
-// Tilt-shift composite: mixes the sharp image with five blurred copies of it by a circle of confusion that grows
-// linearly with the distance to the horizontal center line, see TiltShift.ts.
-// Needs hash.wgsl.
+// Tilt-shift: mixes the sharp image with five blurred copies of it by a circle of confusion that grows linearly with
+// the distance to the horizontal center line, see TiltShift.ts. An include of screenComposite.wgsl, which puts it on
+// the screen (and dithers it).
+// Needs uniforms.sigmas, sigma4, slope and blurTexel of the including shader (see the Uniforms of screenComposite.wgsl).
 
 // 1: the blurs are at half the resolution (the halfRes param of TiltShift), read bilinearly
 override HALF_RES: u32 = 0;
 
-struct Uniforms {
-  // the gaussian sigmas of blur0..3 in pixels, ascending. 0 for a level that was skipped, its texture is the source
-  sigmas : vec4<f32>,
-  // the sigma of blur4, the largest
-  sigma4 : f32,
-  // the sigma in pixels at the top and bottom edge of the screen (|ndc y| = 1)
-  slope : f32,
-  // HALF_RES: a pixel position times this is the uv of the blurs, 1 / (2 * their size). They are an exact 2:1
-  // rectangle of the image from the top left (an odd last row/column falls off), see TiltShift.draw
-  blurTexel : vec2<f32>,
-}
-
-@group(0) @binding(0) var<uniform> uniforms : Uniforms;
-@group(0) @binding(1) var texture : texture_2d<f32>;
-@group(0) @binding(2) var blur0 : texture_2d<f32>;
-@group(0) @binding(3) var blur1 : texture_2d<f32>;
-@group(0) @binding(4) var blur2 : texture_2d<f32>;
-@group(0) @binding(5) var blur3 : texture_2d<f32>;
-@group(0) @binding(6) var blur4 : texture_2d<f32>;
-@group(0) @binding(7) var blurSampler : sampler;
-
-struct VertexInput {
-  @location(0) position : vec3<f32>,
-  @location(1) uv : vec2<f32>,
-}
-
-struct VertexOutput {
-  @builtin(position) position : vec4<f32>,
-  @location(0) uv : vec2<f32>,
-}
-
-@vertex
-fn vs_main(input : VertexInput) -> VertexOutput {
-  var output : VertexOutput;
-  output.position = vec4<f32>(input.position, 1.0);
-  output.uv = input.uv;
-  return output;
-}
+// the sharp image (TiltShift.target, or the forward path's image) and the blurs of it, see TiltShift.prepare
+@group(1) @binding(0) var sharpTexture : texture_2d<f32>;
+@group(1) @binding(1) var blur0 : texture_2d<f32>;
+@group(1) @binding(2) var blur1 : texture_2d<f32>;
+@group(1) @binding(3) var blur2 : texture_2d<f32>;
+@group(1) @binding(4) var blur3 : texture_2d<f32>;
+@group(1) @binding(5) var blur4 : texture_2d<f32>;
+@group(1) @binding(6) var blurSampler : sampler;
 
 //level 0 is the sharp image, level i the blur i - 1
-fn level(i : u32, coord : vec2<i32>, uv : vec2<f32>) -> vec4<f32> {
+fn tiltShiftLevel(i : u32, coord : vec2<i32>, uv : vec2<f32>) -> vec3<f32> {
   if (HALF_RES != 0u) {
-    // a skipped level (sigma 0) is not read, fs_main reads the sharp image for it
+    // a skipped level (sigma 0) is not read, tiltShift reads the sharp image for it
     switch (i) {
-      case 0u: { return textureLoad(texture, coord, 0); }
-      case 1u: { return textureSampleLevel(blur0, blurSampler, uv, 0.0); }
-      case 2u: { return textureSampleLevel(blur1, blurSampler, uv, 0.0); }
-      case 3u: { return textureSampleLevel(blur2, blurSampler, uv, 0.0); }
-      case 4u: { return textureSampleLevel(blur3, blurSampler, uv, 0.0); }
-      default: { return textureSampleLevel(blur4, blurSampler, uv, 0.0); }
+      case 0u: { return textureLoad(sharpTexture, coord, 0).rgb; }
+      case 1u: { return textureSampleLevel(blur0, blurSampler, uv, 0.0).rgb; }
+      case 2u: { return textureSampleLevel(blur1, blurSampler, uv, 0.0).rgb; }
+      case 3u: { return textureSampleLevel(blur2, blurSampler, uv, 0.0).rgb; }
+      case 4u: { return textureSampleLevel(blur3, blurSampler, uv, 0.0).rgb; }
+      default: { return textureSampleLevel(blur4, blurSampler, uv, 0.0).rgb; }
     }
   }
   switch (i) {
-    case 0u: { return textureLoad(texture, coord, 0); }
-    case 1u: { return textureLoad(blur0, coord, 0); }
-    case 2u: { return textureLoad(blur1, coord, 0); }
-    case 3u: { return textureLoad(blur2, coord, 0); }
-    case 4u: { return textureLoad(blur3, coord, 0); }
-    default: { return textureLoad(blur4, coord, 0); }
+    case 0u: { return textureLoad(sharpTexture, coord, 0).rgb; }
+    case 1u: { return textureLoad(blur0, coord, 0).rgb; }
+    case 2u: { return textureLoad(blur1, coord, 0).rgb; }
+    case 3u: { return textureLoad(blur2, coord, 0).rgb; }
+    case 4u: { return textureLoad(blur3, coord, 0).rgb; }
+    default: { return textureLoad(blur4, coord, 0).rgb; }
   }
 }
 
-//this is the last pass onto the 8 bit canvas: triangle noise of 1 step of 255 each way (the sum of 2 uniforms) breaks
-//up the banding of the smooth gradients (the sky, the fog, the blurs), and its error doesn't depend on the color
-fn dither(c : vec4<f32>, coord : vec2<i32>) -> vec4<f32> {
-  let r = hash22uf(vec2<u32>(coord));
-  return vec4<f32>(saturate(c.rgb + (r.x + r.y - 1.0) / 255.0), c.a);
-}
-
-@fragment
-fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
-  let coord = vec2<i32>(input.position.xy);
-  return dither(composite(input, coord), coord);
-}
-
-fn composite(input : VertexOutput, coord : vec2<i32>) -> vec4<f32> {
-  // no blur (see TiltShift.draw): only the dither
-  if (uniforms.slope == 0.0) { return textureLoad(texture, coord, 0); }
-  let ndcY = 1.0 - 2.0 * input.uv.y;
+// The color of the pixel (its position in pixels), uv its place on the screen (0 to 1, y down)
+fn tiltShift(position : vec2<f32>, uv : vec2<f32>) -> vec3<f32> {
+  let coord = vec2<i32>(position);
+  // no blur (see TiltShift.prepare): only the sharp image
+  if (uniforms.slope == 0.0) { return textureLoad(sharpTexture, coord, 0).rgb; }
+  let ndcY = 1.0 - 2.0 * uv.y;
   let s = min(uniforms.slope * abs(ndcY), uniforms.sigma4);
   let v = s * s;
 
@@ -103,12 +63,12 @@ fn composite(input : VertexOutput, coord : vec2<i32>) -> vec4<f32> {
   // variance of the mix at s^2 between the radii that were blurred.
   let t = clamp((v - a) / max(b - a, 1e-6), 0.0, 1.0);
   if (HALF_RES == 0u) {
-    return mix(level(i - 1u, coord, vec2<f32>()), level(i, coord, vec2<f32>()), t);
+    return mix(tiltShiftLevel(i - 1u, coord, vec2<f32>()), tiltShiftLevel(i, coord, vec2<f32>()), t);
   }
   // A skipped level holds the full resolution image, which the half resolution uv would misplace: read the sharp
   // image itself for it.
-  let uv = input.position.xy * uniforms.blurTexel;
+  let blurUV = position * uniforms.blurTexel;
   let lo = select(i - 1u, 0u, a == 0.0);
   let hi = select(i, 0u, b == 0.0);
-  return mix(level(lo, coord, uv), level(hi, coord, uv), t);
+  return mix(tiltShiftLevel(lo, coord, blurUV), tiltShiftLevel(hi, coord, blurUV), t);
 }

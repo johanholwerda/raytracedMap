@@ -1,4 +1,4 @@
-// The far map on the screen (see FarMap.draw): the globe, a sphere of the radius of the earth touching the plane of the
+// The far map on the screen (see FarMap.prepareComposite): the globe, a sphere of the radius of the earth touching the plane of the
 // 3D map at the pivot (see farMapCoords.ts), in the frame of the pivot: x east, y up, z south. The ray of a pixel hits
 // it, the hit is a lat / lng, a point of the tile pyramid. Its level follows the size of the pixel there (as
 // FarMap.selectTiles picks the tiles): the 2 levels around it are looked up in the hash table of the tiles in the atlas
@@ -15,87 +15,24 @@
 // horizon, a flat haze with a sharp edge along the tiles: there the far map is drawn whole, in place of the 3D map,
 // with the fog the 3D map would have had there (getFog of deferredShading.wgsl, with the end at viewDistanceMax),
 // mixed by fade with its own.
-// Out: the color with alpha fade (1 in the holes), blended over the 3D map in the band.
-// Needs toneMap.wgsl and skyAtmosphere.wgsl (getSkyFogColor, toDisplay), with the uniforms and skyBuffer they read,
+// Out (farMap): the color with alpha fade (1 in the holes), mixed over the 3D map in the band.
+// An include of screenComposite.wgsl, which puts it on the screen (and dithers it).
+// Needs the far map's uniforms of the including shader (see the Uniforms of screenComposite.wgsl), toneMap.wgsl and
+// skyAtmosphere.wgsl (getSkyFogColor, toDisplay) with the uniforms they read (skyBuffer is bound here),
 // farLightEncoding.wgsl, and the constants of FarMap (FAR_CONSTANTS): TILE_TEXELS, LEVEL_MAX, HASH_SIZE, HASH_PROBES
 // and EARTH_CIRCUMFERENCE_M.
 
-struct VertexInput {
-  @location(0) position : vec3<f32>,
-  @location(1) uv : vec2<f32>,
-}
-
-struct VertexOutput {
-  @builtin(position) position : vec4<f32>,
-}
-
-struct Uniforms {
-  resolution : vec2<f32>,
-  // the camera: its axes, the tangent of half its vertical field of view, its aspect, and the eye relative to the pivot
-  cameraRight : vec3<f32>,
-  cameraUp : vec3<f32>,
-  cameraForward : vec3<f32>,
-  tanHalfFov : f32,
-  aspect : f32,
-  eye : vec3<f32>,
-  // the globe in world units, and the latitude of the pivot (radians)
-  radius : f32,
-  pivotLat : f32,
-  // the pivot in tiles of LEVEL_MAX: the whole tiles (exact in an f32) and the part of one
-  pivotTile : vec2<f32>,
-  pivotTileFraction : vec2<f32>,
-  metersPerUnit : f32,
-  // the radians of a pixel (for the pixel budget), and log2 of the pixels a texel may cover (see FarMap.levelAt)
-  pixelAngle : f32,
-  lodBias : f32,
-  fade : f32,
-  // 0: lit like the 3D map, 1: the map style
-  mapStyle : f32,
-  // the exposure of the lit tiles times this (see FarMap.boost), and how they go on the screen: the contrast and the
-  // tone mapping (1: on) of toDisplay
-  boost : f32,
-  displayContrast : f32,
-  displayToneMap : f32,
-  // the slots of the atlas per row, and the atlas size in texels
-  slotsPerRow : f32,
-  atlasSize : vec2<f32>,
-  spaceColor : vec3<f32>,
-  northPoleColor : vec3<f32>,
-  southPoleColor : vec3<f32>,
-  // the haze of the air on the globe and the glow around it, 0 to 1 (none near the ground)
-  atmosphere : f32,
-  // 1: the edges of the tiles drawn
-  debugTiles : f32,
-  // the fog per world unit of horizontal distance from the camera (the distanceFog param), and the part of it drawn
-  distanceFog : f32,
-  fogStrength : f32,
-  // the viewDistanceMax param of the 3D map, where its fog ends (0: not set)
-  viewDistanceMax : f32,
-  // 1: gBufferTexture is the 3D map's under the far map
-  holes : f32,
-  lightDirection : vec3<f32>,
-  sunLight : vec3<f32>,
-  skySH0 : vec3<f32>,
-  skySH1 : vec3<f32>,
-  skySH2 : vec3<f32>,
-  skySH3 : vec3<f32>,
-  skySH4 : vec3<f32>,
-  skySH5 : vec3<f32>,
-  skySH6 : vec3<f32>,
-  skySH7 : vec3<f32>,
-  skySH8 : vec3<f32>,
-}
-
-@group(0) @binding(0) var<uniform> uniforms : Uniforms;
-@group(0) @binding(1) var atlas : texture_2d<f32>;
-@group(0) @binding(2) var atlasSampler : sampler;
+// bound by FarMap.bindComposite, by ScreenComposite with stand-ins before there is a far map
+@group(2) @binding(0) var atlas : texture_2d<f32>;
+@group(2) @binding(1) var atlasSampler : sampler;
 // the tiles in the atlas (FarMap.writeHash): per entry the level + 1 (0: empty), x, y and the slot
-@group(0) @binding(3) var<storage, read> tiles : array<vec4<u32>>;
-@group(0) @binding(4) var<storage, read> skyBuffer : array<vec4<f32>>;
+@group(2) @binding(2) var<storage, read> tiles : array<vec4<u32>>;
+// read by skyAtmosphere.wgsl, see MapSky.bind
+@group(2) @binding(3) var<storage, read> skyBuffer : array<vec4<f32>>;
 // the map style of the tiles, at the slots of atlas
-@group(0) @binding(5) var styleAtlas : texture_2d<f32>;
+@group(2) @binding(4) var styleAtlas : texture_2d<f32>;
 // the 3D map's gBuffer, x 0 (SURFACE_NONE) where it has no surface (see mapGBufferPacking.wgsl)
-@group(0) @binding(6) var gBufferTexture : texture_2d<u32>;
+@group(2) @binding(5) var gBufferTexture : texture_2d<u32>;
 
 const PI = 3.14159265;
 // the air: its color, and the height (in radii) the glow around the globe fades over
@@ -106,13 +43,6 @@ const AIR_HEIGHT = .03;
 // texels are 2^-.2 = .87 pixels and more (in between they go from 1.15 to 2 and from .5 to .87). Then 40% of the pixels
 // look up and sample one level, not 2
 const LEVEL_BLEND_EDGE = .2;
-
-@vertex
-fn vs_main(input : VertexInput) -> VertexOutput {
-  var output : VertexOutput;
-  output.position = vec4<f32>(input.position, 1.0);
-  return output;
-}
 
 fn hashTile(z : u32, x : u32, y : u32) -> u32 {
   return (x * 73856093u) ^ (y * 19349663u) ^ ((z + 1u) * 83492791u);
@@ -169,9 +99,9 @@ fn sampleLevel(level : i32, minLevel : i32, a : vec2<i32>, f : vec2<f32>) -> vec
   return vec4(0.);
 }
 
-@fragment
-fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
-  let ndc = vec2(input.position.x / uniforms.resolution.x * 2. - 1., 1. - input.position.y / uniforms.resolution.y * 2.);
+// The far map at the pixel (its position in pixels): its color and its opacity over the 3D map
+fn farMap(position : vec2<f32>) -> vec4<f32> {
+  let ndc = vec2(position.x / uniforms.resolution.x * 2. - 1., 1. - position.y / uniforms.resolution.y * 2.);
   let rd = normalize(uniforms.cameraForward + uniforms.cameraRight * (ndc.x * uniforms.tanHalfFov * uniforms.aspect) +
     uniforms.cameraUp * (ndc.y * uniforms.tanHalfFov));
   let r = uniforms.radius;
@@ -261,7 +191,7 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
   var opacity = uniforms.fade;
   if (uniforms.holes > 0.) {
     let size = vec2<f32>(textureDimensions(gBufferTexture));
-    let coord = vec2<u32>(min(input.position.xy * size / uniforms.resolution, size - 1.));
+    let coord = vec2<u32>(min(position * size / uniforms.resolution, size - 1.));
     if (textureLoad(gBufferTexture, coord, 0).x == 0u) {
       let end = select(1., 1. - smoothstep(.7 * uniforms.viewDistanceMax, uniforms.viewDistanceMax, d), uniforms.viewDistanceMax > 0.);
       fog = mix(1. - (1. - haze) * end, fog, uniforms.fade);

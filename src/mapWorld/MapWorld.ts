@@ -495,7 +495,9 @@ export default class MapWorld {
       this.picker.discardClick();
     }
     this.drew3D = far.draw3D;
-    this.far.draw(far.fade, far.draw3D, this.zoomBlur.applied);
+    const farDrawn = this.far.draw(far.fade, far.draw3D, this.zoomBlur.applied);
+    // the 3D map and the far map onto the screen, in one pass
+    this.mapRenderer.present(far.draw3D, farDrawn);
     // Over all of the frame. A zoom moves the camera, so the frame drew the canvas: the 3D map draws it every frame, the
     // far map when the camera moved.
     this.zoomBlur.update(this.cameraRig.earthView, this.renderer.time.dt, far.fade);

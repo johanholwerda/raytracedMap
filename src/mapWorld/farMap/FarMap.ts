@@ -173,6 +173,12 @@ const EARTH_CIRCUMFERENCE_M = ${EARTH_CIRCUMFERENCE_M};
 const DEM_BORDERED = ${DEM_BORDERED};
 `;
 
+/**
+ * The far map's part of the last pass onto the screen (ScreenComposite, screenComposite.wgsl): farMapComposite.wgsl
+ * and what it needs, its includes in order.
+ */
+export const FAR_COMPOSITE_INCLUDES = [FAR_CONSTANTS, toneMap, skyAtmosphere, lightEncoding, compositeShader];
+
 // the tiles of LEVEL_MAX across: x and y of a tile are less, see key
 const TILE_KEY_SPAN = 2 ** LEVEL_MAX;
 
@@ -315,6 +321,7 @@ export default class FarMap {
   // per layer of the vertices its color in the map style
   private readonly mapColors: GPUBuffer;
   private readonly shadeMaterial: VertexFragmentShader;
+  // the last pass onto the screen (ScreenComposite), not this one's: the far map's uniforms and bindings go to it
   private readonly compositeMaterial: VertexFragmentShader;
   // per layer of the vertices (WORLD_LAYERS, then the roofs): its palette index, water, on. For the levels with
   // buildings, and the ones below (with the urban areas)
@@ -326,12 +333,11 @@ export default class FarMap {
   private hashDirty = true;
   // bound as the heights of a tile without an elevation tile
   private readonly flatDem: Texture2D;
-  // bound as the gBuffer of the composite when there is none (see draw)
+  // bound as the gBuffer of the composite when there is none (see prepareComposite)
   private readonly noHoles: Texture2D;
   private readonly clearColor = new Color(0, 0, 0, 0);
   private readonly transform = new Vector4();
   private readonly demOffset = new Vector2();
-  private readonly resolution = new Vector2();
   private readonly atlasSize = new Vector2(ATLAS_WIDTH, ATLAS_HEIGHT);
   // for setting vector uniforms (they copy the values), not new ones every frame
   private readonly scratch3 = new Vector3();
@@ -380,8 +386,9 @@ export default class FarMap {
   private recentJobs: FarJobRecord[] = [];
   private static readonly RECENT_JOBS = 32;
 
+  /** composite: the material of ScreenComposite, which draws the far map (see prepareComposite). */
   constructor(private renderer: Renderer, private projection: MapProjection, private tileService: OpenFreeMapTileService,
-    sky: MapSky, private palette: FarMapPalette) {
+    sky: MapSky, private palette: FarMapPalette, composite: VertexFragmentShader) {
     const features = renderer.device.features;
     const etc2 = FarMap.useEtc2 && features.has('texture-compression-etc2');
     const bc1 = features.has('texture-compression-bc') && !etc2;
@@ -446,22 +453,19 @@ export default class FarMap {
     this.shadeMaterial.setVector3('mapGround', hexColor(MAP_GROUND));
     sky.bind(this.shadeMaterial);
 
-    this.compositeMaterial = new VertexFragmentShader(renderer, 'farMapComposite', compositeShader, { includes: [FAR_CONSTANTS, toneMap, skyAtmosphere, lightEncoding] });
-    sky.bind(this.compositeMaterial);
-    this.compositeMaterial.depthWriteEnabled = false;
-    this.compositeMaterial.depthCompare = 'always';
-    this.compositeMaterial.setAlphaBlending();
-    this.compositeMaterial.setTexture('atlas', this.atlas);
-    this.compositeMaterial.setTexture('styleAtlas', this.styleAtlas);
-    this.compositeMaterial.setSampler('atlasSampler', renderer.device.createSampler({
+    // the composite reads the sky (MapSky.bind) from the one that owns it, see ScreenComposite
+    const m = this.compositeMaterial = composite;
+    m.setTexture('atlas', this.atlas);
+    m.setTexture('styleAtlas', this.styleAtlas);
+    m.setSampler('atlasSampler', renderer.device.createSampler({
       magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge',
     }));
-    this.compositeMaterial.setBuffer('tiles', this.hashBuffer);
-    this.compositeMaterial.setFloat('slotsPerRow', this.slotsPerRow);
-    this.compositeMaterial.setVector2('atlasSize', this.atlasSize);
-    this.compositeMaterial.setVector3('spaceColor', hexColor(SPACE_COLOR));
-    this.compositeMaterial.setVector3('northPoleColor', hexColor(NORTH_POLE_COLOR));
-    this.compositeMaterial.setVector3('southPoleColor', hexColor(SOUTH_POLE_COLOR));
+    m.setBuffer('tiles', this.hashBuffer);
+    m.setFloat('slotsPerRow', this.slotsPerRow);
+    m.setVector2('atlasSize', this.atlasSize);
+    m.setVector3('spaceColor', hexColor(SPACE_COLOR));
+    m.setVector3('northPoleColor', hexColor(NORTH_POLE_COLOR));
+    m.setVector3('southPoleColor', hexColor(SOUTH_POLE_COLOR));
   }
 
   /**
@@ -889,7 +893,7 @@ export default class FarMap {
   /**
    * The vector tile tile z/x/y waits for: its vectorSource, or over the empty ones (the server has none there) the
    * nearest ancestor's that isn't, and that tile's source (undefined: not asked for yet). use: marks the sources on the
-   * way used (see prepare).
+   * way used (see prepareComposite).
    */
   private vectorFor(z: number, x: number, y: number, use = false): { tile: [number, number, number]; source: VectorSource | undefined } {
     let [vz, vx, vy] = this.vectorSource(z, x, y);
@@ -1164,12 +1168,13 @@ export default class FarMap {
   }
 
   /**
-   * The far map onto the screen (over what is there), with alpha fade. update first, with the same camera.
+   * The far map of this frame into the composite (ScreenComposite draws it, over the 3D map with alpha fade). update
+   * first, with the same camera.
    * fogStrength: the part of the distance fog of the 3D map drawn over it; atmosphere: of the haze of the globe's air,
    * see farMapComposite.wgsl. holes: the gBuffer of the 3D map under it (this frame's): where it has no surface (tiles
    * still loading) the far map is drawn whole, not with the fade, with the fog the 3D map would have there.
    */
-  public draw(fade: number, fogStrength: number, atmosphere: number, holes: GPUTextureView | null = null): void {
+  public prepareComposite(fade: number, fogStrength: number, atmosphere: number, holes: GPUTextureView | null = null): void {
     const m = this.compositeMaterial;
     m.setTexture('gBufferTexture', holes ?? this.noHoles);
     m.setFloat('holes', holes ? 1 : 0);
@@ -1177,7 +1182,6 @@ export default class FarMap {
     const vec = (a: Vec3) => this.scratch3.setValues(a[0], a[1], a[2]);
     m.setFloat('fogStrength', fogStrength);
     m.setFloat('atmosphere', atmosphere);
-    m.setVector2('resolution', this.resolution.setValues(this.renderer.canvas.width, this.renderer.canvas.height));
     m.setVector3('cameraRight', vec(v.right));
     m.setVector3('cameraUp', vec(v.up));
     m.setVector3('cameraForward', vec(v.forward));
@@ -1198,7 +1202,6 @@ export default class FarMap {
     m.setFloat('mapStyle', this.mapStyle);
     m.setFloat('boost', this.boost);
     m.setFloat('debugTiles', this.debugTiles ? 1 : 0);
-    this.renderer.blit(null, null, m, false);
   }
 
   public destruct(): void {
@@ -1221,7 +1224,6 @@ export default class FarMap {
     this.borderMaterial.destruct();
     this.mapColors.destroy();
     this.shadeMaterial.destruct();
-    this.compositeMaterial.destruct();
     this.encoder?.shader.destruct();
     this.encoder?.blocks.forEach((b) => b.destroy());
   }

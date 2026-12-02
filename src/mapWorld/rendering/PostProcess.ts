@@ -9,7 +9,7 @@ import type { DeferredFrame } from './DeferredFrame';
 
 /**
  * After the TAA of the deferred path: the AO composited over the image (when it is not in the shading), the cars and
- * the tilt-shift onto the screen.
+ * the tilt-shift (put onto the screen by ScreenComposite).
  */
 export default class PostProcess {
   // ReprojectedSSAO.version the tilt-shift target was composited with, -1 without AO.
@@ -24,17 +24,21 @@ export default class PostProcess {
     this.postSSAOVersion = -1;
   }
 
-  /** @param distanceFog, viewDistanceMax of the shading params, for the AO composite */
-  public draw(frame: DeferredFrame, camera: MapCamera, distanceFog: number, viewDistanceMax: number): void {
+  /**
+   * @param distanceFog, viewDistanceMax of the shading params, for the AO composite
+   * @returns whether the image went into the tilt-shift (prepared, ScreenComposite puts it on the screen), not onto
+   *          the canvas: false for the debug views
+   */
+  public draw(frame: DeferredFrame, camera: MapCamera, distanceFog: number, viewDistanceMax: number): boolean {
     const { useSceneColor, showsLightmap, shadowView, ssao, ssaoInShading, renderMap, geometryChanged } = frame;
     // Composited over the image, the AO's version tells whether the tilt-shift input changed. In the shading it is a
     // part of the map.
     const ssaoVersion = ssao && !ssaoInShading ? ssao.version : -1;
 
-    // The scene and its AO go into the tilt-shift target, which is blurred onto the screen after. Also with tilt-shift
-    // off: its composite is then only the dither, the last pass onto the 8 bit canvas, which breaks up the banding of
-    // the TAA (it averages the dither of the shading away). While neither the scene nor the AO changed, the target and
-    // its blurs still hold this frame: only the tilt-shift composite runs.
+    // The scene and its AO go into the tilt-shift target, which is blurred onto the screen after (by ScreenComposite,
+    // the last pass of the frame). Also with tilt-shift off: its composite is then only the dither of the last pass
+    // onto the 8 bit canvas, which breaks up the banding of the TAA (it averages the dither of the shading away). While
+    // neither the scene nor the AO changed, the target and its blurs still hold this frame: only the composite runs.
     const postTarget = useSceneColor && !showsLightmap && !shadowView ? this.tiltShift.target : null;
     // The cars move every frame: over the image, before the tilt-shift. Not over the debug views of the lightmap, the
     // shadows and the SSAO.
@@ -55,9 +59,10 @@ export default class PostProcess {
     if (postTarget) {
       // In a static view only the jitter, the AO and the lightmap's noise change: the blurs may lag a few frames. Not
       // the cars: they'd move in steps in the blurred rows.
-      this.tiltShift.draw(camera, !reusePost, null, !geometryChanged && !drawCars);
-    } else {
-      this.tiltShift.invalidate();
+      this.tiltShift.prepare(camera, !reusePost, !geometryChanged && !drawCars);
+      return true;
     }
+    this.tiltShift.invalidate();
+    return false;
   }
 }

@@ -97,11 +97,13 @@ export default class FarMapLayer {
   }
 
   /**
-   * The far map: its tiles from the band on (they load while the camera turns down, before it fades in), drawn over the
-   * 3D map with the fade. Past the band (no 3D map) only when the view or its tiles changed: the canvas keeps the last.
+   * The far map: its tiles from the band on (they load while the camera turns down, before it fades in), prepared for
+   * the screen (FarMap.prepareComposite), over the 3D map with the fade. Past the band (no 3D map) only when the view or its tiles
+   * changed: the canvas keeps the last. MapRenderer.present puts it on the screen after.
    * drew3D: the 3D map drew this frame; blurred: the zoom blur went over the last frame (the canvas holds it blurred).
+   * Returns whether the far map goes on the screen in this frame.
    */
-  public draw(fade: number, drew3D: boolean, blurred: boolean): void {
+  public draw(fade: number, drew3D: boolean, blurred: boolean): boolean {
     const { renderer, mapManager: map, mapRenderer, cameraRig: rig } = this.host;
     const camera = rig.camera;
     const destination = rig.destination, origin = rig.leaving;
@@ -110,35 +112,33 @@ export default class FarMapLayer {
     if (before) {
       this.drawnFade = -1;
       this.labels?.update(() => null, 0, false);
-      if (!origin) return;
+      if (!origin) return false;
     }
     const flight = destination ? { destination, origin, viewFirst: origin !== null && rig.band < 1, relightAtTop: rig.relightPending } : null;
     const farMap = this.farMap ??= this.create();
     farMap.setShading(mapRenderer.updateFarShading());
     const canvas = renderer.canvas;
     const changed = farMap.update(camera, rig.globe, canvas.width, canvas.height, { flight, viewTiles: !before, held: this.hold > 0 });
-    if (before) {
-      renderer.finish();
-      return;
-    }
+    if (before) return false;
     // also on the frame after a zoom blurred one, without a change: the canvas would keep the blurred image
-    if (fade > 0 && (drew3D || changed || camera.changed || blurred || fade !== this.drawnFade)) {
-      // where the 3D map has no tiles yet the far map is drawn whole (see FarMap.draw)
-      farMap.draw(fade, farFogStrength(camera.distance), farAtmosphere(camera.distance, map.projection), drew3D ? mapRenderer.farHoles : null);
+    const drawn = fade > 0 && (drew3D || changed || camera.changed || blurred || fade !== this.drawnFade);
+    if (drawn) {
+      // where the 3D map has no tiles yet the far map is drawn whole (see FarMap.prepareComposite)
+      farMap.prepareComposite(fade, farFogStrength(camera.distance), farAtmosphere(camera.distance, map.projection), drew3D ? mapRenderer.farHoles : null);
       this.drawnFade = fade;
     } else if (fade <= 0) {
       this.drawnFade = -1;
     }
-    renderer.finish();
     // the names fade in over the second half of the map style
     camera.projection.resetJitter();
     const labels = fade * Math.min(Math.max(farMap.mapStyle * 2 - 1, 0), 1);
     this.labels?.update((lat, lng) => farMap.project(lat, lng), labels, camera.changed);
+    return drawn;
   }
 
   private create(): FarMap {
     const { renderer, mapManager: map, mapRenderer, labelsParent } = this.host;
-    const farMap = new FarMap(renderer, map.projection, map.tileService, mapRenderer.sky, mapRenderer.geometry.farPalette);
+    const farMap = new FarMap(renderer, map.projection, map.tileService, mapRenderer.sky, mapRenderer.geometry.farPalette, mapRenderer.screen.material);
     farMap.debugTiles = this.showTiles;
     if (labelsParent) this.labels = new FarMapLabels(labelsParent, renderer.canvas, this.host.onPickCity);
     return farMap;

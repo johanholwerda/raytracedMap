@@ -39,9 +39,10 @@ export default class ForwardPath {
   }
 
   /**
+   * The image into image, which ScreenComposite puts on the screen (see TiltShift.prepareSharp).
    * @param shadowStrength of the shadow map, the only shadows the forward shading has (0: none)
    * @param changed something changed since the last frame: the map is drawn again
-   * @returns whether the map was drawn (else the last image was presented)
+   * @returns whether the map was drawn (else image keeps the last one)
    */
   public draw(camera: MapCamera, city: CityMeshes | null, selectedID: number, shadowStrength: number,
     boundingBoxes: boolean, changed: boolean): boolean {
@@ -64,8 +65,12 @@ export default class ForwardPath {
         this.geometry.drawBoundingBoxes(camera.viewProjection, city);
       }
     }
-    this.renderer.blit(sceneColor, null, null, true);
     return renderMap;
+  }
+
+  /** The forward image of the last draw. */
+  public get image(): RenderTexture {
+    return this.getForwardRT();
   }
 
   private getForwardRT(): RenderTexture {

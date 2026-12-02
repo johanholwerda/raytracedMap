@@ -9,8 +9,6 @@ import ParamFloat from 'webGPU-framework/utils/params/ParamFloat';
 import PivotCamera from 'webGPU-framework/utils/camera/PivotCamera';
 import SmolGaussianBlur from 'webGPU-framework/effects/blur/SmolGaussianBlur';
 import smolGaussianBlurShader from 'webGPU-framework/effects/blur/smolGaussianBlur.wgsl?raw';
-import hash from 'webGPU-framework/shaders/hash.wgsl?raw';
-import tiltShiftShader from './tiltShift.wgsl?raw';
 
 //the blurred copies the composite mixes between, each half the radius of the next. Steps of 2x keep a crossfade
 //between two of them close to a gaussian, the first step from the sharp image included
@@ -23,7 +21,7 @@ const MIN_SIGMA = 1;
 const HALF_RES_VARIANCE = 0.75 + 4 * 0.1875;
 //with halfRes, as MIN_SIGMA: the round trip alone is a sigma of 1.22
 const HALF_RES_MIN_SIGMA = 1.5;
-//frames the blurs of a static view may be older than the sharp image, see draw()
+//frames the blurs of a static view may be older than the sharp image, see prepare()
 const STALE_FRAMES_MAX = 3;
 
 /**
@@ -47,30 +45,31 @@ const STALE_FRAMES_MAX = 3;
  * pass, and the bands of rows of the levels add up to about two screens of full resolution writes. The sharp image
  * stays at full resolution and the variance of the round trip is taken off the gaussians, so the blur keeps its
  * amount. Only the levels below 1.5 pixels are skipped (the sharp image is crossfaded a little further out instead).
+ *
+ * The composite of the levels is a part of the last pass onto the screen (ScreenComposite, tiltShift.wgsl is an include
+ * of it): prepare makes the levels and sets them on its material, which draws them later in the frame.
  */
 export default class TiltShift {
   private renderer: Renderer;
   private blur: SmolGaussianBlur;
   private blurred: RenderTexture[] = [];
+  //of ScreenComposite, which draws the composite
   private material: VertexFragmentShader;
-  //the composite with HALF_RES, and the downscale into half
-  private materialHalf: VertexFragmentShader;
+  //the downscale into half
   private downMaterial: VertexFragmentShader;
   private half: RenderTexture;
   private texelStep = new Vector2();
   private uvScale = new Vector2();
   private blurTexel = new Vector2();
   private sigmas = new Vector4();
-  //whether target holds the input draw() was last given, and the blurs were made from it with the current params
+  //whether target holds the input prepare() was last given, and the blurs were made from it with the current params
   private targetDrawn = false;
   private blursValid = false;
   //the frames since the blurs were made, and whether target changed since
   private blurAge = 0;
   private blursStale = false;
-  //the material the last draw() presented with, the composite (which also dithers)
-  private presentMaterial: VertexFragmentShader | null = null;
 
-  //the scene is drawn into this, draw() presents it
+  //the scene is drawn into this, prepare() makes the composite of it
   public readonly target: RenderTexture;
   //called when a param changes the blur (getBlur), which the AO and the lightmap of the host follow
   public onChange: (() => void) | null = null;
@@ -83,7 +82,8 @@ export default class TiltShift {
   //the blurs at half the resolution, see the class comment
   public halfRes!: ParamBool;
 
-  constructor(renderer: Renderer) {
+  /** composite: the material of ScreenComposite, which draws the composite of the levels (tiltShift.wgsl). */
+  constructor(renderer: Renderer, composite: VertexFragmentShader) {
     this.renderer = renderer;
     //the target and the blurs are 10 bits: at 8 every pass rounds the smooth ramps of the sky and the fog to steps of
     //1 / 255 before the composite dithers, which the dither can't break up. Same size as 8 bits, and unlike
@@ -92,7 +92,7 @@ export default class TiltShift {
     const format: GPUTextureFormat = 'rgb10a2unorm';
 
     this.target = new RenderTexture(renderer, 1, 1, {formats: [format], depth: false, scaleToCanvas: true, toScreen: false});
-    //sized by draw(): to the target, or to half with halfRes
+    //sized by prepare(): to the target, or to half with halfRes
     for (let i = 0; i < BLUR_COUNT; i++) {
       this.blurred.push(new RenderTexture(renderer, 1, 1, {formats: [format], depth: false, toScreen: false}));
     }
@@ -105,21 +105,25 @@ export default class TiltShift {
       magFilter: 'linear',
       minFilter: 'linear',
     });
-    this.material = this.createMaterial('tiltShift', tiltShiftShader, [hash]);
-    this.material.setSampler('blurSampler', sampler);
-    this.materialHalf = this.createMaterial('tiltShiftHalf', tiltShiftShader, [hash]);
-    this.materialHalf.setSampler('blurSampler', sampler);
-    this.materialHalf.setConstant('HALF_RES', 1);
-    this.downMaterial = this.createMaterial('tiltShiftDown', smolGaussianBlurShader);
+    this.material = composite;
+    composite.setSampler('blurSampler', sampler);
+    //bound before the first prepare: the far map alone draws with them unread
+    this.bindSharp(this.target);
+    this.downMaterial = new VertexFragmentShader(renderer, 'tiltShiftDown', smolGaussianBlurShader);
+    this.downMaterial.depthWriteEnabled = false;
+    this.downMaterial.depthCompare = 'always';
     this.downMaterial.setSampler('textureSampler', sampler);
     this.downMaterial.setConstant('PASS', 0);
   }
 
-  private createMaterial(name: string, shader: string, includes: string[] = []): VertexFragmentShader {
-    const material = new VertexFragmentShader(this.renderer, name, shader, {includes});
-    material.depthWriteEnabled = false;
-    material.depthCompare = 'always';
-    return material;
+  //the image without blur: the sharp image of the composite, bound to every level (slope 0 reads none of them, but
+  //they need a binding)
+  private bindSharp(image: RenderTexture): void {
+    const material = this.material;
+    material.setTexture('sharpTexture', image);
+    for (let i = 0; i < BLUR_COUNT; i++) material.setTexture('blur' + i, image);
+    material.setFloat('slope', 0);
+    material.setConstant('HALF_RES', 0);
   }
 
   public init(paramGroup: ParamGroup): void {
@@ -128,7 +132,7 @@ export default class TiltShift {
       this.blursValid = false;
       this.onChange?.();
     }};
-    //off, draw() still presents target (dithered)
+    //off, the composite still presents target (dithered)
     this.enabled = pg.addParamBool('enabled', true, params);
     this.aperture = pg.addParamFloat('aperture', 0.015, 0, 0.1, params);
     this.maxRadius = pg.addParamFloat('maxRadius', 64, 0, 128, params);
@@ -146,13 +150,13 @@ export default class TiltShift {
   }
 
   /**
-   * The blur as draw() makes it: the sigma in pixels at |ndc y| = 1 (slope) and the most sigma (max), so a pixel at ndc y
+   * The blur as prepare() makes it: the sigma in pixels at |ndc y| = 1 (slope) and the most sigma (max), so a pixel at ndc y
    * gets min(slope * |ndc y|, max). 0 and 0 when there is no blur. For the city lightmap, which needs no finer lighting
    * than the blur leaves.
    */
   public getBlur(camera: PivotCamera): { slope: number; max: number } {
     if (!this.active) return { slope: 0, max: 0 };
-    // The target's height, which draw() blurs: renderer.height is the target of the last pass (a shadow cascade).
+    // The target's height, which prepare() blurs: renderer.height is the target of the last pass (a shadow cascade).
     const slope = this.getSlope(camera, this.target.height);
     const max = Math.min(slope, this.maxRadius.value);
     return max < 0.25 ? { slope: 0, max: 0 } : { slope, max };
@@ -168,7 +172,7 @@ export default class TiltShift {
     return height * this.aperture.value * cotPitch / 8;
   }
 
-  /** Call on a frame target is not drawn into for this effect, the next draw() then needs a new input. */
+  /** Call on a frame target is not drawn into for this effect, the next prepare() then needs a new input. */
   public invalidate(): void {
     this.targetDrawn = false;
     this.blursValid = false;
@@ -176,15 +180,17 @@ export default class TiltShift {
   }
 
   /**
-   * Presents target into destination (null is the canvas).
+   * The composite of target into ScreenComposite's material: the levels made (or kept), and set on it. ScreenComposite
+   * draws it onto the screen later in the frame (ScreenMode.Map3D or Composite).
    * @param inputChanged  whether target was drawn this frame. Without a change of it or of the params, the blurs of
-   *                      the last draw are presented again. A camera change redraws the scene, so it changes the input.
+   *                      the last prepare are presented again. A camera change redraws the scene, so it changes the
+   *                      input.
    * @param staticView  the input changed, but only a little: the jitter of the TAA, the AO or the lighting that
    *                    converge. The blurs are then made every STALE_FRAMES_MAX + 1 frames, the sharp image every
    *                    frame. They are made again on the first frame the input doesn't change, so the image the view
    *                    settles on has its own blurs.
    */
-  public draw(camera: PivotCamera, inputChanged: boolean, destination: RenderTexture | null = null, staticView: boolean = false): void {
+  public prepare(camera: PivotCamera, inputChanged: boolean, staticView: boolean = false): void {
     const source = this.target;
     if (inputChanged) this.targetDrawn = true;
     const reuse = inputChanged ? staticView && this.blurAge < STALE_FRAMES_MAX : !this.blursStale;
@@ -193,7 +199,7 @@ export default class TiltShift {
         this.blurAge++;
         this.blursStale = true;
       }
-      this.renderer.blit(source, destination, this.presentMaterial);
+      //the material still has them
       return;
     }
     this.blursValid = true;
@@ -203,18 +209,14 @@ export default class TiltShift {
     const slope = this.getSlope(camera, source.height);
     const maxSigma = Math.min(slope, this.maxRadius.value);
     if (!this.active || maxSigma < 0.25) {
-      //the composite with slope 0 only copies and dithers (the last pass dithers, see tiltShift.wgsl). It skips the
-      //levels, but they need a binding
-      const material = this.material;
-      for (let i = 0; i < BLUR_COUNT; i++) material.setTexture('blur' + i, source);
-      material.setFloat('slope', 0);
-      this.presentMaterial = material;
-      this.renderer.blit(source, destination, material);
+      //the composite with slope 0 only copies (and the screen composite dithers it)
+      this.bindSharp(source);
       return;
     }
     const halfRes = this.halfRes.value;
-    const material = halfRes ? this.materialHalf : this.material;
-    this.presentMaterial = material;
+    const material = this.material;
+    material.setTexture('sharpTexture', source);
+    material.setConstant('HALF_RES', halfRes ? 1 : 0);
 
     //the image the levels blur, its pixels per pixel of the target, the variance it already has (in pixels² of the
     //target) and the rows a read of it reaches past a pixel
@@ -267,7 +269,15 @@ export default class TiltShift {
     material.setVector4('sigmas', this.sigmas);
     material.setFloat('sigma4', sigmas[4]);
     material.setFloat('slope', slope);
-    this.renderer.blit(source, destination, material);
+  }
+
+  /**
+   * An image of another path (the forward one) into ScreenComposite's material as it is, without blur: the composite
+   * then only copies it (and dithers). The next prepare makes the levels again.
+   */
+  public prepareSharp(image: RenderTexture): void {
+    this.invalidate();
+    this.bindSharp(image);
   }
 
   /**
@@ -303,8 +313,6 @@ export default class TiltShift {
     for (const rt of this.blurred) rt.destruct();
     this.half.destruct();
     this.blur.destruct();
-    this.material.destruct();
-    this.materialHalf.destruct();
     this.downMaterial.destruct();
   }
 }
