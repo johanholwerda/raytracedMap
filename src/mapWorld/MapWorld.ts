@@ -184,6 +184,8 @@ export default class MapWorld {
 
     this.cameraRig = new MapCameraRig(this.renderer, map.projection, map.heightField, () => !map.elevationEnabled,
       (origin, direction, maxT, trees) => map.buildingsEnabled ? this.mapRenderer.skyLightmap.cityScene.pick(origin, direction, maxT, trees)?.t ?? null : null);
+    // a bench and a video keep the views and the flights they had
+    this.cameraRig.buildingCollision = !this.bench && !this.video;
     this.mapRenderer = new MapRenderer(this.renderer, preloader, this.camera, map.projection, map.heightField);
     this.zoomBlur = new ZoomBlur(this.renderer, this.mapRenderer.skyLightmap.blueNoise);
     this.mapRenderer.onViewDistanceMaxChange = (distance) => {

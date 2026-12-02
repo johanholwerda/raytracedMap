@@ -10,6 +10,7 @@ import type { UrlCamera } from '../MapUrlSync';
 import AirplaneController from './AirplaneController';
 import OrbitKeyRotation from './OrbitKeyRotation';
 import DroneController from './DroneController';
+import { blockedByBuildings, CLEARANCE_NEAR_PLANES, roofTop, type ObstacleDistance } from './buildingClearance';
 import {
   FAR_BAND_END, FAR_BAND_START, farBand, farDistanceMax, farTilt, GlobeFrame, globeCentering, globeRadius, latLngToUnit, PITCH_DOWN, unitToLatLng, type Vec3,
 } from '../farMap/farMapCoords';
@@ -59,6 +60,8 @@ const CAMERA_GROUND_CLEARANCE_NEAR = 2;
 // PICK_GROUND_MIN_STEP_M (m), see groundDistance
 const PICK_GROUND_STEP = .01;
 const PICK_GROUND_MIN_STEP_M = 1;
+// the most keepClearOfBuildings zooms out to (world units), well below the far map's band
+const BUILDING_ZOOM_OUT_MAX = 1;
 
 export type CameraView = { pitch: number; yaw: number; distance: number };
 
@@ -102,6 +105,22 @@ export default class MapCameraRig {
    * turns to look straight down and can't be rotated, see constrainView.
    */
   public band = 0;
+  /**
+   * Whether the cameras keep out of the buildings: the orbit camera tilts steeper (keepClearOfBuildings), the plane
+   * climbs over them (AirplaneController.obstacleTop), the drone always. Off in a bench or a video: their views stay
+   * as they were.
+   */
+  public set buildingCollision(on: boolean) {
+    this.collide = on;
+    this.airplane.avoidBuildings = on;
+  }
+
+  private collide = true;
+  // the buildings along a ray, see ObstacleDistance
+  private readonly obstacle: ObstacleDistance;
+  // keepClearOfBuildings of the last frame: its input (pivot, pitch, yaw, distance) and the pitch it gave
+  private clearKey = '';
+  private clearPitch = 0;
   // the pitch and yaw of the user while the band locks them, see update
   private lockedEuler: Vector2 | null = null;
   /**
@@ -146,7 +165,9 @@ export default class MapCameraRig {
     this.airplane.ground = (x, z) => this.heightField.heightAt(x, z);
     this.drone = new DroneController(renderer, this.camera);
     this.drone.ground = (x, z) => this.heightField.heightAt(x, z) ?? (this.flatGround() ? 0 : null);
-    this.drone.obstacle = (origin, direction, maxT) => this.buildingDistance(origin, direction, maxT, false);
+    this.obstacle = (origin, direction, maxT) => this.buildingDistance(origin, direction, maxT, false);
+    this.drone.obstacle = this.obstacle;
+    this.airplane.obstacleTop = (x, y, z) => roofTop(this.obstacle, x, y, z, this.projection.metersToNorm);
     this.orbitKeys = new OrbitKeyRotation(renderer, this.camera);
     // the wheel: ends a flight, and in the globe view zooms toward what is under the cursor
     renderer.mouseListener.addWheelEvent(() => {
@@ -718,18 +739,24 @@ export default class MapCameraRig {
    * The ground is sampled under the eye and around it (the near plane is wider than a point).
    */
   private keepAboveGround(): void {
-    if (this.flatGround()) return;
+    const pitch = this.camera.eulerX;
+    const p = this.keepClearOfBuildings(this.flatGround() ? pitch : this.terrainPitch(pitch));
+    if (p === pitch) return;
+    this.camera.pivot.euler = new Vector3(p, this.camera.eulerY, 0);
+  }
+
+  /** The pitch of keepAboveGround that clears the terrain, from the user's (pitch). */
+  private terrainPitch(pitch: number): number {
     const pivot = this.camera.pivot.position;
     const eye = this.camera.worldPosition;
     const dx = eye.x - pivot.x;
     const dz = eye.z - pivot.z;
     const horizontal = Math.hypot(dx, dz);
-    if (horizontal < 1e-9) return;
+    if (horizontal < 1e-9) return pitch;
     const dirX = dx / horizontal;
     const dirZ = dz / horizontal;
     const distance = this.camera.distance;
     const clearance = Math.max(CAMERA_GROUND_CLEARANCE_M * this.projection.metersToNorm, CAMERA_GROUND_CLEARANCE_NEAR * CAMERA_NEAR);
-    const pitch = this.camera.eulerX;
     let p = pitch;
     // the eye moves toward the pivot as the view tilts down, over other ground: a few rounds
     for (let i = 0; i < 4; i++) {
@@ -747,8 +774,49 @@ export default class MapCameraRig {
       p = Math.max(-Math.asin(Math.min(needed, 1)), CAMERA_PITCH_MIN);
       if (p === CAMERA_PITCH_MIN) break;
     }
-    if (p === pitch) return;
-    this.camera.pivot.euler = new Vector3(p, this.camera.eulerY, 0);
+    return p;
+  }
+
+  /**
+   * The pitch (from the one that clears the terrain) at which the eye keeps CLEARANCE_NEAR_PLANES near planes from the
+   * buildings (blockedByBuildings): steeper where it isn't, the least it takes (halving the range down to
+   * CAMERA_PITCH_MIN). Only the view, as keepAboveGround. Where even the steepest is in a building (zoomed in over a
+   * tower) the camera zooms out until it is clear: the wheel then can't zoom into it. Kept from the last frame while
+   * the camera doesn't move: 35 rays and more.
+   */
+  private keepClearOfBuildings(pitch: number): number {
+    if (!this.collide) return pitch;
+    const pivot = this.camera.pivot.position;
+    const yaw = this.camera.eulerY;
+    let distance = this.camera.distance;
+    const key = [pivot.x, pivot.y, pivot.z, pitch, yaw, distance].join();
+    if (key === this.clearKey) return this.clearPitch;
+    const metersToNorm = this.projection.metersToNorm;
+    const margin = CLEARANCE_NEAR_PLANES * CAMERA_NEAR;
+    const blocked = (p: number, d: number) => {
+      const c = Math.cos(p) * d;
+      const eye = new Vector3(pivot.x + Math.sin(yaw) * c, pivot.y - Math.sin(p) * d, pivot.z + Math.cos(yaw) * c);
+      return blockedByBuildings(this.obstacle, eye, margin, metersToNorm);
+    };
+    let p = pitch;
+    if (blocked(pitch, distance)) {
+      if (blocked(CAMERA_PITCH_MIN, distance)) {
+        for (let i = 0; i < 24 && distance < BUILDING_ZOOM_OUT_MAX && blocked(CAMERA_PITCH_MIN, distance); i++) {
+          distance = Math.min(distance * 1.15, BUILDING_ZOOM_OUT_MAX);
+        }
+        this.camera.distance = distance;
+      }
+      let lo = pitch, hi = CAMERA_PITCH_MIN;
+      for (let i = 0; i < 10; i++) {
+        const mid = (lo + hi) * .5;
+        if (blocked(mid, distance)) lo = mid;
+        else hi = mid;
+      }
+      p = hi;
+    }
+    this.clearKey = key;
+    this.clearPitch = p;
+    return p;
   }
 
   destruct(): void {

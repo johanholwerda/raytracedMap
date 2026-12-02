@@ -3,6 +3,7 @@ import MapCamera from 'webGPU-framework/utils/camera/MapCamera';
 import Vector2 from 'webGPU-framework/renderer/math/Vector2';
 import Vector3 from 'webGPU-framework/renderer/math/Vector3';
 import { clamp, lerp } from 'webGPU-framework/renderer/utils/MathUtils';
+import { CLEARANCE_DIRECTIONS, CLEARANCE_NEAR_PLANES, clearanceAround, type ObstacleDistance } from './buildingClearance';
 
 const KEYS = {
   forward: ['KeyW', 'ArrowUp'],
@@ -14,15 +15,6 @@ const KEYS = {
   fast: ['ShiftLeft', 'ShiftRight'],
 };
 const ALL_KEYS = Object.values(KEYS).flat();
-// see DroneController.pushOut and clearanceAround: 8 directions level, 8 each 45 degrees up and down, down and up (unit
-// vectors). The near plane reaches out diagonally too: over a roof edge, under an overhang
-const PUSH_DIRECTIONS: [number, number, number][] = [
-  ...[0, 1, -1].flatMap((elevation) => Array.from({ length: 8 }, (_, i): [number, number, number] => {
-    const a = i * Math.PI / 4, c = elevation ? Math.SQRT1_2 : 1;
-    return [Math.cos(a) * c, elevation * Math.SQRT1_2, Math.sin(a) * c];
-  })),
-  [0, -1, 0], [0, 1, 0],
-];
 
 /**
  * The Drone button: a free camera. W/S (or up/down) moves along the view, A/D (or left/right) sideways, E / space up and
@@ -40,18 +32,16 @@ export default class DroneController {
   public fastFactor = 4;
   // m: the eye stays this far above the ground, and at most maxHeight above it (the far map's band is not for this mode)
   public clearance = 20;
-  // m: the eye stays this far from the buildings, see move and pushOut
+  // m: the eye stays this far from the buildings (at least CLEARANCE_NEAR_PLANES near planes, over the ground twice
+  // that), see move and pushOut
   public buildingClearance = 5;
-  // The building clearance is at least this many near planes (the ground one twice that): the corners of the near plane reach ~1.5 of it from the eye
-  // (fov 1, a wide screen), closer they cut into the wall. The near plane is 0.01 world units, ~9 m in Amsterdam
-  private readonly clearanceNear = 1.6;
   // 1 / seconds: approaching a building or the ground, the speed toward it is at most the gap left to the clearance
   // times this: it glides in (the gap shrinks with this rate), and only the part toward it brakes, so along a wall at a
   // slant it turns and slides. See brake
   public brakeRate = 4;
   // m: how far ahead the brake looks at most (at speed / brakeRate it would stop in time)
   private readonly brakeReachM = 600;
-  // the brake stops this many margins away: the probes are 45 degrees apart, a wall between 2 of them is at least
+  // the brake stops this many margins away: the diagonal probes are 45 degrees apart, a wall between 2 is at least
   // cos 22.5 = .92 of the distance they see, so it stays outside the margin and pushOut (a jolt) rarely acts
   private readonly brakeMargin = 1.2;
   public maxHeight = 2500;
@@ -70,7 +60,7 @@ export default class DroneController {
   /** The height of the ground at world x, z (world units), null where it isn't known. */
   public ground: (x: number, z: number) => number | null = () => null;
   /** The distance along the (unit) ray to the first building it hits before maxT (world units), null for none. */
-  public obstacle: (origin: Vector3, direction: Vector3, maxT: number) => number | null = () => null;
+  public obstacle: ObstacleDistance = () => null;
 
   private _active = false;
   // the eye, world units
@@ -199,7 +189,7 @@ export default class DroneController {
     const ease = Math.min(dt * 6, 1);
     this.velocity.setValues(lerp(this.velocity.x, target.x, ease), lerp(this.velocity.y, target.y, ease), lerp(this.velocity.z, target.z, ease));
     const previous = [this.x, this.y, this.z];
-    const nearMargin = this.clearanceNear * this.camera.projection.near;
+    const nearMargin = CLEARANCE_NEAR_PLANES * this.camera.projection.near;
     const margin = Math.max(this.buildingClearance * metersToNorm, nearMargin);
     // over the terrain twice the near planes of the buildings' margin: low over the ground it went too close
     const groundMargin = Math.max(this.clearance * metersToNorm, 2 * nearMargin);
@@ -213,7 +203,7 @@ export default class DroneController {
     this.pushOut(margin);
     // Where pushOut couldn't make room (a gap or a courtyard narrower than twice the margin: it ends up halfway, the
     // near plane cuts into the walls on both sides), the move doesn't happen: the camera stops at its entrance
-    const clear = this.clearanceAround(margin);
+    const clear = clearanceAround(this.obstacle, new Vector3(this.x, this.y, this.z), margin);
     if (clear < margin * .98 && clear < this.lastClear) {
       this.x = previous[0];
       this.y = previous[1];
@@ -275,12 +265,12 @@ export default class DroneController {
   }
 
   /**
-   * Away from the buildings closer than margin around the eye (PUSH_DIRECTIONS): move keeps the margin
+   * Away from the buildings closer than margin around the eye (CLEARANCE_DIRECTIONS): move keeps the margin
    * only along the axes it moves on, a wall at a slant or a roof a step up gets closer. Back along the opposite ray, as
    * far as it is clear (half of it, between 2 walls).
    */
   private pushOut(margin: number): void {
-    for (const [x, y, z] of PUSH_DIRECTIONS) {
+    for (const [x, y, z] of CLEARANCE_DIRECTIONS) {
       const eye = new Vector3(this.x, this.y, this.z);
       const hit = this.obstacle(eye, new Vector3(x, y, z), margin);
       if (hit === null) continue;
@@ -294,7 +284,7 @@ export default class DroneController {
   }
 
   /**
-   * Before the move: the velocity toward a building (PUSH_DIRECTIONS and along the velocity, within the distance it
+   * Before the move: the velocity toward a building (CLEARANCE_DIRECTIONS and along the velocity, within the distance it
    * would take to stop) at most (its distance - margin) * brakeRate, and down toward the ground the same with
    * groundMargin. The hard limits after (move, pushOut, the undo) then rarely do anything: they jolted.
    */
@@ -305,7 +295,7 @@ export default class DroneController {
     const eye = new Vector3(this.x, this.y, this.z);
     const reach = Math.min(margin + speed / this.brakeRate, margin + this.brakeReachM * metersToNorm);
     const along: [number, number, number] = [v.x / speed, v.y / speed, v.z / speed];
-    for (const [x, y, z] of [along, ...PUSH_DIRECTIONS]) {
+    for (const [x, y, z] of [along, ...CLEARANCE_DIRECTIONS]) {
       const toward = v.x * x + v.y * y + v.z * z;
       if (toward <= 0) continue;
       const hit = this.obstacle(eye, new Vector3(x, y, z), reach);
@@ -315,17 +305,6 @@ export default class DroneController {
     }
     const ground = this.ground(this.x, this.z);
     if (ground !== null && v.y < 0) v.y = Math.max(v.y, -Math.max(this.y - ground - groundMargin, 0) * this.brakeRate);
-  }
-
-  /** The distance to the closest building around the eye (PUSH_DIRECTIONS), up to margin: Infinity for none. */
-  private clearanceAround(margin: number): number {
-    const eye = new Vector3(this.x, this.y, this.z);
-    let clear = Infinity;
-    for (const [x, y, z] of PUSH_DIRECTIONS) {
-      const hit = this.obstacle(eye, new Vector3(x, y, z), Math.min(clear, margin));
-      if (hit !== null) clear = Math.min(clear, hit);
-    }
-    return clear;
   }
 
   /** The pivot at distance d along the view ray at pitch (with the yaw) from the eye. */

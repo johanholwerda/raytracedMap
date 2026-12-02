@@ -3,6 +3,7 @@ import MapCamera from 'webGPU-framework/utils/camera/MapCamera';
 import Vector2 from 'webGPU-framework/renderer/math/Vector2';
 import Vector3 from 'webGPU-framework/renderer/math/Vector3';
 import { clamp, lerp } from 'webGPU-framework/renderer/utils/MathUtils';
+import { CLEARANCE_NEAR_PLANES } from './buildingClearance';
 
 const KEYS = {
   up: ['KeyW', 'ArrowUp'],
@@ -41,6 +42,23 @@ export default class AirplaneController {
 
   /** The height of the ground at world x, z (world units), null where it isn't known: then the last one is kept. */
   public ground: (x: number, z: number) => number | null = () => null;
+  /**
+   * The top of the building at world x, z (world units), looked for from y up, null for none: the plane climbs over
+   * the buildings ahead (see buildingGround). With avoidBuildings off (a video) it flies through them.
+   */
+  public obstacleTop: (x: number, y: number, z: number) => number | null = () => null;
+  public avoidBuildings = true;
+  // s: how far ahead the plane looks for buildings, at least buildingLookM (m), in steps of 1 / buildingSteps, along
+  // its path and in lanes beside it (in margins): a tower beside the path within the margin counts
+  private readonly buildingLookS = 4;
+  private readonly buildingLookM = 300;
+  private readonly buildingSteps = 8;
+  private readonly buildingLanes = [-1, -.5, 0, .5, 1];
+  // The roofs the samples found ahead, by cell of half a margin (x, z, top: world units; time: seconds of clock), kept
+  // until the plane passed them, turned away from them or buildingLookS went by: the samples are tens of meters apart
+  // and move with the plane, a shallow building between them was seen for a frame or two and the plane flew into it
+  private seenRoofs = new Map<string, { x: number; z: number; top: number; time: number }>();
+  private clock = 0;
   // 1 / seconds: how fast the ground under the plane and under the pivot follow the terrain
   private readonly groundRate = 1.5;
   private readonly pivotGroundRate = 4;
@@ -120,6 +138,7 @@ export default class AirplaneController {
     this.climb = 0;
     this.turn = 0;
     this.lookPitch = 0;
+    this.seenRoofs.clear();
 
     this.listeners = new AbortController();
     const signal = this.listeners.signal;
@@ -150,6 +169,7 @@ export default class AirplaneController {
     this.climb = 0;
     this.turn = 0;
     this.lookPitch = 0;
+    this.seenRoofs.clear();
   }
 
   /** Back to orbiting the ground point the plane looked at, from the same camera pose. */
@@ -199,6 +219,7 @@ export default class AirplaneController {
     const pivot = this.camera.pivot.position;
     this.x -= pivot.x;
     this.z -= pivot.z;
+    this.seenRoofs.clear();
   }
 
   /** Instead of camera.update() while active. stick: the touch joystick, x right (turn), y up (climb), added to the keys. */
@@ -238,8 +259,17 @@ export default class AirplaneController {
     this.z -= Math.cos(this.yaw) * step;
 
     // the plane follows the terrain under it, eased so it flies over a hill instead of along every bump
-    const planeTarget = this.ground(this.x, this.z);
-    if (planeTarget !== null) this.planeGround += (planeTarget - this.planeGround) * (1 - Math.exp(-this.groundRate * dt));
+    const terrain = this.ground(this.x, this.z);
+    if (terrain !== null) this.planeGround += (terrain - this.planeGround) * (1 - Math.exp(-this.groundRate * dt));
+    // The buildings ahead raise its height over the terrain (see buildingGround), eased: it climbs over a tower before
+    // it gets there, and stays up after it until descended (S). Over a building that came too fast (a turn toward a
+    // tower): at once.
+    const buildings = this.buildingGround(metersToNorm, dt);
+    if (buildings) {
+      const ahead = buildings.ahead - this.planeGround;
+      if (this.height < ahead) this.height += (ahead - this.height) * (1 - Math.exp(-this.groundRate * dt));
+      this.height = Math.max(this.height, buildings.here - this.planeGround);
+    }
     const y = this.planeGround + this.height;
 
     // the pivot is where the view ray hits the ground: the ground under the point of the ray at the height of the last
@@ -266,6 +296,46 @@ export default class AirplaneController {
 
     this.camera.projection.aspectRatio = this.renderer.aspectRatio;
     this.camera.checkChanged();
+  }
+
+  /**
+   * The height (world y) the plane needs to clear the buildings by CLEARANCE_NEAR_PLANES near planes: within a margin
+   * of it (here) and the most of buildingLookS ahead (ahead), on its path and to each side, from the roofs seen
+   * (seenRoofs). Null where there are none.
+   */
+  private buildingGround(metersToNorm: number, dt: number): { here: number; ahead: number } | null {
+    if (!this.avoidBuildings) return null;
+    this.clock += dt;
+    const margin = CLEARANCE_NEAR_PLANES * this.camera.projection.near;
+    const y = this.planeGround + this.height;
+    const reach = Math.max(this.speed * this.buildingLookS, this.buildingLookM) * metersToNorm;
+    const fx = -Math.sin(this.yaw), fz = -Math.cos(this.yaw), sx = -fz, sz = fx;
+    const cell = margin * .5;
+    for (let i = 0; i <= this.buildingSteps; i++) {
+      const along = reach * i / this.buildingSteps;
+      for (const lane of this.buildingLanes) {
+        const x = this.x + fx * along + sx * lane * margin, z = this.z + fz * along + sz * lane * margin;
+        const top = this.obstacleTop(x, y, z);
+        if (top === null) continue;
+        const key = Math.round(x / cell) + ',' + Math.round(z / cell);
+        const seen = this.seenRoofs.get(key);
+        if (!seen || seen.top <= top) this.seenRoofs.set(key, { x, z, top, time: this.clock });
+        else seen.time = this.clock;
+      }
+    }
+    let here = -Infinity, ahead = -Infinity;
+    for (const [key, roof] of this.seenRoofs) {
+      const dx = roof.x - this.x, dz = roof.z - this.z;
+      const along = dx * fx + dz * fz, side = Math.abs(dx * sx + dz * sz);
+      if (along < -margin || side > margin * 1.5 || this.clock - roof.time > this.buildingLookS) {
+        this.seenRoofs.delete(key);
+        continue;
+      }
+      const need = roof.top + margin;
+      ahead = Math.max(ahead, need);
+      if (along <= margin) here = Math.max(here, need);
+    }
+    return ahead === -Infinity ? null : { here, ahead };
   }
 
   /**
