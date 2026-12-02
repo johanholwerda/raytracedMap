@@ -30,18 +30,22 @@ const GOLDEN = 0.6180339887498949;
  * the screen is not where it goes. Over a shutter time the zoom magnifies the image by exp(rate * shutter), rate the ln
  * of the magnification per second.
  *
- * The last pass of the frame, after the 3D map and the far map over it: the canvas is copied and blurred back into it.
- * 16 samples per pixel, offset per pixel by blue noise.
+ * The last pass of the frame, after the 3D map and the far map over it. update decides before the frame is drawn
+ * whether it is blurred: then the screen composite draws into target instead of onto the canvas, and draw blurs it onto
+ * the canvas (no copy of the canvas). 16 samples per pixel, offset per pixel by blue noise.
  */
 export default class ZoomBlur {
   private material: VertexFragmentShader;
-  private copy: RenderTexture;
+  // the frame to be blurred, of the size of the canvas
+  private source: RenderTexture;
   private center = new Vector2(0.5, 0.5);
   // the camera of the last update, null before the first
   private last: EarthView | null = null;
   // ln of the magnification over the shutter time, see update
   private scale = 0;
   private noiseOffset = 0;
+  // update: this frame is blurred, the screen composite draws into target
+  private pending = false;
 
   // whether the last draw() blurred the canvas: the frame after needs to draw it sharp again
   public applied = false;
@@ -53,7 +57,7 @@ export default class ZoomBlur {
   private maxScale!: ParamFloat;
 
   constructor(private renderer: Renderer, blueNoise: Texture) {
-    this.copy = new RenderTexture(renderer, 1, 1, { formats: [renderer.options.format], depth: false, toScreen: false });
+    this.source = new RenderTexture(renderer, 1, 1, { formats: [renderer.options.format], depth: false, toScreen: false });
     this.material = new VertexFragmentShader(renderer, 'zoomBlur', zoomBlurShader, { includes: [hash] });
     this.material.depthWriteEnabled = false;
     this.material.depthCompare = 'always';
@@ -74,13 +78,35 @@ export default class ZoomBlur {
   }
 
   /**
-   * Once per frame, after the camera moved: the camera in the frame of the earth, MapCameraRig.earthView.
-   * @param weight times the shutter time: the blur is of the globe view only, it fades in with the far map (0 to 1)
+   * Once per frame, after the camera moved and before the frame is drawn: the camera in the frame of the earth,
+   * MapCameraRig.earthView. Decides whether the frame is blurred, see target.
+   * @param weight times the shutter time: the blur is of the globe view only, it fades in with the far map (0 to 1).
+   * The 3D map alone (0) is never blurred.
    */
   public update(view: EarthView, dt: number, weight: number): void {
+    this.updateScale(view, dt, weight);
+    const { width, height } = this.renderer.canvas;
+    // the farthest pixel from the center moves by about its distance times the scale
+    const cx = Math.max(Math.abs(this.center.x), Math.abs(1 - this.center.x)) * width;
+    const cy = Math.max(Math.abs(this.center.y), Math.abs(1 - this.center.y)) * height;
+    this.pending = Math.abs(this.scale) * Math.hypot(cx, cy) >= MIN_PIXELS;
+  }
+
+  /**
+   * Where the screen composite draws this frame instead of onto the canvas, null when the frame isn't blurred (see
+   * update). The frame drawn into it goes onto the canvas through draw.
+   */
+  public get target(): RenderTexture | null {
+    if (!this.pending) return null;
+    const { width, height } = this.renderer.canvas;
+    this.source.setSize(width, height);
+    return this.source;
+  }
+
+  private updateScale(view: EarthView, dt: number, weight: number): void {
     const last = this.last;
     this.last = view;
-    const fit = last && this.enabled.value ? ZoomBlur.fitZoom(view, last) : null;
+    const fit = last && this.enabled.value && weight > 0 ? ZoomBlur.fitZoom(view, last) : null;
     // the magnification since the last frame is 1 / (1 - a), see fitZoom; the shader's scale is the ln of the one from
     // the image now back to the last (zooming in < 0)
     if (!fit || fit.a >= 1) {
@@ -173,30 +199,23 @@ export default class ZoomBlur {
     return [dot(view.right) / (z * view.tanHalf * view.aspect), dot(view.up) / (z * view.tanHalf)];
   }
 
-  /** Blurs the canvas, when the camera zooms enough for it to show. Call after everything of the frame drew into it. */
-  public draw(): void {
-    const { width, height } = this.renderer.canvas;
-    // the farthest pixel from the center moves by about its distance times the scale
-    const cx = Math.max(Math.abs(this.center.x), Math.abs(1 - this.center.x)) * width;
-    const cy = Math.max(Math.abs(this.center.y), Math.abs(1 - this.center.y)) * height;
-    this.applied = Math.abs(this.scale) * Math.hypot(cx, cy) >= MIN_PIXELS;
+  /**
+   * Blurs the frame drawn into target onto the canvas. drawn: the frame went into target (it isn't when nothing was
+   * drawn, or the debug views drew onto the canvas themselves); else the canvas stays as it is, sharp.
+   */
+  public draw(drawn: boolean): void {
+    this.applied = this.pending && drawn;
     if (!this.applied) return;
-
-    const canvas = this.renderer.context.getCurrentTexture();
-    this.copy.setSize(canvas.width, canvas.height);
-    this.renderer.copyTextureToTexture(canvas, this.copy.gpuTexture);
-
     this.noiseOffset = (this.noiseOffset + GOLDEN) % 1;
     const material = this.material;
     material.setVector2('center', this.center);
     material.setFloat('scale', this.scale);
     material.setFloat('noiseOffset', this.noiseOffset);
-    this.renderer.blit(this.copy, null, material);
-    this.renderer.finish();
+    this.renderer.blit(this.source, null, material);
   }
 
   public destruct(): void {
-    this.copy.destruct();
+    this.source.destruct();
     this.material.destruct();
   }
 }

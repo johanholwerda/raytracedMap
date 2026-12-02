@@ -4,6 +4,7 @@ import type Matrix4x4 from 'webGPU-framework/renderer/math/Matrix4x4';
 import Vector3 from 'webGPU-framework/renderer/math/Vector3';
 import type Mesh from 'webGPU-framework/renderer/mesh/Mesh';
 import RenderTexture from 'webGPU-framework/renderer/texture/RenderTexture';
+import type ZoomBlur from './zoomBlur/ZoomBlur';
 import type MapCamera from 'webGPU-framework/utils/camera/MapCamera';
 import type ParamBool from 'webGPU-framework/utils/params/ParamBool';
 import type ParamFloat from 'webGPU-framework/utils/params/ParamFloat';
@@ -542,20 +543,27 @@ export default class MapRenderer {
 
   /**
    * The frame onto the canvas, after render and the far map's part (FarMap.prepareComposite): the last pass (ScreenComposite)
-   * with the 3D map through the tilt-shift, the far map mixed over it, or the far map alone. Then the debug panel of the
-   * lightmap over everything, and the frame is submitted.
+   * with the 3D map through the tilt-shift, the far map mixed over it, or the far map alone. A frame the zoom blur blurs
+   * goes into its target, and from there blurred onto the canvas. Then the debug panel of the lightmap over everything,
+   * and the frame is submitted.
    * @param drew3D render drew the 3D map in this frame
    * @param far the far map goes on the screen in this frame: over the 3D map, or alone without it
+   * @param zoomBlur updated for this frame (ZoomBlur.update)
    */
-  public present(drew3D: boolean, far: boolean): void {
+  public present(drew3D: boolean, far: boolean, zoomBlur: ZoomBlur): void {
     const screen = this.screen;
+    const target = zoomBlur.target;
+    let intoTarget = false;
     if (drew3D && this.mapInComposite) {
-      screen.draw(far ? ScreenMode.Composite : ScreenMode.Map3D);
+      screen.draw(far ? ScreenMode.Composite : ScreenMode.Map3D, false, target);
+      intoTarget = target !== null;
     } else if (far) {
-      // over the debug views, which drew onto the canvas themselves
-      screen.draw(ScreenMode.FarMap, drew3D);
+      // Over the debug views, which drew onto the canvas themselves: not blurred. Without them into the target.
+      screen.draw(ScreenMode.FarMap, drew3D, drew3D ? null : target);
+      intoTarget = !drew3D && target !== null;
     }
-    // over everything of the frame, when its param is on
+    zoomBlur.draw(intoTarget);
+    // over everything of the frame, when its param is on: sharp, after the blur
     if (drew3D && this.drewDeferred) this.skyLightmap.drawRayGraph();
     this.renderer.finish();
   }

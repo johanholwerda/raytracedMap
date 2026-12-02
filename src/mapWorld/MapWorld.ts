@@ -496,13 +496,14 @@ export default class MapWorld {
       this.picker.discardClick();
     }
     this.drew3D = far.draw3D;
-    const farDrawn = this.far.draw(far.fade, far.draw3D, this.zoomBlur.applied);
-    // the 3D map and the far map onto the screen, in one pass
-    this.mapRenderer.present(far.draw3D, farDrawn);
-    // Over all of the frame. A zoom moves the camera, so the frame drew the canvas: the 3D map draws it every frame, the
-    // far map when the camera moved.
+    // whether the last frame was blurred, before update decides for this one
+    const blurredLast = this.zoomBlur.applied;
+    const farDrawn = this.far.draw(far.fade, far.draw3D, blurredLast);
+    // Before the frame goes onto the screen: a blurred frame is drawn into the blur's target. A zoom moves the camera, so
+    // the frame is drawn: the 3D map every frame, the far map when the camera moved.
     this.zoomBlur.update(this.cameraRig.earthView, this.renderer.time.dt, far.fade);
-    this.zoomBlur.draw();
+    // the 3D map and the far map onto the screen, in one pass, and the zoom blur
+    this.mapRenderer.present(far.draw3D, farDrawn, this.zoomBlur);
     map.frameSubmitted();
 
     if (this.screenshotRequested) {

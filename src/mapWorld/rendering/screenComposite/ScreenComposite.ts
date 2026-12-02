@@ -1,5 +1,6 @@
 import type Renderer from 'webGPU-framework/renderer/render/Renderer';
 import VertexFragmentShader from 'webGPU-framework/renderer/material/VertexFragmentShader';
+import type RenderTexture from 'webGPU-framework/renderer/texture/RenderTexture';
 import Vector2 from 'webGPU-framework/renderer/math/Vector2';
 import hash from 'webGPU-framework/shaders/hash.wgsl?raw';
 import { FAR_COMPOSITE_INCLUDES } from '../../farMap/FarMap';
@@ -28,6 +29,8 @@ export default class ScreenComposite {
   /** The uniforms and bindings of both parts go to it, see TiltShift and FarMap. */
   public readonly material: VertexFragmentShader;
   private readonly resolution = new Vector2();
+  // the stand-in of the 3D map's gBuffer, see draw
+  private readonly noGBuffer: GPUTextureView;
 
   constructor(private renderer: Renderer) {
     const m = this.material = new VertexFragmentShader(renderer, 'screenComposite', screenCompositeShader, {
@@ -41,7 +44,7 @@ export default class ScreenComposite {
     const floatTexture = dummies.getDummyTextureView({ sampleType: 'float' });
     m.setTexture('atlas', floatTexture);
     m.setTexture('styleAtlas', floatTexture);
-    m.setTexture('gBufferTexture', dummies.getDummyTextureView({ sampleType: 'uint' }));
+    m.setTexture('gBufferTexture', this.noGBuffer = dummies.getDummyTextureView({ sampleType: 'uint' }));
     m.setSampler('atlasSampler', dummies.getDummySampler());
     m.setBuffer('tiles', dummies.getDummyBuffer('read-only-storage'));
   }
@@ -51,14 +54,19 @@ export default class ScreenComposite {
    * Composite and FarMap FarMap.prepareComposite.
    * over: the far map (FarMap) blended over what the canvas holds, with its fade: over the views of the 3D map that
    * don't go through the tilt-shift (the debug views). Else the canvas is cleared, not read.
+   * target: instead of the canvas, of its size (ZoomBlur.target). Not with over.
    */
-  public draw(mode: ScreenMode, over: boolean = false): void {
+  public draw(mode: ScreenMode, over: boolean = false, target: RenderTexture | null = null): void {
     const m = this.material;
     m.setConstant('MODE', mode);
+    // The far map binds a view of the gBuffer (FarMap.prepareComposite) and every mode draws with all the bindings. The
+    // 3D map alone doesn't prepare the far map again, and a resize makes a new gBuffer: the stale view would be a
+    // destroyed texture in every submit. The modes with the far map prepare it in the frame they draw.
+    if (mode === ScreenMode.Map3D) m.setTexture('gBufferTexture', this.noGBuffer);
     if (over) m.setAlphaBlending();
     else m.setDefaultBlending();
     m.setVector2('resolution', this.resolution.setValues(this.renderer.canvas.width, this.renderer.canvas.height));
-    this.renderer.blit(null, null, m, !over);
+    this.renderer.blit(null, target, m, !over);
   }
 
   public destruct(): void {
