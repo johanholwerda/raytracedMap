@@ -1,4 +1,4 @@
-import { CITY_LEAF, CITY_RECORD_VEC4S, CITY_TREE, CITY_TREE_VEC4S } from './cityLayout';
+import { CITY_EDGE_COUNT_MASK, CITY_LEAF, CITY_RECORD_VEC4S, CITY_TREE, CITY_TREE_VEC4S } from './cityLayout';
 import type { CityTraceBlock } from './cityLayout';
 
 /*
@@ -30,7 +30,7 @@ function inverse(d: number): number {
 //the distance to the first wall, roof or floor of the building of record r0 (a vec4 index), Infinity when it misses
 function intersectBuilding(f: Float32Array, u: Uint32Array, r0: number, ro: number[], rd: number[]): number {
   const base = f[r0 * 4], top = f[r0 * 4 + 1];
-  const edgeStart = u[r0 * 4 + 2], edgeCount = u[r0 * 4 + 3];
+  const edgeStart = u[r0 * 4 + 2], edgeCount = u[r0 * 4 + 3] & CITY_EDGE_COUNT_MASK;
   let tCap = -1;
   if (rd[1] < 0 && ro[1] >= top) tCap = (top - ro[1]) / rd[1];
   else if (rd[1] > 0 && ro[1] <= base) tCap = (base - ro[1]) / rd[1];

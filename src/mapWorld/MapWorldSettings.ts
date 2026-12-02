@@ -80,6 +80,10 @@ export type QualitySettings = {
   texelsPerPixel: number;
   // the most paths per frame, times 1000
   traceSamplesMax: number;
+  // the GPU ms a frame may take: the trace takes fewer paths than traceSamplesMax while the frame would take longer (it
+  // converges later, to the same lightmap), 0 for no limit. See VirtualLightmap.updateTraceScale. 14.5: 60 fps with
+  // some room, on the phones that have timestamp queries (not the iPhone)
+  traceFrameBudgetMs: number;
   // the paths a cell traces per frame while the view changes (the sampleCount param of VirtualLightmap): the
   // rays of a moving view are the cells that won a texel times this, mostly under traceSamplesMax
   sampleCount: number;
@@ -129,6 +133,7 @@ export const qualitySettings: Record<Quality, QualitySettings> = {
     lightMapSize: 6144,
     texelsPerPixel: 1,
     traceSamplesMax: 4096,
+    traceFrameBudgetMs: 0,
     sampleCount: 32,
     referenceCellSize: 1.5,
     searchCount: 16,
@@ -153,6 +158,7 @@ export const qualitySettings: Record<Quality, QualitySettings> = {
     lightMapSize: 4096,
     texelsPerPixel: .6,
     traceSamplesMax: 1536,
+    traceFrameBudgetMs: 0,
     sampleCount: 16,
     referenceCellSize: 3,
     searchCount: 8,
@@ -177,6 +183,7 @@ export const qualitySettings: Record<Quality, QualitySettings> = {
     lightMapSize: 3072,
     texelsPerPixel: .3,
     traceSamplesMax: 256,
+    traceFrameBudgetMs: 14.5,
     sampleCount: 8,
     referenceCellSize: 6,
     searchCount: 8,
@@ -201,6 +208,7 @@ export const qualitySettings: Record<Quality, QualitySettings> = {
     lightMapSize: 2048,
     texelsPerPixel: .15,
     traceSamplesMax: 256,
+    traceFrameBudgetMs: 14.5,
     sampleCount: 8,
     referenceCellSize: 6,
     searchCount: 8,
@@ -226,6 +234,7 @@ export const qualitySettings: Record<Quality, QualitySettings> = {
     lightMapSize: 1024,
     texelsPerPixel: .1,
     traceSamplesMax: 256,
+    traceFrameBudgetMs: 14.5,
     sampleCount: 8,
     referenceCellSize: 4,
     searchCount: 8,
@@ -252,6 +261,7 @@ export const qualitySettings: Record<Quality, QualitySettings> = {
     lightMapSize: 1024,
     texelsPerPixel: .1,
     traceSamplesMax: 256,
+    traceFrameBudgetMs: 14.5,
     sampleCount: 8,
     referenceCellSize: 4,
     searchCount: 8,

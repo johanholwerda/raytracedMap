@@ -44,7 +44,12 @@ const ROOF_CHART_OFFSET_M = 10000;
 export const CITY_LEAF = 0x80000000;
 //the vec4s of a building record of the CityTraceBlock: the shape (r0) and where its lightmap surfaces are (r1), and of
 //a tree record: its shape (r0, r1) and its lightmap surfaces (r2)
-export const CITY_RECORD_VEC4S = 2;
+export const CITY_RECORD_VEC4S = 3;
+//the edge count of a building record is the low 16 bits of its last word (r0.w), the ratio of the sides of its
+//oriented box (see getFootprintObb) the 15 bits above it, see CityTraceBlock
+export const CITY_EDGE_COUNT_MASK = 0xFFFF;
+const CITY_OBB_RATIO_SHIFT = 16;
+const CITY_OBB_RATIO_STEPS = 0x7FFF;
 export const CITY_TREE_VEC4S = 3;
 //an atlas word of a wall that has no place in the wall atlas (inside another part, see findWallBottoms)
 export const CITY_ATLAS_NONE = 0xFFFFFFFF;
@@ -75,11 +80,18 @@ export type BuildingPolygon = {
  * -nodeCount BVH nodes over the buildings and trees, 4 vec4s each: aMin.xyz, a, aMax.xyz, b, bMin.xyz, 0, bMax.xyz, 0
  *  (the layout of ModelBVH). A child is the vec4 index of a node, or of a record | CITY_LEAF
  * -buildingCount building records, CITY_RECORD_VEC4S each:
- *  r0 (base, top, start, count). The base is the one of the ray tracing: down to the ground for a building on it, see
- *  groundY. start is the vec4 index of its first edge, count the number of its edges
+ *  r0 (base, top, start, count | ratio << 16). The base is the one of the ray tracing: down to the ground for a building
+ *  on it, see groundY. start is the vec4 index of its first edge, count the number of its edges (16 bits), ratio the
+ *  short side / the long side of its oriented box (r2), in CITY_OBB_RATIO_STEPS, rounded up
  *  r1 (atlas, roof chart, header, bottoms): the word index of its first atlas word, the roof chart of its roof (see
  *  getRoofChart), the vec4 index of the header and the half word index of its first wall bottom. Only read for the
  *  lightmap of a hit (the water reflections)
+ *  r2 (center.x, center.z, u.x, u.z): the box of the least area around the footprint that has a side along an edge,
+ *  from base to top (see getFootprintObb). u is its long axis divided by its half length: the box is [-1, 1] along u
+ *  and [-ratio, ratio] along u turned by 90 degrees, like a tree's crown. A ray that misses it misses the building, the
+ *  any hit rays test it before the edges (hitsBuilding in skyVisibilityTrace.wgsl): in Manhattan, turned 29 degrees
+ *  from the axes, a ray that is in the axis aligned box of a building misses the building 7 times in 10, and 3 in 10 of
+ *  those miss its oriented box
  * -treeCount tree records, CITY_TREE_VEC4S each, see TraceTree:
  *  r0 (base, top, crown base, -k). k is the trunk half width / the crown half width, negative: its sign is the bit
  *  CITY_TREE, which the count of a building never has
@@ -177,6 +189,50 @@ export function getWallSurfaceId(tileX: number, tileY: number): number {
  */
 export function getRoofChart(topM: number): number {
   return Math.min(Math.max(Math.round((topM + ROOF_CHART_OFFSET_M) / ROOF_CHART_STEP_M), 0), 0xFFFFFF);
+}
+
+/**
+ * The oriented box of a footprint for the record of buildTraceBlock (r2 and the ratio in r0.w): of the boxes with a side
+ * along an edge (the least area one has one, along an edge of the convex hull) the one of least area, its long axis u.
+ * Made a little larger so the f32 math of the shader never puts a wall outside it. The edges are the vec4s from start
+ * in f (x, z, x, z). A footprint of more than OBB_EDGES_MAX edges tries the directions of its longest ones only
+ */
+const OBB_EDGES_MAX = 128;
+function getFootprintObb(f: Float32Array, start: number, count: number): { cx: number; cz: number; ux: number; uz: number; ratio: number } {
+  let edges: number[] = [];
+  for (let i = 0; i < count; i++) edges.push(i);
+  const length = (i: number) => hypot2(f[(start + i) * 4 + 2] - f[(start + i) * 4], f[(start + i) * 4 + 3] - f[(start + i) * 4 + 1]);
+  if (count > OBB_EDGES_MAX) edges = edges.sort((a, b) => length(b) - length(a)).slice(0, OBB_EDGES_MAX);
+  let best = { area: Infinity, ux: 1, uz: 0, cu: 0, cv: 0, hu: 0, hv: 0 };
+  for (const i of edges) {
+    const o = (start + i) * 4;
+    const l = length(i);
+    if (!(l > 0)) continue;
+    const ux = (f[o + 2] - f[o]) / l, uz = (f[o + 3] - f[o + 1]) / l;
+    let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+    for (let j = 0; j < count; j++) {
+      const p = (start + j) * 4;
+      const pu = f[p] * ux + f[p + 1] * uz, pv = f[p + 1] * ux - f[p] * uz;
+      minU = Math.min(minU, pu); maxU = Math.max(maxU, pu);
+      minV = Math.min(minV, pv); maxV = Math.max(maxV, pv);
+    }
+    const area = (maxU - minU) * (maxV - minV);
+    if (area < best.area) best = { area, ux, uz, cu: (minU + maxU) / 2, cv: (minV + maxV) / 2, hu: (maxU - minU) / 2, hv: (maxV - minV) / 2 };
+  }
+  let { ux, uz, hu, hv } = best;
+  const { cu, cv } = best;
+  // the center back in x, z (v is u turned by 90 degrees: (-uz, ux))
+  const cx = cu * ux - cv * uz, cz = cu * uz + cv * ux;
+  // 1e-6 world units is about a mm, more than the rounding of the center to f32 and of the shader's math
+  hu = hu * (1 + 1e-5) + 1e-6;
+  hv = hv * (1 + 1e-5) + 1e-6;
+  // the long axis is u: turned by 90 degrees, v becomes -u
+  if (hv > hu) {
+    [hu, hv] = [hv, hu];
+    [ux, uz] = [-uz, ux];
+  }
+  const ratio = Math.min(Math.ceil(hv / hu * CITY_OBB_RATIO_STEPS), CITY_OBB_RATIO_STEPS);
+  return { cx, cz, ux: ux / hu, uz: uz / hu, ratio };
 }
 
 //the bits of x and y interleaved, 16 each
@@ -517,10 +573,17 @@ export function buildTraceBlock(polygons: BuildingPolygon[], trees: TraceTree[],
         edge++;
       }
     }
+    const count = edge - first;
+    if (count > CITY_EDGE_COUNT_MASK) throw new Error('buildTraceBlock: a footprint of ' + count + ' edges');
+    const obb = getFootprintObb(f, edgeStart + first, count);
     f[record] = boxes[pi * 6 + 1];
     f[record + 1] = p.top;
     u[record + 2] = edgeStart + first;
-    u[record + 3] = edge - first;
+    u[record + 3] = (count | (obb.ratio << CITY_OBB_RATIO_SHIFT)) >>> 0;
+    f[record + 8] = obb.cx;
+    f[record + 9] = obb.cz;
+    f[record + 10] = obb.ux;
+    f[record + 11] = obb.uz;
     u[record + 4] = atlasStart * 4 + first;
     u[record + 5] = p.roofChart;
     u[record + 6] = headerStart;

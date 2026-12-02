@@ -14,6 +14,7 @@ import ShaderBase, { BindGroupState } from '../material/ShaderBase';
 import DummyBindings from '../material/DummyBindings';
 import Texture from '../texture/Texture';
 import { RenderBundleCacheManager } from './RenderBundleCacheManager';
+import GpuFrameTimer from './GpuFrameTimer';
 import Profiler from './Profiler';
 import blitShader from 'webGPU-framework/shaders/blit.wgsl?raw';
 import Color from '../math/Color';
@@ -157,6 +158,8 @@ export default class Renderer {
   private afterSubmitCallbacks: (() => void)[] = [];
 
   public profiler: Profiler = new Profiler();
+  //the GPU time of every frame and of 1 pass in it while the profiler doesn't record, see startComputePass
+  public frameTimer: GpuFrameTimer = new GpuFrameTimer();
 
   //defines every shader gets, so a shader can #ifdef on what the device supports. a define of the shader itself wins.
   //set in init, after the device is created:
@@ -254,6 +257,7 @@ export default class Renderer {
     });
 
     this.profiler.init(this.device, canvasParent);
+    this.frameTimer.init(this.device);
 
     this.dummyBindings = new DummyBindings(this);
 
@@ -349,6 +353,7 @@ export default class Renderer {
     //recorded since its last submit is submitted first, its passes are of that frame too
     this.finish();
     this.profiler.endFrame();
+    this.frameTimer.endFrame();
 
     this.time.update(time);
 
@@ -506,7 +511,7 @@ export default class Renderer {
     const renderPassDescriptor = this.currentRenderTexture.getRenderPassDescriptor(mipLevel);
 
     //the descriptor is reused: always assign, so a pass without a query does not keep the writes of an earlier one
-    renderPassDescriptor.timestampWrites = this.profiler.getTimestampWrites(label);
+    renderPassDescriptor.timestampWrites = this.profiler.recording ? this.profiler.getTimestampWrites(label) : this.frameTimer.passWrites();
 
     this._renderPassEncoder = this.commandEncoder.beginRenderPass(renderPassDescriptor);
     this.renderPassState.reset();
@@ -522,13 +527,14 @@ export default class Renderer {
   }
 
   //dispatchCompute continues in the pass this returns: set a pipeline or bind groups on it yourself and the next
-  //dispatchCompute doesn't know, so start a new pass after that
-  public startComputePass(label: string = 'Compute Pass'): GPUComputePassEncoder {
+  //dispatchCompute doesn't know, so start a new pass after that. timed: the pass the frame timer times on its own
+  //(frameTimer.reading.passMs), 1 per frame
+  public startComputePass(label: string = 'Compute Pass', timed: boolean = false): GPUComputePassEncoder {
     this.endComputePass();
     this.endRenderPass();
     this.start();
     const descriptor: GPUComputePassDescriptor = {};
-    const timestampWrites = this.profiler.getTimestampWrites(label);
+    const timestampWrites = this.profiler.recording ? this.profiler.getTimestampWrites(label) : this.frameTimer.passWrites(timed);
     if (timestampWrites) {
       descriptor.timestampWrites = timestampWrites;
     }
@@ -946,6 +952,7 @@ export default class Renderer {
     this.blitMesh.destruct();
     this._mouseListener?.destruct();
     this.profiler.destruct();
+    this.frameTimer.destruct();
     this.canvasManager.destruct();
     this.device.destroy();
   }
