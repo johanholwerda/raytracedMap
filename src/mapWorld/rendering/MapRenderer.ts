@@ -363,6 +363,7 @@ export default class MapRenderer {
     this.forward = settings.forward;
     this.viewDistanceMax.setValue(settings.viewDistanceMax);
     this.skyLightmap.setQuality(settings.lightMapSize,settings.texelsPerPixel, settings.traceSamplesMax, settings.sampleCount, settings.referenceCellSize, settings.lightmapResolution, settings.searchCount);
+    this.skyLightmap.setTraceFrameBudget(settings.traceFrameBudgetMs);
     this.dirty = true;
   }
 

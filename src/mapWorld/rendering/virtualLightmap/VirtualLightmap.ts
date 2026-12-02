@@ -37,6 +37,13 @@ const SUN_PATH_RATIO = 8;
 const SUN_PENUMBRA_PATH_RATIO = 4;
 //the size of the buffer of the buildings the rays hit, see CityScene. The default storage binding limit
 const CITY_BUFFER_BYTES = 128 * 1024 * 1024;
+//the frame budget of the trace (traceFrameBudget, see updateTraceScale): the least part of traceSamplesMax it takes, how
+//fast the part goes to the one that fits (per frame read back), and the time of the trace below which a frame says
+//nothing about it
+const TRACE_SCALE_MIN = .1;
+const TRACE_SCALE_DOWN = .5;
+const TRACE_SCALE_UP = .15;
+const TRACE_TIMED_MIN_MS = .2;
 //packedTexels: the most paths of a texel: what the 9 bits of the sky rays hold (PACKED_SKY_MAX of
 //skyVisibilityTexel.wgsl), as a multiple of PACKED_SUN_SCALE. The sun rays, a quarter of it, then fit their 7 bits too
 const PACKED_ACCUMULATION_MAX = 508;
@@ -195,6 +202,14 @@ export default class VirtualLightmap {
   private tailSampleCountMax!: ParamInt;
   private referenceCellSize!: ParamFloat;
   private traceSamplesMax!: ParamInt;
+  //the GPU time a frame may take in ms (0: no limit): the paths per frame go down from traceSamplesMax so that the frame
+  //(as GpuFrameTimer measures it) fits, see updateTraceScale. Set by the quality
+  private traceFrameBudget!: ParamFloat;
+  //the part of traceSamplesMax the trace takes, and the one of the last frames (by the index of GpuFrameTimer) to
+  //compare their times with
+  private traceScale = 1;
+  private readonly traceScaleHistory = new Float32Array(8).fill(1);
+  private traceTimingFrame = -1;
   private accumulationMax!: ParamInt;
   public packedTexels!: ParamBool;
   private ancestorLevels!: ParamInt;
@@ -317,6 +332,7 @@ export default class VirtualLightmap {
     this.referenceCellSize = pgUpdate.addParamFloat('referenceCellSize', 4, 1, 16, { callback: changed });
     //the most paths per frame, times 1000, see VirtualLightmap
     this.traceSamplesMax = pgUpdate.addParamInt('traceSamplesMax', 512, 64, 8192, { step: 64, callback: changed });
+    this.traceFrameBudget = pgUpdate.addParamFloat('traceFrameBudget', 0, 0, 50, { step: .5 });
     this.accumulationMax = pgUpdate.addParamInt('accumulationMax', 1024, 8, 2048, { step: 8, callback: changed });
     //a texel as 1 word of ray counts (sky and sun hits and rays: 9, 9, 7, 7 bits) instead of 2 x f16 per channel: 1 load
     //per texel for both channels, 1 compare exchange per texel for a batch. accumulationMax is PACKED_ACCUMULATION_MAX at most,
@@ -349,6 +365,42 @@ export default class VirtualLightmap {
    * paths per frame at most, and per cell while the view changes, and the size of its update cells), the resolution of
    * the lookup, and the slots of the tile table a tile is looked for in.
    */
+  /** The GPU ms a frame may take, see traceFrameBudget (0: no limit). */
+  public setTraceFrameBudget(ms: number): void {
+    this.traceFrameBudget.setValue(ms);
+  }
+
+  /** The part of traceSamplesMax the trace takes now, see updateTraceScale. */
+  public get traceSampleScale(): number {
+    return this.traceScale;
+  }
+
+  /*
+  The paths of the trace against the time of the frames (traceFrameBudget): the frame timer reads the GPU time of a
+  frame and of the trace in it back a few frames later. The trace had the scale of that frame, the rest of the frame
+  took frameMs - passMs: the scale that fits the trace into the rest of the budget is that one times room / passMs
+  (the trace's time goes with its paths while it has more cells than it takes, the case that matters). Down fast, up
+  slower, never below TRACE_SCALE_MIN: the lightmap still converges, later. A frame without the trace (converged, or
+  the cells take fewer paths than the most) keeps the scale. Without timestamps (the timer isn't available) or while
+  the profiler records, the full traceSamplesMax
+   */
+  private updateTraceScale(): void {
+    const budget = this.traceFrameBudget.value;
+    const timer = this.renderer.frameTimer;
+    if (!(budget > 0) || !timer.available || this.renderer.profiler.recording) {
+      this.traceScale = 1;
+      return;
+    }
+    const reading = timer.reading;
+    if (!reading || reading.frame === this.traceTimingFrame) return;
+    this.traceTimingFrame = reading.frame;
+    if (!(reading.passMs > TRACE_TIMED_MIN_MS)) return;
+    const used = this.traceScaleHistory[reading.frame % this.traceScaleHistory.length];
+    const room = budget - (reading.frameMs - reading.passMs);
+    const wanted = Math.min(Math.max(used * room / reading.passMs, TRACE_SCALE_MIN), 1);
+    this.traceScale += (wanted - this.traceScale) * (wanted < this.traceScale ? TRACE_SCALE_DOWN : TRACE_SCALE_UP);
+  }
+
   public setQuality(lightmapSize: number, texelsPerPixel: number, traceSamplesMax: number, sampleCount: number, referenceCellSize: number, resolution: LightmapResolution, searchCount: number): void {
     const sizeIndex = LIGHTMAP_SIZE_OPTIONS.indexOf(lightmapSize);
     if (sizeIndex < 0) throw new Error(`[VirtualLightmap] no lightmap size ${lightmapSize}`);
@@ -649,7 +701,11 @@ export default class VirtualLightmap {
 
     const sampleCount = this.getSampleCount(frame.changed);
     const traceLanes = this.getTraceLanes(sampleCount);
-    const traceCellsMax = Math.max(1, Math.floor(this.traceSamplesMax.value * 1000 / sampleCount));
+    this.updateTraceScale();
+    const traceCellsMax = Math.max(1, Math.floor(this.traceSamplesMax.value * 1000 * this.traceScale / sampleCount));
+    //the frame of the timer this one will be read back as
+    const timer = this.renderer.frameTimer;
+    this.traceScaleHistory[(timer.frameIndex + 1) % this.traceScaleHistory.length] = this.traceScale;
     for (const s of this.updateShaders) {
       s.setVector2('resolution', gBuffer.size);
       s.setMatrix('inverseProjection', camera.projectionMatrix.inverse);
@@ -695,7 +751,11 @@ export default class VirtualLightmap {
     this.renderer.dispatchCompute(this.claimShader, countX, countY, 1);
     this.renderer.dispatchCompute(this.selectShader, countX, countY, 1);
     this.renderer.copyBufferToBuffer(this.traceArgsBuffer, this.traceIndirectBuffer, 0, 0, 16);
+    //a pass of its own, which the frame timer times, while it sets the paths (see updateTraceScale)
+    const timed = this.traceFrameBudget.value > 0 && timer.available && !this.renderer.profiler.recording;
+    if (timed) this.renderer.startComputePass('traceVirtualLightmap', true);
     this.renderer.dispatchComputeIndirect(this.traceShader, this.traceIndirectBuffer);
+    if (timed) this.renderer.endPasses();
     this.lastSampleCount = sampleCount;
     this.updatedFrame = frameNumber;
     if (this.rayGraph.value) this.recordDebugPanel(countX, countY, wantedIndex, sampleCount, traceCellsMax);
