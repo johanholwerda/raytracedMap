@@ -171,6 +171,18 @@ export default class AirplaneController {
     this.roll = 0;
   }
 
+  /**
+   * The bank left over after exiting, which settle() eases out on the orbit camera and enter() starts with. The free
+   * camera takes it over (and hands it back), see MapCameraRig.setMode.
+   */
+  public get exitBank(): number {
+    return this.exitRoll;
+  }
+
+  public set exitBank(roll: number) {
+    this.exitRoll = roll;
+  }
+
   /** After camera.update() while not active: eases out the bank the plane had when exiting. */
   public settle(): void {
     if (this.exitRoll === 0) return;

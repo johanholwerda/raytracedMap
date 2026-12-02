@@ -4,6 +4,7 @@ import { searchCities } from '../map/worldCities';
 import { searchNotableBuildings } from '../map/notableBuildings';
 import { searchNominatim } from '../map/nominatimSearch';
 import Joystick from './Joystick';
+import type { CameraMode } from '../camera/MapCameraRig';
 
 /** A place picked in the search box. */
 export type SearchedPlace = { lat: number; lng: number; title: string; subtitle?: string };
@@ -15,12 +16,12 @@ export type MapWorldUICallbacks = {
   onRandomCity: () => void;
   // a place picked in the search box
   onGoToPlace: (place: SearchedPlace) => void;
-  // returns whether airplane mode is on now
-  onToggleAirplane: () => boolean;
+  // a camera mode button: returns the mode the camera is in now
+  onSetCameraMode: (mode: CameraMode) => CameraMode;
 };
 
 /**
- * The DOM overlays of MapWorld: the button bar (city search, random city, fly / orbit), the OpenStreetMap attribution
+ * The DOM overlays of MapWorld: the button bar (city search, random city, orbit / fly / WASD), the OpenStreetMap attribution
  * and the tile error toasts. The whole world is on the map itself, zoomed out: see FarMap.
  */
 export default class MapWorldUI {
@@ -43,10 +44,10 @@ export default class MapWorldUI {
   private joystick?: Joystick;
   private static readonly CONTROLS_HINT_MS = 8000;
   private controlsHintEl?: HTMLDivElement;
-  // the Fly / Orbit button, see setFlyState
-  private airplaneButton!: HTMLButtonElement;
-  private flyAvailable: boolean = true;
-  private flying: boolean = false;
+  // the camera mode buttons: the ones of the modes not active, see setCameraModeState
+  private modeButtons = {} as Record<CameraMode, HTMLButtonElement>;
+  private modesAvailable: boolean = true;
+  private mode: CameraMode | null = null;
 
   constructor(private parent: HTMLElement, private callbacks: MapWorldUICallbacks) {
     this.buttonBar = this.createButtonBar();
@@ -93,28 +94,34 @@ export default class MapWorldUI {
     this.parent.appendChild(bar);
     this.createSearchBox(bar);
     this.createButton(bar, 'Random', () => this.callbacks.onRandomCity());
-    const airplane = this.createButton(bar, 'Fly', () => {
-      this.setFlyState(this.flyAvailable, this.callbacks.onToggleAirplane());
-      // the arrow keys and space would otherwise act on the focused button
-      airplane.blur();
-    });
-    this.airplaneButton = airplane;
+    const labels: Record<CameraMode, string> = { orbit: 'Orbit', fly: 'Fly', wasd: 'WASD' };
+    for (const mode of Object.keys(labels) as CameraMode[]) {
+      const button = this.createButton(bar, labels[mode], () => {
+        const now = this.callbacks.onSetCameraMode(mode);
+        this.setCameraModeState(this.modesAvailable, now);
+        if (now === 'wasd' && mode === 'wasd') this.showControlsHint('WASD to move, Q / E down / up, Shift faster, drag to look');
+        // the arrow keys and space would otherwise act on the focused button
+        button.blur();
+      });
+      this.modeButtons[mode] = button;
+    }
+    this.setCameraModeState(true, 'orbit');
     return bar;
   }
 
   /**
-   * Each frame: whether the plane can take off (not in the band of the far map or past it, see MapCameraRig.toggleAirplane)
-   * and whether it flies. Where it can't the button is hidden (keeping its room, the bar doesn't jump while zooming).
+   * Each frame: whether the plane and the free camera can start (not in the band of the far map or past it, see
+   * MapCameraRig.setMode) and the mode the camera is in. The buttons of the other modes show; where they can't start
+   * they are hidden (keeping their room, the bar doesn't jump while zooming).
    */
-  public setFlyState(available: boolean, flying: boolean): void {
-    available ||= flying;
-    if (available !== this.flyAvailable) {
-      this.flyAvailable = available;
-      this.airplaneButton.style.visibility = available ? '' : 'hidden';
-    }
-    if (flying !== this.flying) {
-      this.flying = flying;
-      this.airplaneButton.textContent = flying ? 'Orbit' : 'Fly';
+  public setCameraModeState(available: boolean, mode: CameraMode): void {
+    available ||= mode !== 'orbit';
+    if (available === this.modesAvailable && mode === this.mode) return;
+    this.modesAvailable = available;
+    this.mode = mode;
+    for (const [m, button] of Object.entries(this.modeButtons) as [CameraMode, HTMLButtonElement][]) {
+      button.style.display = m === mode ? 'none' : '';
+      button.style.visibility = available || m === 'orbit' ? '' : 'hidden';
     }
   }
 
@@ -448,12 +455,13 @@ export default class MapWorldUI {
 
   // --- controls hint (above the button bar) ------------------------------------
 
-  /** How to rotate and fly, for CONTROLS_HINT_MS after the start. Desktop only: a touch screen has the joystick. */
-  public showControlsHint(): void {
-    if (Joystick.wanted || this.controlsHintEl) return;
+  /** How to rotate (or move: text), for CONTROLS_HINT_MS. Desktop only: a touch screen has the joystick. Replaces one showing. */
+  public showControlsHint(text: string = 'Ctrl + drag or WASD to rotate'): void {
+    if (Joystick.wanted) return;
+    this.controlsHintEl?.remove();
     const el = document.createElement('div');
     el.className = 'mwui-hint';
-    el.textContent = 'Ctrl + drag or WASD to rotate';
+    el.textContent = text;
     Object.assign(el.style, {
       position: 'absolute',
       left: '50%',

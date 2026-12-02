@@ -64,7 +64,7 @@ function removeMobileConsole(): void {
  *
  * The parts:
  *  - MapManager: the map data (the place, the tile streaming, the heights of the ground), it starts before the GPU
- *  - MapCameraRig: the orbit camera riding the ground, and the airplane mode
+ *  - MapCameraRig: the orbit camera riding the ground, the airplane mode and the free (WASD) camera
  *  - MapRenderer: draws the frame (the shadows, the deferred or the forward path, the post), with the shading params
  *  - MapUrlSync, BuildingPicker and MapWorldUI (the DOM overlays)
  * This class starts them, ties them together (a new place, the elevation, the quality, the time of day) and runs the
@@ -183,7 +183,7 @@ export default class MapWorld {
     this.renderer.setClearColor(0, 0, 0, 1);
 
     this.cameraRig = new MapCameraRig(this.renderer, map.projection, map.heightField, () => !map.elevationEnabled,
-      (origin, direction) => map.buildingsEnabled ? this.mapRenderer.skyLightmap.cityScene.pick(origin, direction)?.t ?? null : null);
+      (origin, direction, maxT, trees) => map.buildingsEnabled ? this.mapRenderer.skyLightmap.cityScene.pick(origin, direction, maxT, trees)?.t ?? null : null);
     this.mapRenderer = new MapRenderer(this.renderer, preloader, this.camera, map.projection, map.heightField);
     this.zoomBlur = new ZoomBlur(this.renderer, this.mapRenderer.skyLightmap.blueNoise);
     this.mapRenderer.onViewDistanceMaxChange = (distance) => {
@@ -197,7 +197,7 @@ export default class MapWorld {
 
     this.ui = new MapWorldUI(canvasParent, {
       onRandomCity: () => void this.goToRandomCity(),
-      onToggleAirplane: () => this.cameraRig.toggleAirplane(),
+      onSetCameraMode: (mode) => this.cameraRig.setMode(mode),
       onGoToPlace: (place) => {
         LogGL.log(`[MapWorld] search: ${place.title} (${place.lat.toFixed(5)}, ${place.lng.toFixed(5)})`);
         this.flyTo(place.lat, place.lng, undefined, { title: place.title, subtitle: place.subtitle });
@@ -445,7 +445,7 @@ export default class MapWorld {
 
   /** Into the URL once the camera stands still, see MapUrlSync. Not while flying (the plane never stands still), in a bench or a video. */
   private updateUrl(moving: boolean): void {
-    if (!this.urlSync || this.bench || this.video || this.cameraRig.airplane.active) return;
+    if (!this.urlSync || this.bench || this.video || this.cameraRig.mode !== 'orbit') return;
     const projection = this.mapManager.projection;
     const pivot = this.camera.pivot.position;
     // in the band and past it the pivot is on the globe (the same place, see MapCameraRig.globe)
@@ -480,7 +480,8 @@ export default class MapWorld {
     this.cameraRig.update(this.video?.stick ?? this.ui?.joystickValue, !this.video && !this.bench);
     this.cameraRig.updateFarPlane(this.mapRenderer.viewDistance);
     const far = this.far.updateBand();
-    this.ui?.setFlyState(this.cameraRig.band <= 0, this.cameraRig.airplane.active);
+    this.ui?.setCameraModeState(this.cameraRig.band <= 0, this.cameraRig.mode);
+    this.mapRenderer.tiltShift.suppressed = this.cameraRig.mode === 'wasd';
 
     const tilesLoading = map.update(this.renderer.time.dt, this.mapRenderer.sun.lightDir);
     this.mapRenderer.updateFrustum();

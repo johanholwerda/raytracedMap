@@ -9,6 +9,7 @@ import type { ShadowMapAhead } from '../rendering/sun/ShadowMap';
 import type { UrlCamera } from '../MapUrlSync';
 import AirplaneController from './AirplaneController';
 import OrbitKeyRotation from './OrbitKeyRotation';
+import WasdController from './WasdController';
 import {
   FAR_BAND_END, FAR_BAND_START, farBand, farDistanceMax, farTilt, GlobeFrame, globeCentering, globeRadius, latLngToUnit, PITCH_DOWN, unitToLatLng, type Vec3,
 } from '../farMap/farMapCoords';
@@ -61,6 +62,9 @@ const PICK_GROUND_MIN_STEP_M = 1;
 
 export type CameraView = { pitch: number; yaw: number; distance: number };
 
+/** What moves the camera: the orbit camera, the plane (the Fly button) or the free camera (the WASD button). */
+export type CameraMode = 'orbit' | 'fly' | 'wasd';
+
 /**
  * The camera in a frame fixed to the earth, see MapCameraRig.earthView: the eye and the axes of the view (back is
  * along the view, toward the eye), the tan of half the vertical fov, the aspect ratio and the radius of the ground.
@@ -82,12 +86,15 @@ export function startCameraView(urlCamera: UrlCamera | null, metersToNorm: numbe
 
 /**
  * The camera of the map and what moves it: the orbit camera (MapCamera) that rides the ground, the airplane mode
- * (the airplane button: flies with WASD / the arrows) and the keys / touch joystick that rotate the orbit camera.
+ * (the Fly button: flies with WASD / the arrows), the free camera (the WASD button: moves with the keys, looks with a
+ * drag) and the keys / touch joystick that rotate the orbit camera.
  */
 export default class MapCameraRig {
   public readonly camera: MapCamera;
   // the airplane button: flies the camera with WASD / the arrows instead of orbiting
   public readonly airplane: AirplaneController;
+  // the WASD button: moves the eye with the keys, a drag looks around
+  public readonly wasd: WasdController;
   // not flying: WASD / the arrows and the touch joystick rotate the orbit camera
   private orbitKeys: OrbitKeyRotation;
   /**
@@ -115,10 +122,11 @@ export default class MapCameraRig {
 
   /**
    * @param flatGround whether the elevation is off: the ground is flat at 0, the height field empty
-   * @param buildingDistance the distance along the (unit) ray to the first building or tree it hits, null for none
+   * @param buildingDistance the distance along the (unit) ray to the first building or tree it hits (before maxT; trees
+   * false: only the buildings), null for none
    */
   constructor(private renderer: Renderer, private projection: MapProjection, private heightField: TerrainHeightField,
-    private flatGround: () => boolean, private buildingDistance: (origin: Vector3, direction: Vector3) => number | null) {
+    private flatGround: () => boolean, private buildingDistance: (origin: Vector3, direction: Vector3, maxT?: number, trees?: boolean) => number | null) {
     this.camera = new MapCamera(renderer, {
       fov: CAMERA_FOV,
       nearPlane: CAMERA_NEAR,
@@ -136,6 +144,9 @@ export default class MapCameraRig {
     this.camera.pivot.position = new Vector3(0, 0, 0);
     this.airplane = new AirplaneController(renderer, this.camera);
     this.airplane.ground = (x, z) => this.heightField.heightAt(x, z);
+    this.wasd = new WasdController(renderer, this.camera);
+    this.wasd.ground = (x, z) => this.heightField.heightAt(x, z) ?? (this.flatGround() ? 0 : null);
+    this.wasd.obstacle = (origin, direction, maxT) => this.buildingDistance(origin, direction, maxT, false);
     this.orbitKeys = new OrbitKeyRotation(renderer, this.camera);
     // the wheel: ends a flight, and in the globe view zooms toward what is under the cursor
     renderer.mouseListener.addWheelEvent(() => {
@@ -205,7 +216,7 @@ export default class MapCameraRig {
    * onArrive: called when the flight lands on the place (not when the user ends it, or another flight replaces it)
    */
   public flyTo(lat: number, lng: number, view: CameraView, onTop?: () => void, onArrive?: () => void): void {
-    if (this.airplane.active) this.toggleAirplane();
+    this.setMode('orbit');
     const rotation = this.camera.rotationController;
     const from = latLngToUnit(this.globe.lat, this.globe.lng), to = latLngToUnit(lat, lng);
     const r = globeRadius(this.projection);
@@ -418,38 +429,55 @@ export default class MapCameraRig {
    * the sunAngleX/Y params (elevation, heading), see timeOfDaySunAngles. Only the yaw turns, the pitch stays.
    */
   public turnAwayFromSun(sunAngleX: number, sunAngleY: number, minAngle: number): void {
-    const plane = this.airplane.active;
+    const free = this.airplane.active ? this.airplane : this.wasd.active ? this.wasd : null;
     const euler = this.camera.rotationController.eulerXY;
-    const pitch = plane ? this.airplane.viewPitch : euler.x;
-    const yaw = plane ? this.airplane.heading : euler.y;
+    const pitch = free ? free.viewPitch : euler.x;
+    const yaw = free ? free.heading : euler.y;
     const newYaw = yawAwayFromSun(pitch, yaw, sunAngleX, sunAngleY, minAngle);
     if (newYaw === yaw) return;
-    if (plane) this.airplane.heading = newYaw;
+    if (free) free.heading = newYaw;
     else {
       this.camera.rotationController.resetSpeed();
       this.camera.rotationController.eulerXY = new Vector2(pitch, newYaw);
     }
   }
 
-  /** Airplane mode on or off, returns whether it is on now. Not from the band of the far map. */
-  public toggleAirplane(): boolean {
-    if (!this.airplane.active && this.band > 0) return false;
-    if (this.airplane.active) this.airplane.exit();
-    else this.airplane.enter(this.projection.metersToNorm);
+  /** What moves the camera now. */
+  public get mode(): CameraMode {
+    return this.airplane.active ? 'fly' : this.wasd.active ? 'wasd' : 'orbit';
+  }
+
+  /**
+   * Switches what moves the camera, returns the mode it is in now. Always through the orbit camera: the plane and the
+   * free camera start from its view. The plane and the free camera not from the band of the far map.
+   */
+  public setMode(mode: CameraMode): CameraMode {
+    if (mode === this.mode) return mode;
+    if (mode !== 'orbit' && this.band > 0) return this.mode;
+    this.airplane.exit();
+    // the bank the plane (or the free camera) had: eased out by the one taking over, see AirplaneController.exitBank
+    if (this.wasd.active) this.airplane.exitBank = this.wasd.bank;
+    this.wasd.exit(this.projection.metersToNorm);
     this.orbitKeys.reset();
-    return this.airplane.active;
+    if (mode === 'fly') this.airplane.enter(this.projection.metersToNorm);
+    else if (mode === 'wasd') {
+      this.wasd.enter(this.airplane.exitBank);
+      this.airplane.exitBank = 0;
+    }
+    return this.mode;
   }
 
   /** The projection is centered elsewhere: the pivot on the new center, the plane keeps flying around it. */
   public recenter(): void {
     if (this.airplane.active) this.airplane.recenter();
+    if (this.wasd.active) this.wasd.recenter();
     this.camera.pivot.position = new Vector3(0, 0, 0);
     this.globe.set(this.projection.latMid, this.projection.lngMid);
     this.camera.setDistanceLimit(CAMERA_DISTANCE_MIN, farDistanceMax(this.projection));
   }
 
   /**
-   * Moves the camera of this frame: the plane, or the orbit camera on the keys and riding the ground.
+   * Moves the camera of this frame: the plane, the free camera, or the orbit camera on the keys and riding the ground.
    * @param stick the touch joystick (or the scripted one of a video)
    * @param orbitKeys whether the keys and the joystick rotate the orbit camera (not in a bench or a video)
    */
@@ -457,6 +485,9 @@ export default class MapCameraRig {
     if (this.airplane.active) {
       this.band = 0;
       this.airplane.update(this.projection.metersToNorm, stick);
+    } else if (this.wasd.active) {
+      this.band = 0;
+      this.wasd.update(this.projection.metersToNorm, stick);
     } else {
       // in the band the keys don't rotate, and what the mouse or the fingers turn of the rotation is undone after the
       // update: back below the band the camera has the pitch and the yaw it had going into it

@@ -80,9 +80,9 @@ function intersectTree(f: Float32Array, r0: number, ro: number[], rd: number[]):
 /**
  * The closest building or tree of the block the ray hits before tMax: its distance and the record index (0 for the
  * first building record, buildingCount and up for the trees), or null. rd doesn't have to be normalized, t is in its
- * length.
+ * length. trees false: only the buildings.
  */
-export function intersectTraceBlock(block: CityTraceBlock, ro: number[], rd: number[], tMax: number): { t: number; record: number } | null {
+export function intersectTraceBlock(block: CityTraceBlock, ro: number[], rd: number[], tMax: number, trees: boolean = true): { t: number; record: number } | null {
   const u = block.words;
   const f = new Float32Array(u.buffer, u.byteOffset, u.length);
   const recordStart = block.nodeCount * 4;
@@ -106,6 +106,7 @@ export function intersectTraceBlock(block: CityTraceBlock, ro: number[], rd: num
       if (child >= CITY_LEAF) {
         const record = (child & ~CITY_LEAF) >>> 0;
         const tree = u[record * 4 + 3] >= CITY_TREE;
+        if (tree && !trees) continue;
         const t = tree ? intersectTree(f, record, ro, rd) : intersectBuilding(f, u, record, ro, rd);
         if (t < best) {
           best = t;
