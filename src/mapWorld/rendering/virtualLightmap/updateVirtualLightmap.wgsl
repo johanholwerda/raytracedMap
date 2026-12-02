@@ -1167,6 +1167,9 @@ fn trace_main(
 	if(!hasCell || lane != 0u){
 		return;
 	}
+	//the point of the cell again (the same pixel, see getCellPoint) instead of keeping it through the rays: on an S23
+	//(Adreno) the registers it held made the trace 5-8% slower
+	point = getCellPoint(cellID);
 	var total = 0.;
 	var sunTotal = 0.;
 	for(var i = 0u; i < lanes; i++){
