@@ -208,7 +208,8 @@ export default class PivotCamera extends Camera {
   }
 
   /**
-   * Two-finger pinch-to-zoom on touch devices.
+   * Two-finger pinch-to-zoom on touch devices. The fingers on the canvas (targetTouches): one holding a joystick over
+   * it and one dragging the canvas is no pinch.
    */
   public enablePinch(): void {
     const element = this.renderer.canvas;
@@ -217,11 +218,12 @@ export default class PivotCamera extends Camera {
     element.addEventListener(
       'touchstart',
       (e: TouchEvent) => {
-        if (e.touches.length === 2) {
+        const touches = e.targetTouches;
+        if (touches.length === 2) {
           e.preventDefault();
           this.pinching = true;
-          this.pinchStart0.setValues(e.touches[0].pageX, e.touches[0].pageY);
-          this.pinchStart1.setValues(e.touches[1].pageX, e.touches[1].pageY);
+          this.pinchStart0.setValues(touches[0].pageX, touches[0].pageY);
+          this.pinchStart1.setValues(touches[1].pageX, touches[1].pageY);
           this.zoomTargetDistanceStart = this._zoomTargetDistance;
           this.onPinchStart();
         }
@@ -232,10 +234,11 @@ export default class PivotCamera extends Camera {
     element.addEventListener(
       'touchmove',
       (e: TouchEvent) => {
-        if (this.pinching) {
+        const touches = e.targetTouches;
+        if (this.pinching && touches.length >= 2) {
           e.preventDefault();
-          this.pinch0.setValues(e.touches[0].pageX, e.touches[0].pageY);
-          this.pinch1.setValues(e.touches[1].pageX, e.touches[1].pageY);
+          this.pinch0.setValues(touches[0].pageX, touches[0].pageY);
+          this.pinch1.setValues(touches[1].pageX, touches[1].pageY);
           const d0 = Vector2.distance(this.pinchStart0, this.pinchStart1);
           const d1 = Vector2.distance(this.pinch0, this.pinch1);
           this._zoomTargetDistance = this.zoomTargetDistanceStart * (d0 / d1);
