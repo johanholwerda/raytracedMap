@@ -231,8 +231,13 @@ type DemSource = { state: 'loading' | 'ready' | 'failed'; texture: Texture2D | n
  * A flight under way (MapCameraRig.flyTo), for the order the tiles load in (see update). destination: where it goes.
  * origin: the place it leaves while it climbs out of the 3D map (null after): what the 3D map fades into. viewFirst:
  * the tiles of the view before the destination's (in the crossfade, where the view is the one faded into).
+ * relightAtTop: the light changes at the top of the flight (the time of day, the sun of the destination's latitude, see
+ * MapWorld.flyTo and MapCameraRig.relightPending): until
+ * then the destination's tiles out of view are loaded, not baked (they would be baked again with the new light).
  */
-export type FarFlight = { destination: { lat: number; lng: number }; origin: { lat: number; lng: number } | null; viewFirst: boolean };
+export type FarFlight = {
+  destination: { lat: number; lng: number }; origin: { lat: number; lng: number } | null; viewFirst: boolean; relightAtTop: boolean;
+};
 /** The camera of a frame relative to the pivot on the globe (see setView). */
 type FarView = {
   globe: GlobeFrame; eye: Vec3; forward: Vec3; right: Vec3; up: Vec3; tanHalf: number; aspect: number; radius: number;
@@ -339,6 +344,8 @@ export default class FarMap {
   // those tiles (lastWanted). A camera at rest wants the same tiles: they aren't selected again
   private readonly viewKey: number[] = [];
   private wantedKeys: number[] = [];
+  // the keys of the tiles wanted whose sources are loaded but that aren't baked yet (see FarFlight.relightAtTop)
+  private readonly loadOnly = new Set<number>();
   // all the tiles wanted are baked from their own sources with the shading of now: nothing to load or bake until the
   // tiles wanted or the shading change
   private settled = false;
@@ -552,7 +559,7 @@ export default class FarMap {
       ...v.eye, ...v.forward, ...v.right, ...v.up, v.tanHalf, v.aspect, v.radius, v.pixelAngle, v.metersPerUnit,
       v.globe.lat, v.globe.lng, this.lodBias, this.viewBias, view ? 1 : 0,
       flight ? 1 : 0, destination?.lat ?? 0, destination?.lng ?? 0, origin ? 1 : 0, origin?.lat ?? 0, origin?.lng ?? 0,
-      flight?.viewFirst ? 1 : 0,
+      flight?.viewFirst ? 1 : 0, flight?.relightAtTop ? 1 : 0,
     ];
     const last = this.viewKey;
     if (now.length === last.length && now.every((value, i) => value === last[i])) return false;
@@ -561,7 +568,10 @@ export default class FarMap {
     return true;
   }
 
-  /** The tiles wanted for the leaves in view and the flight, in the order they are asked for and baked (see update). */
+  /**
+   * The tiles wanted for the leaves in view and the flight, in the order they are asked for and baked (see update).
+   * Sets loadOnly: the destination's tiles out of view while the light is still to change (FarFlight.relightAtTop).
+   */
   private wantedOrder(leaves: [number, number, number, number][], flight: FarFlight | null): [number, number, number, number][] {
     // the tiles wanted, in the order they are asked for and baked: the base levels, then nearest first, coarse before
     // fine at the same distance (the ancestors of the tiles in view, with the distance of their nearest one: the
@@ -584,13 +594,21 @@ export default class FarMap {
       }
     }
     let order = [...wanted.values()].sort((a, b) => a[3] - b[3] || a[0] - b[0]);
+    this.loadOnly.clear();
     if (flight) {
       const base = order.filter((t) => t[0] <= BASE_LEVEL_MAX);
       const rest = order.filter((t) => t[0] > BASE_LEVEL_MAX);
       const origin = flight.origin ? this.destinationTiles(flight.origin.lat, flight.origin.lng) : [];
-      const groups = flight.viewFirst
-        ? [origin, base, rest, this.destinationTiles(flight.destination.lat, flight.destination.lng)]
-        : [origin, base, this.destinationTiles(flight.destination.lat, flight.destination.lng), rest];
+      const destination = this.destinationTiles(flight.destination.lat, flight.destination.lng);
+      if (flight.relightAtTop) {
+        // the ones in view (or of the place left, shown in the climb) are baked: they show now
+        const shown = new Set(origin.map(([z, x, y]) => key(z, x, y)));
+        for (const [z, x, y] of destination) {
+          const k = key(z, x, y);
+          if (!wanted.has(k) && !shown.has(k)) this.loadOnly.add(k);
+        }
+      }
+      const groups = flight.viewFirst ? [origin, base, rest, destination] : [origin, base, destination, rest];
       // each tile once, where it first comes
       const seen = new Set<number>();
       order = [];
@@ -621,6 +639,8 @@ export default class FarMap {
         if (pass === 0 ? entry !== undefined && !entry.standIn : !entry || entry.version === this.bakeVersion) continue;
         pending++;
         const ready = this.prepare(z, x, y);
+        // its sources only (prepare keeps them), see FarFlight.relightAtTop
+        if (this.loadOnly.has(keys[i])) continue;
         if (ready && this.baked < BAKES_PER_FRAME) {
           if (this.bake(z, x, y, this.sources(z, x, y)!, false)) this.baked++;
           continue;
@@ -871,14 +891,17 @@ export default class FarMap {
 
   /**
    * The vector tile tile z/x/y waits for: its vectorSource, or over the empty ones (the server has none there) the
-   * nearest ancestor's that isn't, and that tile's source (undefined: not asked for yet).
+   * nearest ancestor's that isn't, and that tile's source (undefined: not asked for yet). use: marks the sources on the
+   * way used (see prepare).
    */
-  private vectorFor(z: number, x: number, y: number): { tile: [number, number, number]; source: VectorSource | undefined } {
+  private vectorFor(z: number, x: number, y: number, use = false): { tile: [number, number, number]; source: VectorSource | undefined } {
     let [vz, vx, vy] = this.vectorSource(z, x, y);
     let source = this.vectors.get(key(vz, vx, vy));
+    if (use && source) source.used = this.frame;
     while (source?.state === 'empty' && vz > 0) {
       vz--; vx >>= 1; vy >>= 1;
       source = this.vectors.get(key(vz, vx, vy));
+      if (use && source) source.used = this.frame;
     }
     return { tile: [vz, vx, vy], source };
   }
@@ -886,10 +909,11 @@ export default class FarMap {
   /**
    * Whether tile z/x/y can be baked: its vector tile (or the ancestor's that stands in for an empty one) and its
    * elevation tile are loaded. Asks the workers for what isn't (while fewer than IN_FLIGHT_MAX jobs are under way).
+   * Marks the ones it has used: what a tile waits for stays (evictSources), also when it isn't baked in this frame.
    */
   private prepare(z: number, x: number, y: number): boolean {
     let ready = true;
-    const { tile, source } = this.vectorFor(z, x, y);
+    const { tile, source } = this.vectorFor(z, x, y, true);
     if (!source || (source.state === 'failed' && performance.now() - source.failedAt > RETRY_MS)) {
       this.requestVector(...tile);
       ready = false;
@@ -899,6 +923,7 @@ export default class FarMap {
     const ds = demSource(z, x, y);
     if (!ds) return ready;
     const dem = this.dems.get(key(...ds));
+    if (dem) dem.used = this.frame;
     if (!dem || (dem.state === 'failed' && performance.now() - dem.failedAt > RETRY_MS)) {
       this.requestDem(...ds);
       ready = false;

@@ -112,7 +112,7 @@ export default class FarMapLayer {
       this.labels?.update(() => null, 0, false);
       if (!origin) return;
     }
-    const flight = destination ? { destination, origin, viewFirst: origin !== null && rig.band < 1 } : null;
+    const flight = destination ? { destination, origin, viewFirst: origin !== null && rig.band < 1, relightAtTop: rig.relightPending } : null;
     const farMap = this.farMap ??= this.create();
     farMap.setShading(mapRenderer.updateFarShading());
     const canvas = renderer.canvas;

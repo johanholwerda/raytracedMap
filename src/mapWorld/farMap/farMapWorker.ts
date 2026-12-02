@@ -35,6 +35,9 @@ export const BORDER_STATE = 1;
 // the width of a border in texels of the tile (TILE_TEXELS across), by its layer, and the zoom the states start at
 const BORDER_TEXELS = [2.4, 1.3];
 const STATE_BORDER_ZOOM_MIN = 4;
+// ms a fetch may take at most, body included: a hung one would keep a job under way for good (FarMap has IN_FLIGHT_MAX
+// at most), failed it is asked for again
+const FETCH_TIMEOUT_MS = 20000;
 /** The pixels of an elevation tile across. */
 export const DEM_SIZE = 256;
 /** The heights of a dem job across: the tile and a border of a pixel. */
@@ -238,7 +241,7 @@ function buildVector(bytes: Uint8Array, z: number, y: number, buildings: boolean
 
 async function vectorJob(job: Extract<FarWorkerRequest, { type: 'vector' }>): Promise<void> {
   const start = performance.now();
-  const data = await fetchCounted('globeTiles', job.url, [204, 404]);
+  const data = await fetchCounted('globeTiles', job.url, [204, 404], { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
   const fetched = performance.now();
   const bytes = new Uint8Array(data ?? new ArrayBuffer(0));
   if (bytes.length === 0) {
@@ -257,7 +260,7 @@ async function vectorJob(job: Extract<FarWorkerRequest, { type: 'vector' }>): Pr
 
 /** The heights (m, at least 0: the sea is flat) of the terrarium tile, null where there is none. */
 async function loadDem(z: number, x: number, y: number): Promise<Float32Array | null> {
-  const data = await fetchCounted('globeElevation', terrariumUrl(z, x, y), [403, 404]);
+  const data = await fetchCounted('globeElevation', terrariumUrl(z, x, y), [403, 404], { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
   if (!data) return null;
   const png = await decodePngRgba8(data);
   if (png.width !== DEM_SIZE || png.height !== DEM_SIZE) throw new Error(`elevation tile ${z}/${x}/${y} is ${png.width} x ${png.height}`);

@@ -30,6 +30,8 @@ import {
 /** The quality the map starts with, see the quality param. */
 // the Random button: the least angle between the view direction and the direction to the sun, radians (60 degrees)
 const RANDOM_MIN_SUN_ANGLE = Math.PI / 3;
+// degrees of latitude the center of the map may differ from the one the sun was set for, and the sun stays (see resetView)
+const SUN_LATITUDE_KEEP = .05;
 
 function startQuality(): Quality {
   return isMobile() ? Quality.Medium : Quality.High;
@@ -84,6 +86,8 @@ export default class MapWorld {
   private drew3D: boolean = true;
   private quality!: ParamSelect;
   private timeOfDay!: ParamSelect;
+  // the latitude the sun angles were last worked out for (applySunAngles), see resetView
+  private sunLatitude = NaN;
   // Renders on every other vsync of a 120 Hz screen: an even 60 fps instead of an uneven 80 (1 and 2 vsyncs mixed).
   private cap60!: ParamBool;
   private logDrawInfo!: ParamBool;
@@ -280,8 +284,13 @@ export default class MapWorld {
     const settings = timeOfDaySettings[timeOfDay ?? this.timeOfDay.value as TimeOfDay];
     const { angleX, angleY } = timeOfDaySunAngles(settings, lat);
     const yaw = yawAwayFromSun(CAMERA_PITCH_START, this.camera.rotationController.eulerXY.y, angleX, angleY, RANDOM_MIN_SUN_ANGLE);
-    this.cameraRig.flyTo(lat, lng, { pitch: CAMERA_PITCH_START, yaw, distance: CAMERA_DISTANCE_START },
-      timeOfDay === undefined ? undefined : () => this.timeOfDay.setValue(timeOfDay),
+    // At the top: the time of day, and on the globe the sun of the place it goes to already (only the far map is drawn
+    // there). Its tiles are baked with that light, coming back the 3D map keeps it (see resetView): not baked again
+    const onTop = () => {
+      if (timeOfDay !== undefined) this.timeOfDay.setValue(timeOfDay);
+      if (this.cameraRig.band >= 1) this.applySunAngles(lat);
+    };
+    this.cameraRig.flyTo(lat, lng, { pitch: CAMERA_PITCH_START, yaw, distance: CAMERA_DISTANCE_START }, onTop,
       label ? () => this.ui.showLocationTitle(label.title, label.subtitle) : undefined);
   }
 
@@ -341,8 +350,11 @@ export default class MapWorld {
 
   /** After setPlace: the camera on the center of the new projection, all that was of the old one gone, the tiles streaming. */
   private resetView(): void {
-    // the sun stands elsewhere at another latitude (before init, applyTimeOfDay does it)
-    if (this.timeOfDay) this.applySunAngles();
+    // The sun stands elsewhere at another latitude (before init, applyTimeOfDay does it). Not where a flight set it for
+    // the place at its top already (the center of the map is a rounding or the way the camera came back off): the far
+    // map would bake all its tiles again, a part of a degree doesn't show
+    const latitude = this.mapManager.projection.latMid;
+    if (this.timeOfDay && !(Math.abs(latitude - this.sunLatitude) < SUN_LATITUDE_KEEP)) this.applySunAngles();
     // Another projection center: everything the lightmap and the histories hold is somewhere else now, all geometry
     // jumps, no history reprojects.
     this.mapRenderer.resetHistories();
@@ -408,16 +420,15 @@ export default class MapWorld {
     this.mapRenderer.setTimeOfDay(settings);
   }
 
-  /** The sun angles of the timeOfDay param at the latitude of the projection center, see timeOfDaySunAngles. */
-  private applySunAngles(): void {
-    const { angleX, angleY } = this.sunAngles();
-    this.mapRenderer.sun.setSunAngles(angleX, angleY);
-  }
-
-  /** The sun angles (elevation, heading) of the timeOfDay param at the latitude of the projection center. */
-  private sunAngles(): { angleX: number; angleY: number } {
+  /**
+   * The sun angles (elevation, heading) of the timeOfDay param at the latitude (degrees; the projection center's), see
+   * timeOfDaySunAngles.
+   */
+  private applySunAngles(latitude = this.mapManager.projection.latMid): void {
     const settings = timeOfDaySettings[this.timeOfDay.value as TimeOfDay];
-    return timeOfDaySunAngles(settings, this.mapManager.projection.latMid);
+    const { angleX, angleY } = timeOfDaySunAngles(settings, latitude);
+    this.sunLatitude = latitude;
+    this.mapRenderer.sun.setSunAngles(angleX, angleY);
   }
 
   /** The elevation param to the tiles (they load again) and the ground (meshes or the flat quad). */

@@ -65,7 +65,9 @@ export async function fetchCounted(source: NetSource, url: string, emptyStatuses
     c.ms += performance.now() - start;
     return data;
   } catch (err) {
-    if (init?.signal?.aborted) c.cancelled++;
+    // a timeout (AbortSignal.timeout) failed, an abort was cancelled
+    const signal = init?.signal;
+    if (signal?.aborted && (signal.reason as Error | undefined)?.name !== 'TimeoutError') c.cancelled++;
     else c.failed++;
     throw err;
   } finally {

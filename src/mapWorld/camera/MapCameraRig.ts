@@ -190,6 +190,11 @@ export default class MapCameraRig {
     return f && f.origin && f.t < f.top ? f.origin : null;
   }
 
+  /** Whether the flight under way has its top still to come (its onTop, which can change the light), see FarFlight.relightAtTop. */
+  public get relightPending(): boolean {
+    return this.flight?.onTop !== undefined;
+  }
+
   /**
    * Flies the camera to lat / lng, landing on the view (the pitch and the yaw of the 3D map there, the distance): up,
    * over the globe and down, the way flown while high, in log of the distance (flyTo of a slippy map). From the 3D map
