@@ -32,7 +32,7 @@ const GOLDEN = 0.6180339887498949;
  *
  * The last pass of the frame, after the 3D map and the far map over it. update decides before the frame is drawn
  * whether it is blurred: then the screen composite draws into target instead of onto the canvas, and draw blurs it onto
- * the canvas (no copy of the canvas). 16 samples per pixel, offset per pixel by blue noise.
+ * the canvas (no copy of the canvas). 12 samples per pixel (see SAMPLES in zoomBlur.wgsl), offset per pixel by blue noise.
  */
 export default class ZoomBlur {
   private material: VertexFragmentShader;

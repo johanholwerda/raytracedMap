@@ -2,7 +2,10 @@
 // the line from the zoom center through it, over the magnification of the shutter time.
 // Needs hash.wgsl.
 
-const SAMPLES : u32 = 16u;
+// Not more than 12: the loop is unrolled, and 16 reads came out as dark blue blocks in rows of the screen on Adreno
+// (Galaxy S23, Chrome). A loop bound from a uniform kept 16 clean, but a rolled loop costs ~50% more per read there
+// (S23, 720x1286: 16 rolled 0.72 ms, 12 unrolled 0.39 ms).
+const SAMPLES : u32 = 12u;
 
 struct Uniforms {
   // the uv the image grows from or shrinks to: the point the camera zooms toward
@@ -45,7 +48,7 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
 
   // A point at offset d from the center is at d * exp(scale * t) at time t of the shutter (the screen scales by
   // 1 / distance): the samples are spread evenly over t in [-.5, .5), all of them shifted by the noise of the pixel, which
-  // turns the steps of 16 samples into fine noise.
+  // turns the steps of the samples into fine noise.
   let d = input.uv - uniforms.center;
   var sum = vec3<f32>(0.0);
   for (var i = 0u; i < SAMPLES; i++) {
@@ -55,7 +58,7 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
   return vec4<f32>(dither(sum / f32(SAMPLES), coord), 1.0);
 }
 
-// The last pass onto the 8 bit canvas: the average of 16 reads of it has finer steps than 8 bits, which would band
+// The last pass onto the 8 bit canvas: the average of SAMPLES reads of it has finer steps than 8 bits, which would band
 // again. Triangle noise of 1 step of 255 each way, as the tilt-shift composite dithers.
 fn dither(c : vec3<f32>, coord : vec2<u32>) -> vec3<f32> {
   let r = hash22uf(coord);
