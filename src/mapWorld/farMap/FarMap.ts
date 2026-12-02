@@ -68,9 +68,8 @@ const VIEW_SLOTS = .6;
 // the entries a lookup tries at most. In the shaders too (FAR_CONSTANTS)
 const HASH_SIZE = 4096;
 const HASH_PROBES = 16;
-// the jobs of the workers under way at most, and the tiles baked per frame at most
+// the jobs of the workers under way at most
 const IN_FLIGHT_MAX = 16;
-const BAKES_PER_FRAME = 8;
 // The tiles of the view this many levels coarser (texels of 2^this pixels) during a flight, and while the far map is
 // held over the 3D map after one (see update). The level of a flight changes by 3 to 4 a second: the tiles of a level
 // were in view for a fraction of one, under the zoom blur, most came after it, and they were 2 thirds of the bytes of
@@ -80,9 +79,11 @@ const FLIGHT_VIEW_BIAS = 2;
 // A tile in view whose sources aren't loaded yet is baked from those of its nearest ancestors that are, the parts of
 // them it covers (a stand-in), and baked again when its own are there. Each level has its own look (the light and the
 // relief, see reliefScale): an ancestor shown in its place instead had the look of a level
-// coarser, the tiles still loading stood out from the others in another tint. These stand-ins per frame at most: 32
-// took 2 to 4.6 ms of the GPU (RTX 3080), for half a second after a jump
-const STAND_INS_PER_FRAME = isMobile() ? 8 : 32;
+// coarser, the tiles still loading stood out from the others in another tint.
+// The tiles baked per frame at most, from their own sources or as stand-ins, nearest first (see bakeWanted). 32
+// stand-ins took 2 to 4.6 ms of the GPU (RTX 3080), for half a second after a jump; with a cap of 8 for the bakes from
+// their own sources apart that was up to 40 a frame
+const BAKES_PER_FRAME = isMobile() ? 8 : 16;
 // the vector tiles (meshes) and elevation tiles (textures) kept at most
 const VECTOR_CACHE_MAX = 64;
 const DEM_CACHE_MAX = 48;
@@ -265,7 +266,7 @@ function hashTile(z: number, x: number, y: number): number {
  * toward the horizon coarse ones, far out a tile covers a continent. The composite finds them in a hash table (per
  * pixel the 2 levels around the size of the pixel, mixed as trilinear filtering mixes 2 mips); a tile that isn't baked
  * yet shows its nearest ancestor that is. A tile whose sources aren't loaded yet is baked from those of its ancestors
- * (a stand-in, see STAND_INS_PER_FRAME): with the look of its own level, so a new view starts blurry and sharpens. The
+ * (a stand-in, see BAKES_PER_FRAME): with the look of its own level, so a new view starts blurry and sharpens. The
  * 3 coarsest levels are always kept.
  *
  * A tile is baked from a vector tile of OpenFreeMap (up to z14, the finer levels bake a part of it) and an elevation tile
@@ -583,7 +584,7 @@ export default class FarMap {
       const n = 1 << z;
       for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) wanted.set(key(z, x, y), [z, x, y, 0]);
     }
-    // all the ancestors: a tile not loaded yet is baked from the nearest one's sources (see STAND_INS_PER_FRAME), and
+    // all the ancestors: a tile not loaded yet is baked from the nearest one's sources (see BAKES_PER_FRAME), and
     // they are few. Up to one wanted at a distance as near already: so are its ancestors
     for (const [z, x, y, d] of leaves) {
       for (let up = 0; z - up > BASE_LEVEL_MAX; up++) {
@@ -627,39 +628,35 @@ export default class FarMap {
   /**
    * Bakes what it can of the tiles wanted (lastWanted), and asks the workers for the sources they wait for. First the
    * tiles that have none or a stand-in, from their own sources, else a stand-in from those of ancestors (one from nearer
-   * ancestors than the one it has); then the ones baked with another shading. Settled when none of them was left to do.
+   * ancestors than the one it has); then the ones baked with another shading. BAKES_PER_FRAME of them in all. Settled
+   * when none of them was left to do.
    */
   private bakeWanted(): void {
     const order = this.lastWanted, keys = this.wantedKeys;
-    let standIns = 0, pending = 0;
+    let pending = 0;
     for (const pass of [0, 1]) {
       for (let i = 0; i < order.length; i++) {
         const [z, x, y] = order[i];
         const entry = this.entries.get(keys[i]);
         if (pass === 0 ? entry !== undefined && !entry.standIn : !entry || entry.version === this.bakeVersion) continue;
         pending++;
+        // (past the bakes of the frame too: the sources are asked for in this order)
         const ready = this.prepare(z, x, y);
         // its sources only (prepare keeps them), see FarFlight.relightAtTop
-        if (this.loadOnly.has(keys[i])) continue;
-        if (ready && this.baked < BAKES_PER_FRAME) {
+        if (this.loadOnly.has(keys[i]) || this.baked >= BAKES_PER_FRAME) continue;
+        if (ready) {
           if (this.bake(z, x, y, this.sources(z, x, y)!, false)) this.baked++;
           continue;
         }
-        if (pass === 1 || standIns >= STAND_INS_PER_FRAME) continue;
-        // out of bakes: one with its own sources, as a stand-in would be
-        if (ready) {
-          if (this.bake(z, x, y, this.sources(z, x, y)!, false)) standIns++;
-          continue;
-        }
+        if (pass === 1) continue;
         const sources = this.sources(z, x, y);
         if (!sources) continue;
         const was = entry?.standIn;
         const dem = sources.dem ? sources.dem[0] : -1;
         if (was && entry.version === this.bakeVersion && sources.vector[0] <= was.vector && dem <= was.dem) continue;
-        if (this.bake(z, x, y, sources, true)) standIns++;
+        if (this.bake(z, x, y, sources, true)) this.baked++;
       }
     }
-    this.baked += standIns;
     this.settled = pending === 0;
   }
 
@@ -1130,7 +1127,7 @@ export default class FarMap {
   private evictSources(): void {
     const evict = <T extends { state: string; used: number }>(map: Map<number, T>, max: number, destroy: (source: T) => void) => {
       if (map.size <= max) return;
-      // not those of the base levels: the stand-ins of last resort (see STAND_INS_PER_FRAME)
+      // not those of the base levels: the stand-ins of last resort (see BAKES_PER_FRAME)
       const done = [...map.entries()].filter(([k, s]) => s.state !== 'loading' && s.used < this.frame &&
         unkey(k)[0] > BASE_LEVEL_MAX).sort((a, b) => a[1].used - b[1].used);
       for (let i = 0; i < done.length && map.size > max; i++) {

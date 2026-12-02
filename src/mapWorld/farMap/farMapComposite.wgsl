@@ -101,6 +101,11 @@ const PI = 3.14159265;
 // the air: its color, and the height (in radii) the glow around the globe fades over
 const AIR_COLOR = vec3<f32>(.42, .64, 1.);
 const AIR_HEIGHT = .03;
+// The part of the step from a level to the next at either end where only one of them is drawn (as the "brilinear"
+// filtering of GPU drivers): the coarser one while its texels are up to 2^.2 = 1.15 pixels, the finer one once its
+// texels are 2^-.2 = .87 pixels and more (in between they go from 1.15 to 2 and from .5 to .87). Then 40% of the pixels
+// look up and sample one level, not 2
+const LEVEL_BLEND_EDGE = .2;
 
 @vertex
 fn vs_main(input : VertexInput) -> VertexOutput {
@@ -223,12 +228,18 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
     let texelMeters = t * uniforms.pixelAngle * uniforms.metersPerUnit * exp2(uniforms.lodBias);
     let level = clamp(log2(EARTH_CIRCUMFERENCE_M * cos(lat) / (TILE_TEXELS * texelMeters)), 0., f32(LEVEL_MAX));
     let l0 = min(i32(floor(level)), LEVEL_MAX - 1);
-    let blend = level - f32(l0);
-    let c0 = sampleLevel(l0, 0, a, f);
+    // the 2 levels mixed only in the middle of the step between them (LEVEL_BLEND_EDGE): near either end one is looked
+    // up and sampled, not both
+    let blend = clamp((level - f32(l0) - LEVEL_BLEND_EDGE) / (1. - 2. * LEVEL_BLEND_EDGE), 0., 1.);
     // the finer level only from its own tile: the nearest ancestor it would fall back to is the one of c0
     var c1 = vec4<f32>(0.);
-    if (blend > 0. || c0.a == 0.) {
+    if (blend > 0.) {
       c1 = sampleLevel(l0 + 1, l0 + 1, a, f);
+    }
+    // the coarser one also where the finer isn't baked
+    var c0 = vec4<f32>(0.);
+    if (blend < 1. || c1.a == 0.) {
+      c0 = sampleLevel(l0, 0, a, f);
     }
     if (c1.a == 0.) {
       color = select(uniforms.spaceColor, c0.rgb, c0.a > 0.);

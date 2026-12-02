@@ -691,7 +691,7 @@ const WORLD_CITY_ROWS: CityRow[] = [
   ["Santiago de Cuba","Moncada Barracks",20.02639,-75.81917,555865],
   ["Benguela","Our Lady of Fatima Cathedral, Benguela",-12.58576,13.40253,555124],
   ["Balbala","",11.56194,43.10666,554350],
-  ["Muntinlupa","",14.39028,121.0475,552225],
+  ["Muntinlupa","",14.417366,121.042806,552225],
   ["Zahedan","Jameh Mosque of Makki",29.48883,60.854,551980],
   ["Banqiao","Far Eastern Mega Tower",25.0132,121.467,551221],
   ["Kozhikode","Kozhikode Railway Station",11.24623,75.78041,550440],
