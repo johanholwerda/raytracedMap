@@ -118,6 +118,10 @@ export default class Renderer {
   public clearColor: Color = new Color(0, 0, 0, 1);
   // public limits!: GPUSupportedLimits;
   public device!: GPUDevice;
+  //the render pipelines being made by createRenderPipelineAsync (VertexFragmentShader.asyncPipeline): their materials
+  //draw with the pipeline before until they are there, so a host that only draws when something changed draws again
+  //once this is back at 0
+  public pendingRenderPipelines = 0;
   public context!: GPUCanvasContext;
   private _commandEncoder: GPUCommandEncoder | null = null;
   private _renderPassEncoder: GPURenderPassEncoder | null = null;
