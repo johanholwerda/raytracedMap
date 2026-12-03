@@ -388,7 +388,8 @@ export default class VertexFragmentShader extends ShaderBase {
     const descriptor = this.createPipelineDescriptor(renderTarget, mipLevel);
     this.pendingPipelines.add(id);
     const pending = this.pendingPipelines;
-    this.renderer.device.createRenderPipelineAsync(descriptor).then(
+    this.renderer.pendingRenderPipelines++;
+    this.renderer.device.createRenderPipelineAsync(descriptor).finally(() => this.renderer.pendingRenderPipelines--).then(
       (pipeline) => {
         //destructed in the meantime
         if (pending !== this.pendingPipelines || !pending.delete(id)) return;

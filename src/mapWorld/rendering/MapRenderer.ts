@@ -133,6 +133,8 @@ export default class MapRenderer {
 
   // the map draws again: a param or what is drawn changed
   private dirty: boolean = true;
+  // a render pipeline was being made async in the last frame, see render
+  private pipelinesWerePending = false;
   // ReprojectedSSAO.restartVersion the shading (its TAA history) holds, -1 without the AO in the shading (skyOnly).
   private shadedSSAORestart: number = -1;
   // The shadow map was not updated in a frame (ray traced shadows, overdraw): it may miss casters that came or went.
@@ -449,6 +451,12 @@ export default class MapRenderer {
     // the sky follows the sun (the time of day, the latitude, the sun params)
     const display = { exposure: this.exposure.value, contrast: this.contrast.value, toneMap: this.toneMap.value };
     if (this.sky.update(this.sun.lightDir, display)) this.dirty = true;
+    // A material whose pipeline is being made async (a draw mode or lightmap view: other overrides of the deferred
+    // shading) draws with the one before until it is there. Drawn while any is made and once after: else a still view
+    // converged on the old pipeline and kept its image
+    const pipelinesPending = this.renderer.pendingRenderPipelines > 0;
+    if (pipelinesPending || this.pipelinesWerePending) this.dirty = true;
+    this.pipelinesWerePending = pipelinesPending;
     const dirty = this.dirty;
     const shadowsSettled = this.updateShadows(frame);
     const mode = this.drawMode.value as DrawMode;
