@@ -11,7 +11,7 @@ export const video = {
   // of the joined video (x264): lower is better and larger, 16 is close to lossless to the eye. X encodes it again
   crf: 16,
   // The params of the GUI by their path (see MapWorld.findParam), in this order: the quality sets
-  // most of the others. A select takes the index of its option: quality 0 is very high, 1 high, 2 medium.
+  // most of the others. Quality takes its value (Quality of MapWorldSettings): 0 is max, 1 high, 2 medium.
   params: {
     quality: 0,
     // the qualities turn it off (a still view then stops being drawn), in a flight it costs nothing extra

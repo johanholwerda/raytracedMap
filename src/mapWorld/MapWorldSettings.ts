@@ -2,17 +2,35 @@ import { LightmapResolution, LightmapView } from './rendering/virtualLightmap/Vi
 
 // The quality param: the renderer (forward or deferred) and the settings of the virtual lightmap, the TAA and
 // the tilt-shift it sets.
+// The ones with ShadowDetail: the sky texels of the lightmap coarser than the quality without, the sun shadows from the
+// sun detail of the lightmap (SunDetail) along their edges. After the others, so the values of those stay what they were
 export enum Quality {
-  VeryHigh,
+  Max,
   High,
   Medium,
   Low,
   VeryLow,
   // forward shaded instead of deferred: the sun with its shadows and the sky term only
   Forward,
+  MaxShadowDetail,
+  HighShadowDetail,
+  MediumShadowDetail,
+  LowShadowDetail,
 }
 
-export const QUALITIES = ['very high', 'high', 'medium', 'low', 'very low', 'forward'];
+// The options of the quality param, label to Quality, in the order of the dropdown
+export const QUALITIES: Record<string, Quality> = {
+  'max': Quality.Max,
+  'max shadow-detail': Quality.MaxShadowDetail,
+  'high': Quality.High,
+  'high shadow-detail': Quality.HighShadowDetail,
+  'medium': Quality.Medium,
+  'medium shadow-detail': Quality.MediumShadowDetail,
+  'low': Quality.Low,
+  'low shadow-detail': Quality.LowShadowDetail,
+  'very low': Quality.VeryLow,
+  'forward': Quality.Forward,
+};
 
 // The shadowMode param: where the sun shadows come from. The values are the SUN_SHADOWS override of deferredShading.wgsl.
 export enum ShadowMode {
@@ -124,10 +142,29 @@ export type QualitySettings = {
   carsPerPixelLighting: boolean;
   // where the sun shadows come from, see ShadowMode. The forward shading only has the shadow map
   shadowMode: ShadowMode;
+  // the sun detail of the lightmap (with shadowMode LightmapRaytrace), see SunDetailSettings
+  sunDetail: SunDetailSettings;
 };
 
-export const qualitySettings: Record<Quality, QualitySettings> = {
-  [Quality.VeryHigh]: {
+// The sun detail of the lightmap, see SunDetail: the shadowDetail param of SunShadows (levels) and its params
+export type SunDetailSettings = {
+  // the levels the sun texels are finer than the sky's (0 off, 1 2x, 2 4x, 3 8x along a side), at most texelsPerPixelMax
+  levels: number;
+  // the detail texels per reference pixel at most
+  texelsPerPixelMax: number;
+  // the cells that look for the penumbras, in reference pixels: their claim pass runs for each every frame the lightmap
+  // updates, and a texel is sampled in about 1 / cellSize^2 of those
+  cellSize: number;
+  // the sun rays of a cell per frame
+  sampleCount: number;
+  // the rays a detail texel takes
+  raysMax: number;
+};
+
+const NO_SUN_DETAIL: SunDetailSettings = { levels: 0, texelsPerPixelMax: 1, cellSize: 2, sampleCount: 8, raysMax: 128 };
+
+const baseQualitySettings = {
+  [Quality.Max]: {
     viewDistanceMax: 8,
     forward: false,
     skyVisibility: true,
@@ -151,6 +188,7 @@ export const qualitySettings: Record<Quality, QualitySettings> = {
     carsMSAA: true,
     carsPerPixelLighting: true,
     shadowMode: ShadowMode.LightmapRaytrace,
+    sunDetail: NO_SUN_DETAIL,
   },
   [Quality.High]: {
     viewDistanceMax: 8,
@@ -176,6 +214,7 @@ export const qualitySettings: Record<Quality, QualitySettings> = {
     carsMSAA: true,
     carsPerPixelLighting: true,
     shadowMode: ShadowMode.LightmapRaytrace,
+    sunDetail: NO_SUN_DETAIL,
   },
   [Quality.Medium]: {
     viewDistanceMax: 6,
@@ -201,6 +240,7 @@ export const qualitySettings: Record<Quality, QualitySettings> = {
     carsMSAA: false,
     carsPerPixelLighting: false,
     shadowMode: ShadowMode.LightmapRaytrace,
+    sunDetail: NO_SUN_DETAIL,
   },
   [Quality.Low]: {
     viewDistanceMax: 4,
@@ -226,6 +266,7 @@ export const qualitySettings: Record<Quality, QualitySettings> = {
     carsMSAA: false,
     carsPerPixelLighting: false,
     shadowMode: ShadowMode.ShadowMap,
+    sunDetail: NO_SUN_DETAIL,
   },
   // the lightmap settings only count when skyVisibility is turned on by hand
   [Quality.VeryLow]: {
@@ -252,6 +293,7 @@ export const qualitySettings: Record<Quality, QualitySettings> = {
     carsMSAA: false,
     carsPerPixelLighting: false,
     shadowMode: ShadowMode.ShadowMap,
+    sunDetail: NO_SUN_DETAIL,
   },
   // no SSAO, sky visibility, AA or tilt-shift: they need the gBuffer. The lightmap settings are those of very low
   // no cars either: they're drawn over the deferred image
@@ -279,6 +321,36 @@ export const qualitySettings: Record<Quality, QualitySettings> = {
     carsMSAA: false,
     carsPerPixelLighting: false,
     shadowMode: ShadowMode.ShadowMap,
+    sunDetail: NO_SUN_DETAIL,
+  },
+} satisfies Record<Quality.Max | Quality.High | Quality.Medium | Quality.Low | Quality.VeryLow | Quality.Forward, QualitySettings>;
+
+export const qualitySettings: Record<Quality, QualitySettings> = {
+  ...baseQualitySettings,
+  // 3/4 of the sky texels of max, the sun at 1.5 texels per pixel (2x the sky)
+  [Quality.MaxShadowDetail]: {
+    ...baseQualitySettings[Quality.Max],
+    texelsPerPixel: .75,
+    sunDetail: { levels: 1, texelsPerPixelMax: 1.5, cellSize: 2, sampleCount: 8, raysMax: 128 },
+  },
+  // 3/4 of the sky texels of high, the sun at a texel per pixel (2.2x the sky)
+  [Quality.HighShadowDetail]: {
+    ...baseQualitySettings[Quality.High],
+    texelsPerPixel: .45,
+    sunDetail: { levels: 2, texelsPerPixelMax: 1, cellSize: 2, sampleCount: 8, raysMax: 128 },
+  },
+  // 3/4 of the sky texels of medium, the sun at a texel per pixel (4.4x the sky)
+  [Quality.MediumShadowDetail]: {
+    ...baseQualitySettings[Quality.Medium],
+    texelsPerPixel: .225,
+    sunDetail: { levels: 3, texelsPerPixelMax: 1, cellSize: 3, sampleCount: 8, raysMax: 96 },
+  },
+  // the lightmap's sun instead of the shadow map of low, 3/4 of its sky texels, the sun at .9 texels per pixel (8x the sky)
+  [Quality.LowShadowDetail]: {
+    ...baseQualitySettings[Quality.Low],
+    texelsPerPixel: .1125,
+    shadowMode: ShadowMode.LightmapRaytrace,
+    sunDetail: { levels: 3, texelsPerPixelMax: 1, cellSize: 4, sampleCount: 8, raysMax: 64 },
   },
 };
 

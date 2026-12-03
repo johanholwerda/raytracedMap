@@ -9,7 +9,7 @@
 //
 // --root: the source tree to serve (default this repo), for a baseline in a git worktree: put it in a folder of the repo
 //   (video/out/...), the imports resolve upwards to its node_modules
-// --qualities: the indices of the quality param, 0 very high, 1 high, 2 medium
+// --qualities: the indices of the quality param, the Quality values: 0 max, 1 high, 2 medium, 6 to 9 their shadow-detail ones (see QUALITIES)
 // --set: params by their path from MapWorld, after the quality (which sets most of the others)
 // --rounds: the qualities this many times over, in turns; the median is over all of their frames
 // The screenshots of the converged view go to video/out/gpuProfile-<label>-q<quality>.png

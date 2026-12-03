@@ -362,6 +362,8 @@ export default class MapRenderer {
     this.traffic.msaa.setValue(settings.carsMSAA);
     this.traffic.perPixelLighting.setValue(settings.carsPerPixelLighting);
     this.sun.mode.setValue(settings.shadowMode);
+    this.sun.detail.setValue(settings.sunDetail.levels);
+    this.skyLightmap.sunDetail.setQuality(settings.sunDetail);
     this.water.applyQuality(settings);
     this.forward = settings.forward;
     this.viewDistanceMax.setValue(settings.viewDistanceMax);

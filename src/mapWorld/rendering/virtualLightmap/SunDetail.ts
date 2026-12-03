@@ -21,6 +21,7 @@ import skyVisibilityTrace from './skyVisibilityTrace.wgsl?raw';
 import sunDetail from './sunDetail.wgsl?raw';
 import sunDetailResolve from './sunDetailResolve.wgsl?raw';
 import updateSunDetail from './updateSunDetail.wgsl?raw';
+import type { SunDetailSettings } from '../../MapWorldSettings';
 
 //the tile slots of the hash table: 4 x 4 texels each, 18 words with its key and time (18.9 MB). 8x the sky at half
 //the texels of medium (Paris, 1080p) used 104k
@@ -118,6 +119,14 @@ export default class SunDetail {
     //pixels adds nothing
     this.texelsPerPixelMax = group.addParamFloat('texelsPerPixelMax', 1, .25, 4, { callback: changed });
     group.collapsed = true;
+  }
+
+  /** The params of a quality (the GUI follows); its levels go to the shadowDetail param of SunShadows. */
+  public setQuality(settings: SunDetailSettings): void {
+    this.texelsPerPixelMax.setValue(settings.texelsPerPixelMax);
+    this.cellSize.setValue(settings.cellSize);
+    this.sampleCount.setValue(settings.sampleCount);
+    this.raysMax.setValue(settings.raysMax);
   }
 
   /** The levels the detail texels are finer than the sky's (a fraction where texelsPerPixelMax limits them). */
