@@ -1,4 +1,4 @@
-import { hypot2 } from 'webGPU-framework/renderer/utils/MathUtils';
+﻿import { hypot2 } from 'webGPU-framework/renderer/utils/MathUtils';
 import ModelBVH from './ModelBVH';
 
 /*
@@ -11,8 +11,12 @@ Charts (the surfaces of cityLightmapSurface.wgsl):
  texels, roofs of another height and the ground don't. Every xz point has only 1 surface that faces up and can be seen,
  but a texel on the outline of a roof has 2: with 1 chart for both it averaged the open roof and the shaded ground at
  the foot of its walls (or a lower roof), and the coarser levels mixed them over a wider band still
--the walls of a tile are unrolled into strips, one per ring, cut into chunks at a corner when they get longer than
- CHUNK_LENGTH, and packed in rows in the wall atlas of the tile: u is along the ring, v is the height above the base.
+-the walls of a tile are unrolled into strips, one per ring, cut into chunks at every corner sharper than
+ WALL_SPLIT_ANGLE and where they get longer than CHUNK_LENGTH, and packed in rows in the wall atlas of the tile: u is
+ along the ring, v is the height above the base. The chunks of the buildings are islands in u (see WALL_ISLAND_M): the
+ 2 faces of a corner share no texel up to that size, so the lit face doesn't light the shaded one around the corner (a
+ texel takes the rays of the pixels of both faces in it, and the gather reads the texels around a point). Tree boxes
+ stay 1 strip (see buildTraceBlock), with the plain gutter between them.
  The chunks are packed in the order of their building on a Morton curve, so walls that are neighbours in the atlas are
  mostly neighbours in the map too: a coarse texel that covers more than 1 chunk mixes walls that get similar light.
  The empty parts of the atlas take no room in the lightmap, only the pages that pixels use get a place
@@ -26,6 +30,18 @@ const CHUNK_LENGTH_M = 64;
 const ROW_HEIGHT_RATIO = 1.25;
 //the most widths layoutWalls tries to get the atlas square
 const PACK_TRIES = 4;
+//a ring is cut into chunks at a corner whose walls turn more than this, in degrees: the faces of a box, but not the
+//facets of a round tower, whose light goes over smoothly (and every chunk costs an island gap)
+const WALL_SPLIT_ANGLE = 30;
+//the texels up to which the chunks of the buildings share none, in m: a chunk starts on the texel grid of this size
+//and has an empty texel of it before the next one. The gather (skyVisibilityResolve.wgsl) weighs a texel by its
+//paths, so the empty one adds nothing: a point near the end of a chunk reads its own chunk only. 0.1 m (the default
+//texelSizeMin of VirtualLightmap) times 2^5: level 5. Coarser levels still mix the faces, but their texels are small
+//on the screen (texelsPerPixel), only the blend of 2 levels and the prior of the coarser ones read 1 or 2 levels up
+const WALL_ISLAND_M = 3.2;
+//how far past the end of a chunk its samples can land (the rounding of the gBuffer, GBUFFER_ATLAS_STEP_M), in m: its
+//empty texel starts after this
+const WALL_ISLAND_SLACK_M = .05;
 
 //the step of a wall atlas position in the gBuffer of MapWorld, in m, and the most steps it holds (19 bits), see
 //mapGBufferPacking.wgsl: 5.24 km. The walls of a map tile of Midtown Manhattan (14/4825/6157, one of the densest
@@ -260,6 +276,8 @@ class ChunkColumns {
   public first = new Int32Array(0);
   public count = new Int32Array(0);
   public heightClass = new Int32Array(0);
+  // 1: a chunk of a building, aligned with an empty texel around it (WALL_ISLAND_M); 0: a tree box, with the gutter
+  public island = new Uint8Array(0);
   // in the row of its height class while the packing makes it, see pack: the next chunk of the row, -1 for none
   public next = new Int32Array(0);
   public length = new Float64Array(0);
@@ -276,7 +294,7 @@ class ChunkColumns {
     if (count <= this.capacity) return;
     const n = this.capacity = Math.max(count, this.capacity * 2, 1024);
     this.polygon = new Int32Array(n); this.first = new Int32Array(n); this.count = new Int32Array(n);
-    this.heightClass = new Int32Array(n); this.next = new Int32Array(n);
+    this.heightClass = new Int32Array(n); this.island = new Uint8Array(n); this.next = new Int32Array(n);
     this.length = new Float64Array(n); this.height = new Float64Array(n); this.bottom = new Float64Array(n);
     this.order = new Float64Array(n); this.x = new Float64Array(n); this.y = new Float64Array(n); this.keys = new Float64Array(n);
   }
@@ -292,12 +310,15 @@ const CHUNKS_MAX = 2097152;
  * arrays per point are 1 for all polygons). edgeBottoms: per point (the edge from that ring vertex on) the lowest height
  * of its wall that is drawn, or NaN when the wall is not drawn (see findWallBottoms): a chunk is only as high as from its
  * lowest drawn bottom to the top, a wall that isn't drawn has no place in the atlas and the chunk ends there. The v of an
- * edge is still the one at the base of its polygon (below the chunk when the wall is cut off at the bottom)
+ * edge is still the one at the base of its polygon (below the chunk when the wall is cut off at the bottom).
+ * stripStart: the polygons from this one on (the tree boxes) are not cut at their corners and not islands
  */
 export function layoutWalls(polygons: BuildingPolygon[], tileX: number, tileY: number, metersToNorm: number,
-  pointStarts: Int32Array, edgeBottoms?: Float32Array): CityLayout {
+  pointStarts: Int32Array, edgeBottoms?: Float32Array, stripStart: number = polygons.length): CityLayout {
   const gutter = GUTTER_M * metersToNorm;
   const chunkLength = CHUNK_LENGTH_M * metersToNorm;
+  const islandSize = WALL_ISLAND_M * metersToNorm, islandSlack = WALL_ISLAND_SLACK_M * metersToNorm;
+  const splitCos = Math.cos(WALL_SPLIT_ANGLE * Math.PI / 180);
   const pointCount = pointStarts[polygons.length];
   const edgeAtlas = new Float32Array(pointCount * 2);
 
@@ -324,25 +345,35 @@ export function layoutWalls(polygons: BuildingPolygon[], tileX: number, tileY: n
   for (let pi = 0; pi < polygons.length; pi++) {
     const p = polygons[pi], c = p.coords, ps = pointStarts[pi];
     const order = morton(Math.floor((centers[pi * 2] - minX) / spanX * 65535), Math.floor((centers[pi * 2 + 1] - minY) / spanY * 65535));
+    const island = pi < stripStart;
     for (let r = 0; r < p.ringStarts.length; r++) {
       const s = p.ringStarts[r], e = p.ringEnds[r];
       const n = e - s;
       // the chunk being made, -1: none
       let chunk = -1;
+      // the direction of the last wall of the chunk (not one of 0 length), for the corner to the next
+      let dirX = 0, dirY = 0;
       for (let j = 0; j < n; j++) {
         const ia = s + j, ib = s + ((j + 1) % n);
-        const len = hypot2(c[ib * 2] - c[ia * 2], c[ib * 2 + 1] - c[ia * 2 + 1]);
+        const dx = c[ib * 2] - c[ia * 2], dy = c[ib * 2 + 1] - c[ia * 2 + 1];
+        const len = hypot2(dx, dy);
         const bottom = edgeBottoms ? edgeBottoms[ps + ia] : p.base;
         //a wall that isn't drawn: the next one starts a chunk of its own, it isn't next to the one before it
         if (len > 0 && Number.isNaN(bottom)) {
           chunk = -1;
           continue;
         }
-        if (chunk < 0 || (ch.length[chunk] > 0 && ch.length[chunk] + len > chunkLength)) {
+        //a corner sharper than WALL_SPLIT_ANGLE between the last wall of the chunk and this one
+        const corner = island && chunk >= 0 && len > 0 && ch.length[chunk] > 0 && (dirX * dx + dirY * dy) / len < splitCos;
+        if (chunk < 0 || (ch.length[chunk] > 0 && ch.length[chunk] + len > chunkLength) || corner) {
           chunk = chunkCount++;
           ch.polygon[chunk] = pi; ch.first[chunk] = ps + ia; ch.count[chunk] = 0;
           ch.length[chunk] = 0; ch.height[chunk] = 0; ch.bottom[chunk] = p.top; ch.order[chunk] = order;
-          ch.heightClass[chunk] = 0; ch.x[chunk] = 0; ch.y[chunk] = 0;
+          ch.heightClass[chunk] = 0; ch.island[chunk] = island ? 1 : 0; ch.x[chunk] = 0; ch.y[chunk] = 0;
+        }
+        if (len > 0) {
+          dirX = dx / len;
+          dirY = dy / len;
         }
         ch.count[chunk]++;
         //an edge of 0 length still gets an atlas position, it has no wall
@@ -354,7 +385,15 @@ export function layoutWalls(polygons: BuildingPolygon[], tileX: number, tileY: n
   }
   let area = 0;
   for (let i = 0; i < chunkCount; i++) ch.height[i] = Math.max(polygons[ch.polygon[i]].top - ch.bottom[i], 0);
-  for (let i = 0; i < chunkCount; i++) area += (ch.length[i] + gutter) * (ch.height[i] + gutter);
+  //an island takes 1.5 islandSize more on average: its start rounded up to the grid, and the empty texel
+  for (let i = 0; i < chunkCount; i++) area += (ch.length[i] + (ch.island[i] ? 1.5 * islandSize : gutter)) * (ch.height[i] + gutter);
+  //the x of chunk i in a row after a chunk that ends at end (an island or not): on the grid of WALL_ISLAND_M with an
+  //empty texel before it when either is an island, else after the gutter. The first chunk of a row (end < 0) at 0 or
+  //the gutter
+  const startAfter = (end: number, endIsland: number, i: number): number => {
+    if (end < 0) return ch.island[i] ? 0 : gutter;
+    return endIsland || ch.island[i] ? (Math.ceil((end + islandSlack) / islandSize) + 1) * islandSize : end + gutter;
+  };
 
   //rows (shelves) of chunks in Morton order (stable, so the chunks of a ring stay in their order), 1 open row per
   //height class: a row is as high as its highest chunk, so with 1 row for all a single tower among the trees and low
@@ -376,10 +415,11 @@ export function layoutWalls(polygons: BuildingPolygon[], tileX: number, tileY: n
     maxClass = Math.max(maxClass, heightClass);
   }
   const widthMin = maxLength + 2 * gutter;
-  // the open row of each height class: whether there is one, its x and height, its first and last chunk (see next)
+  // the open row of each height class: whether there is one, the end of its last chunk and its height, its first and
+  // last chunk (see next)
   const classes = maxClass + 1;
   const rowOpen = new Uint8Array(classes), rowHead = new Int32Array(classes), rowTail = new Int32Array(classes);
-  const rowX = new Float64Array(classes), rowHeight = new Float64Array(classes);
+  const rowEnd = new Float64Array(classes), rowHeight = new Float64Array(classes);
   //sets the x, y of the chunks for an atlas of this width, returns its height
   const pack = (width: number): number => {
     let y = gutter;
@@ -391,45 +431,45 @@ export function layoutWalls(polygons: BuildingPolygon[], tileX: number, tileY: n
     };
     for (let k = 0; k < chunkCount; k++) {
       const i = sorted[k], c = ch.heightClass[i];
-      if (rowOpen[c] && rowX[c] + ch.length[i] + gutter > width && rowX[c] > gutter) {
+      if (rowOpen[c] && startAfter(rowEnd[c], ch.island[rowTail[c]], i) + ch.length[i] + gutter > width) {
         closeRow(rowHead[c], rowHeight[c]);
         rowOpen[c] = 0;
       }
       if (!rowOpen[c]) {
         rowOpen[c] = 1;
-        rowX[c] = gutter;
+        rowEnd[c] = -1;
         rowHeight[c] = 0;
         rowHead[c] = i;
       } else ch.next[rowTail[c]] = i;
+      ch.x[i] = startAfter(rowEnd[c], ch.island[rowTail[c]], i);
       rowTail[c] = i;
       ch.next[i] = -1;
-      ch.x[i] = rowX[c];
-      rowX[c] += ch.length[i] + gutter;
+      rowEnd[c] = ch.x[i] + ch.length[i];
       rowHeight[c] = Math.max(rowHeight[c], ch.height[i]);
     }
     //the rows that are still open, 1 per height class and mostly empty: a tile of towers has some 30 classes, as rows
     //of their own they were a third of its atlas. Their chunks from high to low share rows, so the chunks of a row are
     //still about as high
-    let lastOpen = false, lastHead = -1, lastTail = -1, lastX = 0, lastHeight = 0;
+    let lastOpen = false, lastHead = -1, lastTail = -1, lastEnd = -1, lastHeight = 0;
     for (let c = maxClass; c >= 0; c--) {
       if (!rowOpen[c]) continue;
       for (let i = rowHead[c]; i >= 0;) {
         // before it is linked into the row it goes to
         const following = ch.next[i];
-        if (lastOpen && lastX + ch.length[i] + gutter > width) {
+        if (lastOpen && startAfter(lastEnd, ch.island[lastTail], i) + ch.length[i] + gutter > width) {
           closeRow(lastHead, lastHeight);
           lastOpen = false;
         }
         if (!lastOpen) {
           lastOpen = true;
-          lastX = gutter;
+          lastEnd = -1;
           lastHeight = 0;
           lastHead = i;
         } else ch.next[lastTail] = i;
+        ch.x[i] = startAfter(lastEnd, ch.island[lastTail], i);
         lastTail = i;
         ch.next[i] = -1;
-        ch.x[i] = lastX;
-        lastX += ch.length[i] + gutter;
+        lastEnd = ch.x[i] + ch.length[i];
         lastHeight = Math.max(lastHeight, ch.height[i]);
         i = following;
       }

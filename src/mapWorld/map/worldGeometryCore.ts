@@ -1017,7 +1017,8 @@ export function buildBuildings(
       }
     }
   }
-  const layout = layoutWalls(footprints, tile.x, tile.y, metersToNorm, pointStarts, edgeBottoms);
+  // the tree boxes stay 1 strip each, see CityTraceBlock
+  const layout = layoutWalls(footprints, tile.x, tile.y, metersToNorm, pointStarts, edgeBottoms, treeStart);
   // Indexed: the vertex shader of the gBuffer, the shadow maps and the picking runs once per vertex instead of once
   // per corner of every triangle. The normals come from the derivatives of the position.
   // 2 vertices per corner of a footprint, which the walls and the roof share: the bottom one has the lightmap attribute of
