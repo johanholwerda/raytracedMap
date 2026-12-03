@@ -64,8 +64,11 @@ export default class SunDetail {
   private readonly claimShader: ComputeShader;
   private readonly traceShader: ComputeShader;
   private readonly shaders: ComputeShader[];
-  //the tiles: keys, times and texels, see sunDetail.wgsl
-  public readonly buffer: GPUBuffer;
+  //the tiles: keys, times and texels, see sunDetail.wgsl. Made by the first update (19 MB), so the qualities without
+  //the detail don't have it
+  private buffer: GPUBuffer | null = null;
+  //bound to the shading in its place until then (SUN_DETAIL is off)
+  private readonly emptyBuffer: GPUBuffer;
   private cellsBuffer: GPUBuffer | null = null;
   //the dispatch of the trace and the counts, see sunDetailArgs of updateSunDetail.wgsl
   public readonly argsBuffer: GPUBuffer;
@@ -91,7 +94,7 @@ export default class SunDetail {
     this.claimShader = new ComputeShader(renderer, 'claimSunDetail', updateSunDetail, { ...options, kernel: 'claim_main' });
     this.traceShader = new ComputeShader(renderer, 'traceSunDetail', updateSunDetail, { ...options, kernel: 'trace_main' });
     this.shaders = [this.claimShader, this.traceShader];
-    this.buffer = renderer.createBuffer(TILE_COUNT * (2 + TILE_SIZE * TILE_SIZE) * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+    this.emptyBuffer = renderer.createBuffer(16, GPUBufferUsage.STORAGE);
     this.argsBuffer = renderer.createBuffer(32, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC);
     this.indirectBuffer = renderer.createBuffer(16, GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST);
     for (const s of this.shaders) {
@@ -101,7 +104,6 @@ export default class SunDetail {
       s.setConstant('SUN_DETAIL_CELL_SIZE', 2);
       // level + 2 only where level + 1 has no paths, as the half resolution lookup
       s.setConstant('LEVEL2_PRIOR', false);
-      s.setBuffer('sunDetailBuffer', this.buffer);
       s.setBuffer('sunDetailArgs', this.argsBuffer);
       s.setTexture('blueNoiseTexture', blueNoise);
       cityScene.bind(s);
@@ -160,6 +162,11 @@ export default class SunDetail {
    * false while the shaders compile (nothing was done).
    */
   public update(f: SunDetailFrame, texelsPerPixel: number): boolean {
+    if (!this.buffer) {
+      //zeroed: no tiles
+      this.buffer = this.renderer.createBuffer(TILE_COUNT * (2 + TILE_SIZE * TILE_SIZE) * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+      for (const s of this.shaders) s.setBuffer('sunDetailBuffer', this.buffer);
+    }
     const target = f.gBuffer.target;
     const cellSize = Math.max(1, Math.round(this.cellSize.value * (f.uniforms.pixelScale ?? 1)));
     for (const s of this.shaders) {
@@ -214,11 +221,14 @@ export default class SunDetail {
     return true;
   }
 
-  /** The detail on a material of the shading (with resolveIncludes): its buffer and uniforms, on: the override SUN_DETAIL. */
+  /**
+   * The detail on a material of the shading (with resolveIncludes): its buffer and uniforms, on: the override SUN_DETAIL,
+   * off until the first update made the buffer.
+   */
   public bindShading(material: ShaderBase, on: boolean, texelsPerPixel: number): void {
-    material.setConstant('SUN_DETAIL', on);
+    material.setConstant('SUN_DETAIL', on && this.buffer != null);
     material.setConstant('SUN_DETAIL_TILE_COUNT', TILE_COUNT);
-    material.setBuffer('sunDetailBuffer', this.buffer);
+    material.setBuffer('sunDetailBuffer', this.buffer ?? this.emptyBuffer);
     material.setFloat('sunDetailShift', this.getShift(texelsPerPixel));
     material.setFloat('sunDetailRaysMax', this.raysMax.value);
   }
@@ -230,7 +240,8 @@ export default class SunDetail {
   }
 
   public destruct(): void {
-    this.buffer.destroy();
+    this.buffer?.destroy();
+    this.emptyBuffer.destroy();
     this.cellsBuffer?.destroy();
     this.argsBuffer.destroy();
     this.indirectBuffer.destroy();
