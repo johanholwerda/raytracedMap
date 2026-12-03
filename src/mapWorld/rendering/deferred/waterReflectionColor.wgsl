@@ -60,7 +60,7 @@ fn getReflectionFog(ro : vec3<f32>, p : vec3<f32>) -> f32 {
 // point sees, cosine weighted) and the sun by n.l times sun (its visibility). a: the part of the hit the fog leaves
 // (getReflectionFog), the color is times that
 fn shadeReflectionHit(ro : vec3<f32>, p : vec3<f32>, n : vec3<f32>, albedo : vec3<f32>, sky : f32, sun : f32) -> vec4<f32> {
-  let skyLight = getSkyLightPerVisibility(n) * (sky * uniforms.skyLight);
+  let skyLight = getOccludedSkyLight(n, sky) * uniforms.skyLight;
   let sunLight = uniforms.sunLight * (max(dot(n, uniforms.lightDirection), 0.) * sun);
   let surface = albedo * albedo * (skyLight + sunLight);
   return vec4(surface, 1.) * getReflectionFog(ro, p);

@@ -98,6 +98,22 @@ fn getSkyLightPerVisibility(n : vec3<f32>) -> vec3<f32> {
   return getSkyLight(n) / max(n.y * .5 + .5, .05);
 }
 
+// The light of the sky a point with the normal n (unit) sees, of which it sees sky (cosine weighted, as the lightmap's).
+// What blocks the sky blocks the horizon first: the sky a half occluded point sees lies more toward the zenith than its
+// normal. A bent normal for that, without the directions of the lightmap's rays: n rotated up toward the zenith, its
+// angle to it times the part of the open sky the point sees. An open point keeps n, a closed one looks straight up (its
+// light is 0 then anyway). A wall in a street then gets the light of the sky above the street, not that of the horizon
+fn getOccludedSkyLight(n : vec3<f32>, sky : f32) -> vec3<f32> {
+  let visibility = clamp(sky / max(n.y * .5 + .5, .05), 0., 1.);
+  let h = length(n.xz);
+  var bent = n;
+  if (h > 1e-4) {
+    let angle = acos(clamp(n.y, -1., 1.)) * visibility;
+    bent = vec3(n.xz / h * sin(angle), cos(angle)).xzy;
+  }
+  return getSkyLightPerVisibility(bent) * sky;
+}
+
 // A linear color as it goes on the screen: times the exposure, the tone map (toneMap), the gamma (sqrt) and the
 // contrast. The same for the scene and the sky, so the fog that mixes them after it has no seam with the sky
 fn toDisplay(linear : vec3<f32>, exposure : f32, contrast : f32, toneMap : bool) -> vec3<f32> {

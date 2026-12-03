@@ -598,7 +598,7 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
       // they hold the occlusion the SSAO sees too, the SSAO only adds the contact occlusion they are too coarse for
       sky = min(sky, openSky * getSSAO(coord));
     }
-    let indirect = getSkyLightPerVisibility(n) * (sky * uniforms.skyLight);
+    let indirect = getOccludedSkyLight(n, sky) * uniforms.skyLight;
     c += albedo * indirect;
     // the debug views, see LightmapView in VirtualLightmap.ts. A constant: the shaded view (0) has none of this
     if (LIGHTMAP_VIEW != 0u) {
