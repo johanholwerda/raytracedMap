@@ -141,7 +141,8 @@ export default class MapWorld {
 
   // false when WebGPU isn't available: the Renderer then shows its "WebGPU Not Supported" message and nothing else starts
   async start(canvasParent: HTMLElement, preloader: WebGPUPreLoader, uiVisible: boolean): Promise<boolean> {
-    LogGL.ENABLED = true;
+    // dev server only: a build keeps errors but drops log and warn
+    LogGL.ENABLED = import.meta.env.DEV;
 
     // router5 strips query params on start; bootstrap.ts keeps the original.
     const urlParams = new URLSearchParams(window.location.search || (window as any).__initialSearch || '');

@@ -1,3 +1,5 @@
+/// <reference types="vite/client" />
+
 declare module '*.txt?raw' {
   const exp: string;
   export default exp;
