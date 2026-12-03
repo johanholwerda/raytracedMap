@@ -26,6 +26,7 @@ import CityScene from '../../city/CityScene';
 import MapGBuffer from '../deferred/MapGBuffer';
 import LightmapResolveHalfRes from './LightmapResolveHalfRes';
 import LightmapDebugPanel from '../../debug/LightmapDebugPanel';
+import SunDetail from './SunDetail';
 
 //the lightmap sizes of the dropdown. Above 4096 the lighting buffer is over the default storage binding limit (128 MiB):
 //MapWorld requests the adapter's limit on desktop, and a size that doesn't fit falls back to the largest that does
@@ -140,6 +141,8 @@ export default class VirtualLightmap {
   private gBufferHeight = 0;
   //2 channel blue noise for the paths, also of the points on the sun of the ray traced shadows (DeferredShading)
   public readonly blueNoise: BlueNoiseTexture2D16Bits;
+  //the sun visibility in finer texels where the lightmap is in a penumbra, see SunDetail and setSun
+  public readonly sunDetail: SunDetail;
 
   //the buffers of the lightmap, null until it is first enabled
   private tileBuffer: GPUBuffer | null = null;
@@ -170,6 +173,8 @@ export default class VirtualLightmap {
   private sunRadius = 0;
   private sunClearPending = false;
   private cameraHistory: { frame: number; position: Vector3 }[] = [];
+  //the evictFrames of the last update, for the sun detail
+  private lastEvictFrames = 2;
 
   //see converging
   private changeVersion = 0;
@@ -257,6 +262,7 @@ export default class VirtualLightmap {
 
     this.blueNoise = new BlueNoiseTexture2D16Bits(renderer, preloader);
     for (const s of this.updateShaders) s.setTexture('blueNoiseTexture', this.blueNoise);
+    this.sunDetail = new SunDetail(renderer, this.blueNoise, this.cityScene);
 
     this.tileCountBuffer = renderer.createBuffer(4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
     //8 words, and 4 for the counts of the stats pass of the debug panel (see recordDebugPanel)
@@ -339,6 +345,7 @@ export default class VirtualLightmap {
     //the part of the cells under which the lightmap is settling (see settling): the host may average its last frames
     this.settleFraction = pgUpdate.addParamFloat('settleFraction', .02, 0, .2, { callback: changed });
     pgUpdate.collapsed = true;
+    this.sunDetail.init(pg, changed);
     pg.collapsed = true;
   }
 
@@ -467,9 +474,15 @@ export default class VirtualLightmap {
    * The sun visibility in the texels too, for the sun shadows of the deferred shading (its getLightmapSunShadow), each
    * frame before converging is read. direction: toward the sun, radius: the angular radius of its disc. A change of
    * enabled makes the buffers again (the lightmap starts over), a move of the sun clears the sun texels only: the
-   * lightmap converges again either way.
+   * lightmap converges again either way. detailLevels: the sun detail (SunDetail) this many levels finer than the sky
+   * texels, 0 none. It goes with the sun texels: cleared with them.
    */
-  public setSun(enabled: boolean, direction: Vector3, radius: number): void {
+  public setSun(enabled: boolean, direction: Vector3, radius: number, detailLevels: number = 0): void {
+    if (detailLevels !== this.sunDetail.levels) {
+      //the detail of other levels is in other tiles: the ones of before are unused until they are evicted
+      this.sunDetail.levels = detailLevels;
+      this.markChanged();
+    }
     if (enabled !== this.sunEnabled) {
       this.sunEnabled = enabled;
       //the half resolution pass looks up the sun with the sky
@@ -491,6 +504,11 @@ export default class VirtualLightmap {
   public reset(): void {
     this.resetPending = true;
     this.paramChanged();
+  }
+
+  //the sun detail is updated and read: the texels have the sun, and the detail is finer than them
+  private get sunDetailActive(): boolean {
+    return this.sunEnabled && this.sunDetail.isActive(this.texelsPerPixel.value);
   }
 
   /**
@@ -588,6 +606,7 @@ export default class VirtualLightmap {
         m.setConstant('STOCHASTIC_LEVEL', stochasticLevel);
         m.setConstant('LIGHTMAP_VIEW', this._view);
         m.setConstant('HALF_RES_BILINEAR', this.halfResBilinear);
+        this.sunDetail.bindShading(m, real != null && this.sunDetailActive, this.texelsPerPixel.value);
       } else {
         m.setBool('lightmapEnabled', real != null);
         m.setBool('lightmapHalfRes', this.halfResActive);
@@ -648,6 +667,7 @@ export default class VirtualLightmap {
       this.cityScene.clearChanges();
       this.resetPending = false;
       this.sunClearPending = false;
+      this.sunDetail.clear();
     } else if (this.sunClearPending) {
       //the sun moved: the sun half of the texels only, or the sun fields of the packed texels
       if (this.packed) {
@@ -656,6 +676,7 @@ export default class VirtualLightmap {
         this.renderer.clearBuffer(this.lightingBuffer!, size * size * 4, size * size * 4);
       }
       this.sunClearPending = false;
+      this.sunDetail.clear();
     }
 
     //the tiles that came or went get this frame: the texels around them that were sampled before are reset
@@ -713,7 +734,8 @@ export default class VirtualLightmap {
     this.setAll('accumulationMax', this.getAccumulationMax());
     this.setAll('ancestorLevels', this.ancestorLevels.value);
     this.setAll('seedCount', this.seedCount.value);
-    this.setAll('evictFrames', this.getEvictFrames(camera, frameNumber, metersToNorm));
+    this.lastEvictFrames = this.getEvictFrames(camera, frameNumber, metersToNorm);
+    this.setAll('evictFrames', this.lastEvictFrames);
     this.setAll('searchCount', this.searchCount.value);
     this.setAll('traceLanes', traceLanes);
     this.setAll('traceCellsMax', traceCellsMax);
@@ -742,7 +764,50 @@ export default class VirtualLightmap {
     this.updatedFrame = frameNumber;
     if (this.rayGraph.value) this.recordDebugPanel(countX, countY, wantedIndex, sampleCount, traceCellsMax);
 
-    this.readBack(wantedIndex, cellCount);
+    //the sun detail after the trace, its converging cells in traceArgs[7] for the readback. -1 cells while its shaders
+    //compile: converging until it ran
+    let detailCells = 0;
+    if (this.sunDetailActive && this.updateSunDetail(frame, frameNumber)) {
+      detailCells = this.sunDetail.cellCount;
+      this.renderer.copyBufferToBuffer(this.sunDetail.argsBuffer, this.traceArgsBuffer, 16, 28, 4);
+    } else {
+      if (this.sunDetailActive) detailCells = -1;
+      this.renderer.clearBuffer(this.traceArgsBuffer, 28, 4);
+    }
+
+    this.readBack(wantedIndex, cellCount, detailCells);
+  }
+
+  //the update of the sun detail with the uniforms of the lightmap, see SunDetail.update
+  private updateSunDetail(frame: LightmapFrame, frameNumber: number): boolean {
+    const { camera, metersToNorm, blur } = frame;
+    const gBuffer = frame.gBuffer.target;
+    return this.sunDetail.update({
+      camera,
+      gBuffer: frame.gBuffer,
+      metersToNorm,
+      frame: frameNumber,
+      tileBuffer: this.tileBuffer!,
+      lightingBuffer: this.lightingBuffer!,
+      constants: { LIGHTMAP_SIZE: this.size, TILE_COUNT: this.tileCount, TILE_SIZE: this.tileSize, PACKED_TEXELS: this.packed },
+      uniforms: {
+        pixelSize: this.getPixelSize(camera, gBuffer.width, gBuffer.height),
+        pixelScale: this.getPixelScale(gBuffer.width, gBuffer.height),
+        texelsPerPixel: this.texelsPerPixel.value,
+        texelSizeMin: this.texelSizeMin.value * metersToNorm,
+        levelAngle: this.levelAngle.value,
+        blurSlope: blur.slope,
+        blurMax: blur.max,
+        blurTexelScale: this.blurTexelScale.value,
+        searchCount: this.searchCount.value,
+        accumulationMax: this.getAccumulationMax(),
+        ancestorWeight: this.ancestorWeight.value,
+        levelBlend: this.levelBlend.value,
+        evictFrames: this.lastEvictFrames,
+      },
+      sunDirection: this.sunDirection,
+      sunRadius: this.sunRadius,
+    }, this.texelsPerPixel.value);
   }
 
   /*
@@ -825,7 +890,9 @@ export default class VirtualLightmap {
   (getSampleCount), and the ones on a noisy texel whether the host keeps drawing (converging, settling). The debug panel
   reads its counts on the GPU, see drawRayGraph
    */
-  private readBack(wantedIndex: number, cellCount: number): void {
+  //detailCells: the cells of the sun detail of the update, 0 without it (traceArgs[7] has its converging ones), -1 when
+  //it is on but its shaders weren't ready: converging
+  private readBack(wantedIndex: number, cellCount: number, detailCells: number): void {
     if (this.reading) return;
     this.reading = true;
     const version = this.changeVersion;
@@ -835,8 +902,11 @@ export default class VirtualLightmap {
       this.unconvergedCells = traceArgs[6];
       this.cellCount = cellCount;
       if (version !== this.changeVersion) return;
-      const converging = traceArgs[6] > this.convergedFraction.value * cellCount;
-      this._settling = traceArgs[6] <= this.settleFraction.value * cellCount;
+      const detailPending = detailCells < 0;
+      const converging = detailPending || traceArgs[6] > this.convergedFraction.value * cellCount ||
+        traceArgs[7] > this.convergedFraction.value * detailCells;
+      this._settling = !detailPending && traceArgs[6] <= this.settleFraction.value * cellCount &&
+        traceArgs[7] <= this.settleFraction.value * detailCells;
       if (converging !== this._converging && LogGL.ENABLED) LogGL.log(`[VirtualLightmap] ${converging ? 'converging' : 'converged'}`);
       this._converging = converging;
     }).catch(() => {
@@ -934,6 +1004,7 @@ export default class VirtualLightmap {
     this.traceIndirectBuffer.destroy();
     this.dummyBuffer.destroy();
     this.halfResPass?.destruct();
+    this.sunDetail.destruct();
     this.cityScene.destruct();
   }
 }

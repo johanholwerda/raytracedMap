@@ -7,6 +7,7 @@ import toneMap from 'webGPU-framework/shaders/toneMap.wgsl?raw';
 import r2 from 'webGPU-framework/shaders/r2.wgsl?raw';
 import Texture2D from 'webGPU-framework/renderer/texture/Texture2D';
 import VirtualLightmap from '../virtualLightmap/VirtualLightmap';
+import SunDetail from '../virtualLightmap/SunDetail';
 import LightmapResolveHalfRes from '../virtualLightmap/LightmapResolveHalfRes';
 import MapGBuffer from './MapGBuffer';
 import Vector2 from 'webGPU-framework/renderer/math/Vector2';
@@ -48,7 +49,7 @@ export default class DeferredShading {
   constructor(renderer: Renderer) {
     this.renderer = renderer;
     this.material = new VertexFragmentShader(renderer, 'mapDeferredShading', shader, {
-      includes: [toneMap, skyAtmosphere, r2, cameraRay, ...VirtualLightmap.resolveIncludes, waterReflection, waterReflectionColor, skyVisibilityTrace, cityTraceDistance, terrainSun,
+      includes: [toneMap, skyAtmosphere, r2, cameraRay, ...VirtualLightmap.resolveIncludes, ...SunDetail.resolveIncludes, waterReflection, waterReflectionColor, skyVisibilityTrace, cityTraceDistance, terrainSun,
         terrainReflection, terrainHorizonLookup],
       defines: CityScene.traceDefines,
       // about 600 ms to compile on a cold shader cache: the first frames are empty instead of stalled
@@ -90,7 +91,8 @@ export default class DeferredShading {
    * Where the sun shadows come from, the override SUN_SHADOWS of deferredShading.wgsl (the values of ShadowMode). The
    * modes with rays (lightmapRaytrace while the lightmap has no buffers, raytrace) need the city bound (bindCity) and its
    * buffer enabled. soft: the rays sample the disc of the sun (SOFT_SHADOWS), which needs the TAA to average them, else
-   * they go to its center (hard shadows)
+   * they go to its center (hard shadows). The sun detail of lightmapRaytrace (SUN_DETAIL) is set by the lightmap, see
+   * SunDetail.bindShading
    */
   public setSunShadows(mode: ShadowMode, soft: boolean): void {
     for (const m of this.materials) {

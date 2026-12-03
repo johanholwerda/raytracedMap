@@ -11,7 +11,7 @@ import hash from 'webGPU-framework/shaders/hash.wgsl?raw';
 import shaderSource from '../shaders/shading.wgsl?raw';
 import ShadowMap, { ShadowMapAhead } from './ShadowMap';
 import viewShaderSource from '../../debug/shadowMapView.wgsl?raw';
-import { SHADOW_MODES, ShadowMode } from '../../MapWorldSettings';
+import { SHADOW_DETAILS, SHADOW_MODES, ShadowMode } from '../../MapWorldSettings';
 import { setMeshQuantization } from '../meshQuantization';
 import TerrainLayerBuffer from '../TerrainLayerBuffer';
 import TerrainSunMap, { TerrainMaterials } from './TerrainSunMap';
@@ -41,6 +41,9 @@ export default class SunShadows {
   public shadowStrength!: ParamFloat;
   // the angular radius of the sun the ray traced and the lightmap shadows sample
   public sunRadius!: ParamFloat;
+  // lightmapRaytrace: the sun detail of the lightmap, finer sun texels where its texels are between lit and shadowed: the
+  // levels finer than the sky (0 off, 1 2x, 2 4x, 3 8x the resolution along a side), see SunDetail and VirtualLightmap.setSun
+  public detail!: ParamSelect;
   private materials: VertexFragmentShader[] = [];
   // the shadowMap drawMode, see drawView
   private viewMaterial: VertexFragmentShader;
@@ -94,6 +97,7 @@ export default class SunShadows {
     this.updateLightDirection();
 
     this.mode = pgShading.addParamSelect('shadowMode', ShadowMode.ShadowMap, SHADOW_MODES, { callback: onChange });
+    this.detail = pgShading.addParamSelect('shadowDetail', 0, SHADOW_DETAILS, { callback: onChange });
     this.shadowStrength = pgShading.addParamFloat('shadowStrength', 1, 0, 1, params);
     pgShading.addParamFloat('VSMBleedThreshold', .65, 0, 1, params);
     pgShading.addParamFloat('varianceMin', .01, 0, .05, params);

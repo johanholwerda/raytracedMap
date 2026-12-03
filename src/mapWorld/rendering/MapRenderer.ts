@@ -582,7 +582,7 @@ export default class MapRenderer {
     const lightmap = this.skyLightmap;
     // before converging is read below: a move of the sun clears the sun visibility of the texels
     const shadowMode = this.shadowMode;
-    lightmap.setSun(shadowMode === ShadowMode.LightmapRaytrace, this.sun.lightDir, this.sun.sunRadius.value);
+    lightmap.setSun(shadowMode === ShadowMode.LightmapRaytrace, this.sun.lightDir, this.sun.sunRadius.value, this.sun.detail.value as number);
     const lightmapActive = lightmap.active && useSceneColor;
     // The lightmap view doesn't move with the camera: no TAA, tilt-shift or SSAO, drawn every frame
     const showsLightmap = useSceneColor && lightmap.showsLightmap;

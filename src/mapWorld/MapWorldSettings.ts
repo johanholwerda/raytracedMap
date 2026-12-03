@@ -28,6 +28,10 @@ export enum ShadowMode {
 
 export const SHADOW_MODES = ['none', 'shadowMap', 'lightmapRaytrace', 'raytrace'];
 
+// The shadowDetail param of SunShadows: the sun detail of lightmapRaytrace, its texels the index levels finer than the
+// sky's, see SunDetail
+export const SHADOW_DETAILS = ['off', '2x', '4x', '8x'];
+
 // The reflectionRays param: the water pixels that share a ray of the reflections of the buildings. The rays are over half
 // of the deferred shading at 4K with a quarter of the screen water (RTX 3080: 1.7 ms, 1.4 with half of the rays, 1.1
 // with a quarter, their pass included). With fewer, the reflections are a little softer: the streaks of the ripples 1
@@ -303,6 +307,9 @@ export enum DrawMode {
   Triangles,
   // the ground atlas of the far tiles, their layers in their colors, see LayerAtlasView
   LayerAtlas,
+  // as Shadows, red by the part of the sun of a pixel that is of the sun detail of the lightmap (the shadowDetail param of
+  // SunShadows)
+  ShadowDetail,
 }
 
 // The options of the drawMode param, label to DrawMode. Without ShadowMap and ShadowMapCascades
@@ -317,6 +324,7 @@ export const DRAW_MODES: Record<string, DrawMode> = {
   'lightmap levels': DrawMode.LightmapLevels,
   'lightmap converging': DrawMode.LightmapConverging,
   'shadows': DrawMode.Shadows,
+  'shadow detail': DrawMode.ShadowDetail,
   'wall atlas': DrawMode.WallAtlas,
   'layer atlas': DrawMode.LayerAtlas,
 };
@@ -326,6 +334,7 @@ export const DRAW_MODES: Record<string, DrawMode> = {
 export const SHADOW_VIEWS: Partial<Record<DrawMode, number>> = {
   [DrawMode.Shadows]: 1,
   [DrawMode.ShadowMapCascades]: 2,
+  [DrawMode.ShadowDetail]: 3,
 };
 
 export const SKY_VISIBILITY_VIEWS: Partial<Record<DrawMode, LightmapView>> = {

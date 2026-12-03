@@ -114,6 +114,10 @@ struct Uniforms {
   reflectionTreeAlbedo : vec3<f32>,
   // the lightmap levels the reflections read coarser than the screen claims, see getReflectionLevel
   reflectionLevelBias : f32,
+  // the sun detail (SUN_DETAIL): the levels its texels are finer than the sky's, and the rays a texel takes at most, see
+  // SunDetail.bindShading
+  sunDetailShift : f32,
+  sunDetailRaysMax : f32,
 };
 
 // the reflectance of water seen straight down (index of refraction 1.33)
@@ -148,7 +152,8 @@ override REFLECT_TERRAIN : bool = false;
 override REFLECTIONS_HALF_RES : bool = false;
 // the debug views of the sun shadows (MapWorld's drawMode): 0 off, 1 the shadow lookup (getSunShadow) alone, black on the
 // faces away from the sun, 2 the
-// cascade of each pixel in a color (cascadeDebugColor)
+// cascade of each pixel in a color (cascadeDebugColor), 3 as 1 with the pixels that read the sun detail (SUN_DETAIL) in
+// red, by the part of their sun that is of it
 override SHADOW_VIEW : u32 = 0u;
 // the linear color, times the exposure, goes through acesTonemap (toneMap.wgsl) before the gamma: the sun, the sky and the glints add up
 // to more than 1, which the output would clip. Else it is only clamped by the contrast's smoothstep
@@ -160,6 +165,10 @@ override SUN_SHADOWS : u32 = 1u;
 // the rays sample the disc of the sun, a point per pixel and frame, which the TAA averages into a penumbra. Else they go
 // to its center: hard shadows without noise, for the image without the TAA
 override SOFT_SHADOWS : bool = false;
+// SUN_SHADOWS 2 with the lightmap: where the sun visibility of its texels is neither 0 nor 1 (a shadow edge or a penumbra
+// in or between them), the finer texels of the sun detail of the lightmap (getSunDetail of sunDetailResolve.wgsl, see
+// SunDetail.ts) instead. Where the texels are all lit or all shadowed they stay as they are
+override SUN_DETAIL : bool = false;
 // the SSAO (ssaoTexture) darkens only the sky term, see getSSAO. Else it is multiplied over the whole image after the TAA
 // (reprojectedSSAOComposite.wgsl), the sun too
 override SSAO_SKY : bool = false;
@@ -211,6 +220,8 @@ struct ShadowMapData {
 @group(0) @binding(29) var terrainHorizon : texture_2d<f32>;
 // the sky of the atmosphere, see skyAtmosphere.wgsl
 @group(0) @binding(30) var<storage, read> skyBuffer : array<vec4<f32>>;
+// the sun detail of the lightmap (SUN_DETAIL), see sunDetail.wgsl
+@group(0) @binding(32) var<storage, read> sunDetailBuffer : array<u32>;
 
 // SSAO_SKY: the part of the sky the SSAO sees around the pixel, relative to an open point (1), like the composite
 // (reprojectedSSAOComposite.wgsl) applies it: faded in over its first samples, times its amount. No fog fade: the fog
@@ -325,8 +336,8 @@ fn getRayTracedShadow(world : vec3<f32>, n : vec3<f32>, d : f32, coord : vec2<u3
 
 // the sun the point gets, 0 to 1, see SUN_SHADOWS. lightmapSun: with SUN_SHADOWS 2 and LIGHTMAP_ENABLED, the sun
 // visibility of the lightmap texels of the surface point and the paths it holds (zw of getLightmapLookup), lit where it
-// has none yet. The rays trace only the buildings and the trees: the hills come from the sun's view of the ground
-// (getTerrainSunShadow). The cascades have the ground in them
+// has none yet (with the sun detail where it is in a penumbra, see fs_main). The rays trace only the buildings and the
+// trees: the hills come from the sun's view of the ground (getTerrainSunShadow). The cascades have the ground in them
 fn getSunShadow(world : vec3<f32>, n : vec3<f32>, d : f32, coord : vec2<u32>, lightmapSun : vec2<f32>) -> f32 {
   if (SUN_SHADOWS == 0u) {
     return 1.;
@@ -568,9 +579,18 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
   // faces away from the sun gets none of it: no sun lookup
   var surface = Surface(0u, vec2<f32>(0.));
   var lightmap = vec4<f32>(0.);
+  // the part of the sun of the pixel that is of the sun detail, for SHADOW_VIEW 3
+  var sunDetail = 0.;
   if (LIGHTMAP_ENABLED) {
     surface = getGBufferSurface(g, world, uniforms.atlasStep);
-    lightmap = getLightmapLookup(coord, surface, getSurfaceLevel(surface.id, world, n), nDotL > 0.0);
+    let levelF = getSurfaceLevel(surface.id, world, n);
+    lightmap = getLightmapLookup(coord, surface, levelF, nDotL > 0.0);
+    // in a penumbra of the lightmap: its finer sun texels, at the full resolution also with LIGHTMAP_HALF_RES
+    if (SUN_DETAIL && SUN_SHADOWS == 2u && nDotL > 0.0 && isSunPenumbra(lightmap.zw)) {
+      let detail = getSunDetail(surface, levelF, lightmap.z);
+      lightmap.z = detail.x;
+      sunDetail = detail.y;
+    }
   }
 
   if (SHADOW_VIEW == 1u) {
@@ -579,6 +599,10 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(vec3<f32>(select(0.0, getSunShadow(world, n, d, coord, lightmap.zw), nDotL > 0.0)), 1.0);
   } else if (SHADOW_VIEW == 2u) {
     return vec4<f32>(cascadeDebugColor(world), 1.0);
+  } else if (SHADOW_VIEW == 3u) {
+    // the shadow lookup as in 1, red by the part of it that is of the sun detail
+    let s = select(0.0, getSunShadow(world, n, d, coord, lightmap.zw), nDotL > 0.0);
+    return vec4<f32>(mix(vec3<f32>(s), vec3<f32>(1.0, 0.15, 0.15), 0.5 * sunDetail), 1.0);
   }
 
   let sunColor = uniforms.sunLight;
