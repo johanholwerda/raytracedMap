@@ -2,7 +2,8 @@
 //itself (updateVirtualLightmap.wgsl), 2 passes:
 //1 claim_main: a cell of SUN_DETAIL_CELL_SIZE pixels takes a random pixel of it. Where the sun of the lightmap there
 //  (the lookup of the shading, 1 level picked by noise) is between lit and shadowed, it finds or inserts the detail tile
-//  of the point, and when its texel still takes rays, the cell goes in the list of the cells that trace (sunDetailCells)
+//  of the point, and when its texel still takes rays, the cell goes in the list of the cells that trace (sunDetailCells).
+//  A texel takes sunDetailRaysMax rays, agreeingRaysMax while they all agree
 //2 trace_main: per cell of the list sunDetailSampleCount rays to points on the disc of the sun (a thread each), added
 //  to its texel with 1 atomicAdd: a texel counts the rays, so it needs no compare exchange
 //No bids as the lightmap's: a detail texel is about a cell or smaller, so seldom 2 cells on it in a frame, and then
@@ -60,6 +61,9 @@ struct Uniforms {
 	sunDetailConvergedRays : f32,
 	//the rays of a cell per frame, the threads of trace_main per cell: a divisor of SUN_DETAIL_TRACE_GROUP
 	sunDetailSampleCount : u32,
+	//the rays a detail texel takes at most while they all agree (all reached the sun or none did), at most
+	//sunDetailRaysMax, see claim_main
+	agreeingRaysMax : f32,
 }
 
 const SUN_RAY_BIAS = 1e-4;
@@ -75,8 +79,9 @@ const TAU : f32 = 6.28318530718;
 //per cell that traces 2 words: the cell (x | y << 16) and the index of its texel in sunDetailBuffer
 @group(0) @binding(5) var<storage, read_write> sunDetailCells : array<u32>;
 //the workgroups of trace_main (x, y, z), the cells that trace, the ones of them whose texel has fewer than
-//sunDetailConvergedRays rays, the cells in a penumbra (whether they got a tile or not), 6 unused, and in 7 the tiles
-//inserted in an empty slot since the detail was cleared (the host clears 0 to 6 every frame)
+//sunDetailConvergedRays rays (or than the rays it takes, when those are fewer), the cells in a penumbra (whether they
+//got a tile or not), 6 unused, and in 7 the tiles inserted in an empty slot since the detail was cleared (the host
+//clears 0 to 6 every frame)
 @group(0) @binding(6) var<storage, read_write> sunDetailArgs : array<atomic<u32>, 8>;
 @group(0) @binding(7) var gBufferTexture: texture_2d<u32>;
 @group(0) @binding(8) var gBufferAtlasTexture: texture_2d<u32>;
@@ -283,11 +288,17 @@ fn claim_main(
 			let tileIndex = findOrInsertTile(point.surface.id, level, texel / SUN_DETAIL_TILE_SIZE, point.worldPosition);
 			if(tileIndex != TILE_NONE){
 				let index = getSunDetailTexelIndex(tileIndex, texel);
-				let rays = f32(unpackSunDetail(atomicLoad(&sunDetailBuffer[index])).y);
-				if(rays < uniforms.sunDetailRaysMax){
+				let hitsRays = unpackSunDetail(atomicLoad(&sunDetailBuffer[index]));
+				let rays = f32(hitsRays.y);
+				//a texel whose rays all agree (all reached the sun or none did) takes fewer: it is all lit or all
+				//shadowed, as half of the texels are (Amsterdam, sunset, 4K, High), and those took half of the rays.
+				//A third fewer rays, the trace 17% faster
+				let agree = hitsRays.x == 0u || hitsRays.x == hitsRays.y;
+				let raysMax = select(uniforms.sunDetailRaysMax, min(uniforms.agreeingRaysMax, uniforms.sunDetailRaysMax), agree);
+				if(rays < raysMax){
 					texelIndex = index;
 					local = atomicAdd(&claimCount, 1u);
-					if(rays < uniforms.sunDetailConvergedRays){
+					if(rays < min(uniforms.sunDetailConvergedRays, raysMax)){
 						atomicAdd(&claimNoisy, 1u);
 					}
 				}

@@ -57,8 +57,9 @@ export type SunDetailFrame = {
  * in a penumbra (sunDetailResolve.wgsl), so the sky texels can be coarse and the shadow edges still sharp.
  * Updated after the lightmap (updateSunDetail.wgsl): a claim pass of cells of cellSize reference pixels that finds the
  * penumbras and the detail texels there, and a trace of sampleCount sun rays per such cell, indirect. A texel counts its
- * rays up to raysMax. The cells whose texel has fewer than half of those are counted for the convergence of the lightmap
- * (VirtualLightmap.readBack), so the host draws until the detail converged too.
+ * rays up to raysMax, up to agreeingRaysMax while they all agree (all lit or all shadowed, half of the texels). The
+ * cells whose texel has fewer than half of raysMax (or than its own maximum) are counted for the convergence of the
+ * lightmap (VirtualLightmap.readBack), so the host draws until the detail converged too.
  */
 export default class SunDetail {
   private readonly claimShader: ComputeShader;
@@ -80,6 +81,7 @@ export default class SunDetail {
   private clearPending = true;
 
   private raysMax!: ParamInt;
+  private agreeingRaysMax!: ParamInt;
   private sampleCount!: ParamInt;
   private cellSize!: ParamFloat;
   private texelsPerPixelMax!: ParamFloat;
@@ -114,6 +116,9 @@ export default class SunDetail {
     const group = pg.addGroup('sunDetail');
     //the rays a detail texel takes, and the rays of a cell per frame (a power of 2, at most 64)
     this.raysMax = group.addParamInt('raysMax', 128, 16, 1024, { step: 16, callback: changed });
+    //the rays a detail texel takes while they all agree (all reached the sun or none did): it is all lit or all
+    //shadowed. At raysMax or above as many as the others. Its uniform is set on change (materials)
+    this.agreeingRaysMax = group.addParamInt('agreeingRaysMax', 32, 8, 256, { step: 8, callback: changed, materials: this.shaders });
     this.sampleCount = group.addParamInt('sampleCount', 8, 1, 64, { callback: changed });
     //the cell that looks for penumbras, in reference pixels (see VirtualLightmap.getPixelScale) along a side
     this.cellSize = group.addParamFloat('cellSize', 2, 1, 8, { callback: changed });
