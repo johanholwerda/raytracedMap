@@ -560,7 +560,10 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
   }
   let g = vec3(g0, textureLoad(gBufferAtlasTexture, coord, 0).x);
   let materialIndex = getGBufferMaterial(g);
-  let albedoSample = materialPalette[materialIndex].rgb;
+  // the selection now and the albedo after the sun shadow (below): less is held through the ray of SUN_SHADOWS 3. On an
+  // S23 (Adreno) the albedo and g held through it made the raytraced shading 19% slower (12.45 ms instead of 10.42, New
+  // York); the same in the other modes and on desktop
+  let selected = isGBufferSelected(g);
   let uv = (vec2<f32>(coord) + .5) / uniforms.resolution;
   let d = getGBufferDistance(textureLoad(gBufferDepth, coord, 0), uv, uniforms.inverseProjection, uniforms.depthParams);
   let world = depthToPosition(d, uv * 2. - 1.);
@@ -606,11 +609,12 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
   }
 
   let sunColor = uniforms.sunLight;
-  let albedo = albedoSample * albedoSample;
   var shadow = 1.0;
   if (nDotL > 0.0) {
     shadow = mix(1.0, getSunShadow(world, n, d, coord, lightmap.zw), uniforms.shadowStrength);
   }
+  let albedoSample = materialPalette[materialIndex].rgb;
+  let albedo = albedoSample * albedoSample;
 
   var c = albedo * sunColor * (nDotL * shadow);
   if (LIGHTMAP_ENABLED) {
@@ -720,7 +724,7 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
   c = clamp(c, vec3(0.), vec3(1.));*/
 
   //red highlight for selected building
-  if (isGBufferSelected(g)) {
+  if (selected) {
     c = mix(c, vec3<f32>(0.9, 0.1, 0.1), 0.6);
   }
   return vec4<f32>(c, 1.0);

@@ -5,6 +5,9 @@
 
 //the offset of a ray from the surface it starts on, about 2 cm (a world unit is about 900 m, see MapProjection)
 const MIN_DIST: f32 = 2e-5;
+//a ray that starts this close to a wall (on either side of it) and moves into it hits it, see hitsBuilding. About 2 cm:
+//the corners of the drawn buildings move up to 1.85 cm (see interleaveVertices in worldGeometryCore.ts)
+const NEAR_WALL: f32 = 2e-5;
 //a child of a node that is a record, and the bit of the last word of r0 that a tree record has set (the sign of its
 //-k), see CityTraceBlock in cityLayout.ts
 const CITY_LEAF = 0x80000000u;
@@ -55,6 +58,14 @@ whether the ray hits a building: its footprint (with its holes) extruded from it
 intersectBuilding in cityTrace.wgsl. A wall the ray crosses between the base and the roof ends it in the loop over the
 edges. Else the point where the ray crosses the plane of the roof (from above) or of the floor (from below) is inside the
 footprint, even-odd, which takes all edges.
+A wall closer than MIN_DIST along the ray doesn't count as crossed, and the drawn walls are off the traced footprints
+by up to 1.85 cm: a ray from the foot of a wall (a terrace below a higher part, a corner where 2 walls meet) could start
+inside the building or slip through its wall, and leave through the roof as lit. So a ray that starts within NEAR_WALL
+of a wall (across it, alongside the wall, between base and top) and moves into it hits it. Moving into it: the outer
+rings are CCW in x, north and the holes CW, the building is on the left of every edge there, and z is -north, so
+cross2(rd.xz, d) > 0. A ray from a lit wall moves away from it. Tried and not kept, on an S23 (Adreno): the roof plane
+from inside too (still over the footprint at the roof: inside), +10% raytraced shadows, +30% lightmap trace; the 2 tests
+in their own branches, +5% and +2%. Merged as here the lightmap trace took as long as without it
 r0: the building record (base, top, edgeStart, edgeCount | ratio << 16), r2 its oriented box (center.xz, u.xz), see
 CityTraceBlock. A ray that misses the box (from base to top) misses the building without the edges
  */
@@ -76,22 +87,28 @@ fn hitsBuilding(ro: vec3<f32>, rd: vec3<f32>, r0: vec4<f32>, r2: vec4<f32>) -> b
 	let testCap = tCap > MIN_DIST;
 	let capPoint = ro.xz + rd.xz * tCap;
 	var inside = false;
+	let roIn = (ro.y >= base) & (ro.y <= top);
 	for(var i = 0u; i < edgeCount; i++){
 		let e = cityBuffer[edgeStart + i];
 		let a = e.xy;
 		let b = e.zw;
 		let d = b - a;
 		let denom = cross2(rd.xz, d);
-		if(abs(denom) > 1e-20){
-			let w = a - ro.xz;
-			let t = cross2(w, d) / denom;
-			let s = cross2(w, rd.xz) / denom;
-			if(t > MIN_DIST && s >= 0. && s <= 1.){
-				let y = ro.y + rd.y * t;
-				if(y >= base && y <= top){
-					return true;
-				}
-			}
+		//no test of denom for 0 (parallel to the wall): t is then infinite or NaN and s NaN, which fail the compares (y too
+		//for an infinite t). WGSL lets a compiler assume neither, but a ray exactly parallel to a wall is rare, and on an S23
+		//the test, (abs(denom) > 1e-20) & ..., made the raytraced shadows 12% slower. & and |, not && and ||: no branches
+		let w = a - ro.xz;
+		let num = cross2(w, d);
+		let t = num / denom;
+		let s = cross2(w, rd.xz) / denom;
+		let y = ro.y + rd.y * t;
+		let lenSq = dot(d, d);
+		let along = -dot(w, d);
+		let crossing = (t > MIN_DIST) & (s >= 0.) & (s <= 1.) & (y >= base) & (y <= top);
+		//within NEAR_WALL of the wall: num is the distance across it times its length
+		let near = roIn & (denom > 0.) & (num * num < NEAR_WALL * NEAR_WALL * lenSq) & (along >= 0.) & (along <= lenSq);
+		if(crossing | near){
+			return true;
 		}
 		if(testCap && (a.y > capPoint.y) != (b.y > capPoint.y)){
 			let x = a.x + (capPoint.y - a.y) / (b.y - a.y) * d.x;
