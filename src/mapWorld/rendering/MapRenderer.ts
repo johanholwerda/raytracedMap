@@ -585,8 +585,9 @@ export default class MapRenderer {
    */
   private beginDeferredFrame(frame: MapFrame, dirty: boolean, shadowsSettled: boolean): DeferredFrame {
     const { cameraMoving, tilesLoading, cityTilesChanged } = frame;
-    // a shadow debug view replaces the scene: no SSAO, tilt-shift or cars over it
-    const shadowView = SHADOW_VIEWS[this.drawMode.value as DrawMode] != null;
+    // a shadow debug view or the sky light view replaces the scene: no SSAO, tilt-shift, cars or water reflections
+    const drawMode = this.drawMode.value as DrawMode;
+    const debugView = SHADOW_VIEWS[drawMode] != null || drawMode === DrawMode.SkyLight;
     const useSceneColor = !this.showGeometryView;
     // The lightmap updates while the camera moves, geometry or params change, and while its texels in view converge.
     const lightmap = this.skyLightmap;
@@ -600,12 +601,12 @@ export default class MapRenderer {
     const lightmapUpdating = lightmapActive && (geometryChanged || lightmap.converging);
     // The water reflections mirrored on moving ripples change every frame: the map is drawn every frame, and the TAA
     // blends it like motion instead of averaging it into a static image.
-    const water = this.water.plan(useSceneColor, lightmap.active);
+    const water = this.water.plan(useSceneColor && !debugView, lightmap.active);
     // Also over the lightmap: its texels are too coarse for the contact occlusion in the corners, the SSAO adds it.
     // Not in the sky visibility draw modes: they show the lightmap's own occlusion.
-    const skyVisibilityMode = SKY_VISIBILITY_VIEWS[this.drawMode.value as DrawMode] != null;
+    const skyVisibilityMode = SKY_VISIBILITY_VIEWS[drawMode] != null;
     const ssao = this.ssao;
-    const ssaoActive = ssao != null && useSceneColor && !showsLightmap && !skyVisibilityMode && ssao.active && !shadowView;
+    const ssaoActive = ssao != null && useSceneColor && !showsLightmap && !skyVisibilityMode && ssao.active && !debugView;
     const ssaoMode = cameraMoving ? SSAOMode.Moving : tilesLoading ? SSAOMode.Loading : SSAOMode.Converging;
     // The AO on the sky term only, in the shading (ReprojectedSSAO.skyOnly): the map is drawn while it accumulates, the
     // TAA blends it like motion until it is settling, like the lightmap below. When it starts over or is switched, the
@@ -634,7 +635,7 @@ export default class MapRenderer {
       (ssaoInShading && ssaoAccumulating);
     const newJitter = useSceneColor && (renderMap || ssaoAccumulating);
     return {
-      shadowMode, shadowView, useSceneColor, showsLightmap, geometryChanged, lightmapUpdating, water,
+      shadowMode, debugView, useSceneColor, showsLightmap, geometryChanged, lightmapUpdating, water,
       ssao: ssaoActive ? ssao : null, ssaoMode, ssaoInShading, ssaoAccumulating, isStatic, renderMap, newJitter,
     };
   }
@@ -648,7 +649,7 @@ export default class MapRenderer {
     const viewProjection = camera.viewProjection;
     // The texels of the lightmap follow the tilt-shift blur, the shading reads them with the same blur. The SSAO
     // converges to fewer samples under it.
-    const blur: LightmapBlur = this.tiltShift.active && !plan.shadowView ? this.tiltShift.getBlur(camera) : { slope: 0, max: 0 };
+    const blur: LightmapBlur = this.tiltShift.active && !plan.debugView ? this.tiltShift.getBlur(camera) : { slope: 0, max: 0 };
     const metersToNorm = this.projection.metersToNorm;
     const city = frame.city;
 

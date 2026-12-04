@@ -30,7 +30,7 @@ export default class PostProcess {
    *          the canvas: false for the debug views
    */
   public draw(frame: DeferredFrame, camera: MapCamera, distanceFog: number, viewDistanceMax: number): boolean {
-    const { useSceneColor, showsLightmap, shadowView, ssao, ssaoInShading, renderMap, geometryChanged } = frame;
+    const { useSceneColor, showsLightmap, debugView, ssao, ssaoInShading, renderMap, geometryChanged } = frame;
     // Composited over the image, the AO's version tells whether the tilt-shift input changed. In the shading it is a
     // part of the map.
     const ssaoVersion = ssao && !ssaoInShading ? ssao.version : -1;
@@ -39,10 +39,10 @@ export default class PostProcess {
     // the last pass of the frame). Also with tilt-shift off: its composite is then only the dither of the last pass
     // onto the 8 bit canvas, which breaks up the banding of the TAA (it averages the dither of the shading away). While
     // neither the scene nor the AO changed, the target and its blurs still hold this frame: only the composite runs.
-    const postTarget = useSceneColor && !showsLightmap && !shadowView ? this.tiltShift.target : null;
+    const postTarget = useSceneColor && !showsLightmap && !debugView ? this.tiltShift.target : null;
     // The cars move every frame: over the image, before the tilt-shift. Not over the debug views of the lightmap, the
     // shadows and the SSAO.
-    const drawCars = useSceneColor && !showsLightmap && !shadowView && !ssao?.showOnly && this.traffic.active;
+    const drawCars = useSceneColor && !showsLightmap && !debugView &&!ssao?.showOnly && this.traffic.active;
     const reusePost = postTarget != null && !renderMap && !drawCars && ssaoVersion === this.postSSAOVersion && this.tiltShift.holdsTarget;
     this.postSSAOVersion = ssaoVersion;
 

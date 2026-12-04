@@ -628,8 +628,9 @@ fn fs_main(input : VertexOutput) -> @location(0) vec4<f32> {
     if (LIGHTMAP_VIEW != 0u) {
       let view = LIGHTMAP_VIEW;
       if (view == 1u) {
+        // the sky visibility alone, raw 0 to 1: without the exposure and tone map, the water reflections and the fog
 //        c = indirect;
-        c = vec3(lightmap.x);
+        return vec4<f32>(vec3(lightmap.x), 1.0);
       } else if (view == 2u) {
         c = mix(c, fract(vec3<f32>(f32(u32(getSurfaceLevel(surface.id, world, n)))) * vec3<f32>(.31, .57, .73)), .5);
       } else if (view == 3u && getLightmapTexelCount(surface, u32(getSurfaceLevel(surface.id, world, n))) < uniforms.accumulationMax) {

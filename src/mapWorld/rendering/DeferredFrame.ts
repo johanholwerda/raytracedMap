@@ -10,8 +10,8 @@ import type { ShadowMode } from '../MapWorldSettings';
 export type DeferredFrame = {
   // the shadowMode param as it can be, see MapRenderer.shadowMode
   shadowMode: ShadowMode;
-  // a shadow debug view replaces the scene: no SSAO, tilt-shift or cars over it
-  shadowView: boolean;
+  // a shadow debug view or the sky light view replaces the scene: no SSAO, tilt-shift, cars or water reflections
+  debugView: boolean;
   // the map is shaded into the scene color (not the overdraw view)
   useSceneColor: boolean;
   // The lightmap view doesn't move with the camera: no TAA, tilt-shift or SSAO, drawn every frame
