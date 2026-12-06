@@ -213,6 +213,11 @@ export default class VirtualLightmap {
   private accumulationMax!: ParamInt;
   public packedTexels!: ParamBool;
   private ancestorLevels!: ParamInt;
+  private adaptive!: ParamBool;
+  private adaptiveThreshold!: ParamFloat;
+  private adaptiveSunThreshold!: ParamFloat;
+  private adaptiveNear!: ParamFloat;
+  private adaptiveNearRays!: ParamInt;
   private seedCount!: ParamFloat;
   private ancestorWeight!: ParamFloat;
   private evictFrames!: ParamFloat;
@@ -330,6 +335,17 @@ export default class VirtualLightmap {
     //change. The resolve materials added from here on get it in addResolveMaterial
     for (const s of [...this.updateShaders, ...this.resolveMaterials]) s.setConstant('PACKED_TEXELS', this.packed);
     this.ancestorLevels = pgUpdate.addParamInt('ancestorLevels', 2, 0, 4, { callback: changed });
+    //the cells sample the coarsest of their levels first, and a finer one only where the full texels are not a steady
+    //gradient (claim_main and fitTexels in updateVirtualLightmap.wgsl): fewer rays where the lighting is smooth. The
+    //tiles are the same: the texels of the finer levels are filled from the coarser one. With packedTexels only. The
+    //thresholds: the rms the sky visibility of a level may be off a plane, and how far its sun visibility may be apart
+    //(0: all lit or all in shadow). A change starts the lightmap over
+    this.adaptive = pgUpdate.addParamBool('adaptive', true, { callback: () => this.reset() });
+    this.adaptiveThreshold = pgUpdate.addParamFloat('adaptiveThreshold', .04, .005, .25, { callback: () => this.reset() });
+    this.adaptiveSunThreshold = pgUpdate.addParamFloat('adaptiveSunThreshold', 0, 0, 1, { callback: () => this.reset() });
+    //and where something is near: this many of the rays of a cell hit within adaptiveNear texels of the level
+    this.adaptiveNear = pgUpdate.addParamFloat('adaptiveNear', 2, 0, 8, { callback: () => this.reset() });
+    this.adaptiveNearRays = pgUpdate.addParamInt('adaptiveNearRays', 2, 1, 16, { callback: () => this.reset() });
     this.seedCount = pgUpdate.addParamFloat('seedCount', 32, 0, 512, { callback: changed });
     this.ancestorWeight = pgUpdate.addParamFloat('ancestorWeight', 64, 0, 512, { callback: changed });
     this.evictFrames = pgUpdate.addParamFloat('evictFrames', 30, 1, 1000);
@@ -694,9 +710,11 @@ export default class VirtualLightmap {
     const countY = Math.ceil(gBuffer.height / (this.workGroupSizeY * this.cellSize));
     const cellCount = countX * this.workGroupSizeX * countY * this.workGroupSizeY;
     this.screenCells = Math.ceil(gBuffer.width / this.cellSize) * Math.ceil(gBuffer.height / this.cellSize);
-    if (!this.traceCellsBuffer || this.traceCellsBuffer.size < cellCount * 8) {
+    //4 words per cell: the list of the cells that trace, the texel a cell bids on, the one its rays go to and its near
+    //distance (getCellTexelSlot, getCellBidSlot and getCellNearSlot of updateVirtualLightmap.wgsl)
+    if (!this.traceCellsBuffer || this.traceCellsBuffer.size < cellCount * 16) {
       this.traceCellsBuffer?.destroy();
-      this.traceCellsBuffer = this.renderer.createBuffer(cellCount * 8, GPUBufferUsage.STORAGE);
+      this.traceCellsBuffer = this.renderer.createBuffer(cellCount * 16, GPUBufferUsage.STORAGE);
       for (const s of this.updateShaders) s.setBuffer('traceCells', this.traceCellsBuffer);
     }
     //the stats pass of the debug panel, once it is on: before the uniforms below, which it gets with the others
@@ -733,6 +751,11 @@ export default class VirtualLightmap {
     this.setAll('sampleCount', sampleCount);
     this.setAll('accumulationMax', this.getAccumulationMax());
     this.setAll('ancestorLevels', this.ancestorLevels.value);
+    this.setAll('adaptive', this.adaptive.value && this.packed ? 1 : 0);
+    this.setAll('adaptiveThreshold', this.adaptiveThreshold.value);
+    this.setAll('adaptiveSunThreshold', this.adaptiveSunThreshold.value);
+    this.setAll('adaptiveNear', this.adaptiveNear.value);
+    this.setAll('adaptiveNearRays', this.adaptiveNearRays.value);
     this.setAll('seedCount', this.seedCount.value);
     this.lastEvictFrames = this.getEvictFrames(camera, frameNumber, metersToNorm);
     this.setAll('evictFrames', this.lastEvictFrames);

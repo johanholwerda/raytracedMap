@@ -75,6 +75,16 @@ struct Uniforms {
 	sunSampleCount : u32,
 	//and for a texel in a penumbra (its sun visibility between 0 and 1 so far), see trace_main
 	sunSampleCountPenumbra : u32,
+	//the cells sample the coarsest level first and a finer one only where needed, see claim_main. PACKED_TEXELS only
+	adaptive : u32,
+	//the rms the sky visibility of a level may be off a steady gradient before the finer level is sampled, and how far
+	//its sun visibility may be apart (0: all lit or all in shadow), see fitTexels
+	adaptiveThreshold : f32,
+	adaptiveSunThreshold : f32,
+	//and the finer level is sampled where adaptiveNearRays of the rays of a cell hit within adaptiveNear texels of the
+	//level, see claim_main
+	adaptiveNear : f32,
+	adaptiveNearRays : u32,
 }
 
 const ANCESTOR_LEVELS_MAX = 4u;
@@ -557,14 +567,36 @@ fn getCellTexelSlot(cellID: vec2<u32>) -> u32 {
 	return cellCount.x * cellCount.y + cellID.y * cellCount.x + cellID.x;
 }
 
+//the slot in traceCells of the texel the rays of a cell go to: after the slots of getCellTexelSlot. The same texel,
+//but with uniforms.adaptive it can be one of a coarser level, see claim_main
+fn getCellBidSlot(cellID: vec2<u32>) -> u32 {
+	let groupSize = vec2(WORK_GROUP_SIZE_X, WORK_GROUP_SIZE_Y) * CELL_SIZE;
+	let cellCount = (vec2<u32>(uniforms.resolution) + groupSize - 1u) / groupSize * vec2(WORK_GROUP_SIZE_X, WORK_GROUP_SIZE_Y);
+	return getCellTexelSlot(cellID) + cellCount.x * cellCount.y;
+}
+
+//uniforms.adaptive: the slot in traceCells of the distance (the bits of a f32) within which a hit of a ray of the cell
+//is a near one, see claim_main. After the slots of getCellBidSlot
+fn getCellNearSlot(cellID: vec2<u32>) -> u32 {
+	let groupSize = vec2(WORK_GROUP_SIZE_X, WORK_GROUP_SIZE_Y) * CELL_SIZE;
+	let cellCount = (vec2<u32>(uniforms.resolution) + groupSize - 1u) / groupSize * vec2(WORK_GROUP_SIZE_X, WORK_GROUP_SIZE_Y);
+	return getCellTexelSlot(cellID) + 2u * cellCount.x * cellCount.y;
+}
+
 //the bits of a claim below the frame, and the mask of the frame: 20 bits, so it wraps after 4.8 hours at 60 fps
 const CLAIM_FRAME_SHIFT = 12u;
 const CLAIM_FRAME_MASK = 0xFFFFFu;
+//uniforms.adaptive: the lowest bit of a claim, which every write of the claim keeps: rays of the texel hit something
+//near while it was the finest level of its cells, see claim_main. Not part of the key of a bid
+const CLAIM_NEAR = 1u;
+//what trace_main leaves in the slot of getCellNearSlot for claim_main of the next frame: the texel the cell bid on had
+//such hits
+const NEAR_SEEN = 0xFFFFFFFFu;
 
 //the frame in the high bits, so a claim of an earlier frame never wins, random below it
 fn getClaimKey(cellID: vec2<u32>) -> u32 {
 	let frame = uniforms.frame;
-	return (frame << CLAIM_FRAME_SHIFT) | (tileHash(cellID.x ^ tileHash(cellID.y ^ tileHash(frame))) & ((1u << CLAIM_FRAME_SHIFT) - 1u));
+	return (frame << CLAIM_FRAME_SHIFT) | (tileHash(cellID.x ^ tileHash(cellID.y ^ tileHash(frame))) & ((1u << CLAIM_FRAME_SHIFT) - 1u) & ~CLAIM_NEAR);
 }
 
 //the frame a texel was last sampled in, 0 when never: the frame part of its claim, see claim_main
@@ -788,12 +820,13 @@ bright or too dark for good (the spots on the walls). dawn.node, RTX 3080, 4K Ve
 the first 50 frames (most with fresh coarse texels), 100 texels with hits > rays after converging, and
 the rest wrong without showing it. The compare exchange made the trace pass no slower
  */
-fn addPackedBatch(indices: array<u32, ANCESTOR_LEVELS_MAX + 1u>, levels: u32, batch: vec4<u32>, sunWeight: u32) {
+//first: the finest level that gets the batch, the one of the texel the cell bid on (uniforms.adaptive, else 0)
+fn addPackedBatch(indices: array<u32, ANCESTOR_LEVELS_MAX + 1u>, levels: u32, first: u32, batch: vec4<u32>, sunWeight: u32) {
 	let caps = getPackedCaps();
 	let seedMax = vec2(u32(uniforms.seedCount), max(u32(uniforms.seedCount) / PACKED_SUN_SCALE, 1u));
 	//the coarser texel after the batch, for the seed
 	var prior = vec4(0u);
-	for(var i = i32(levels); i >= 0; i--){
+	for(var i = i32(levels); i >= i32(first); i--){
 		let index = indices[i];
 		if(index == TILE_NONE){
 			continue;
@@ -824,6 +857,217 @@ fn addPackedBatch(indices: array<u32, ANCESTOR_LEVELS_MAX + 1u>, levels: u32, ba
 	}
 }
 
+//uniforms.adaptive: the plane through the texels around one, see fitTexels. Per channel (sky, sun): its value at the
+//middle texel, and its slopes per texel along x and y. finer: the texels are not on it, the finer level is needed
+struct TexelFit {
+	finer : bool,
+	value : vec2<f32>,
+	slopeX : vec2<f32>,
+	slopeY : vec2<f32>,
+}
+
+/*
+uniforms.adaptive: whether the texels of a level are not enough around the one of a surface point (in the tile at
+tileIndex), so the finer level is sampled there too. A plane is fitted (least squares) to the sky visibility of the
+3 x 3 texels around it that have raysMin paths, and one to their sun visibility. They are neighbours on the chart, so
+on the surface. Where the texels lie on the plane, within the threshold (the rms of what is left over, their noise
+included) times scale, the lighting is a steady gradient: the finer texels would show what the interpolation of these
+already does, and the plane says what that is where a neighbour is missing (the edge of a surface). Fewer than 4 such
+texels (a sliver of a surface) can't tell: finer
+ */
+fn fitTexels(surface: Surface, level: u32, tileIndex: u32, raysMin: u32, scale: f32) -> TexelFit {
+	let texel = vec2<i32>(getTexel(surface, level));
+	let centerTile = vec2<u32>(texel) / TILE_SIZE;
+	var n = 0.;
+	//the sums of x and y, of xx, yy and xy, and per channel (sky, sun) of v, xv, yv and vv
+	var sp = vec2(0.);
+	var spp = vec3(0.);
+	var sv = vec2(0.);
+	var sxv = vec2(0.);
+	var syv = vec2(0.);
+	var svv = vec2(0.);
+	//the range of the sun visibility
+	var sunLow = 1.;
+	var sunHigh = 0.;
+	for(var y = -1; y <= 1; y++){
+		for(var x = -1; x <= 1; x++){
+			let neighbour = vec2<u32>(texel + vec2(x, y));
+			let tile = neighbour / TILE_SIZE;
+			var index = tileIndex;
+			if(any(tile != centerTile)){
+				index = find(surface.id, level, tile);
+			}
+			if(index == TILE_NONE){
+				continue;
+			}
+			let r = unpackTexelRays(atomicLoad(&lightingBuffer[getTexelIndex(index, neighbour)]));
+			if(r.y < raysMin || (LIGHTMAP_SUN && r.w * PACKED_SUN_SCALE < raysMin)){
+				continue;
+			}
+			let v = vec2(f32(r.x) / f32(r.y), select(0., f32(r.z) / f32(max(r.w, 1u)), LIGHTMAP_SUN));
+			let p = vec2(f32(x), f32(y));
+			n += 1.;
+			sp += p;
+			spp += vec3(p.x * p.x, p.y * p.y, p.x * p.y);
+			sv += v;
+			sxv += p.x * v;
+			syv += p.y * v;
+			svv += v * v;
+			sunLow = min(sunLow, v.y);
+			sunHigh = max(sunHigh, v.y);
+		}
+	}
+	var fit: TexelFit;
+	fit.finer = true;
+	if(n < 4.){
+		return fit;
+	}
+	let m = sp / n;
+	let cxx = spp.x - n * m.x * m.x;
+	let cyy = spp.y - n * m.y * m.y;
+	let cxy = spp.z - n * m.x * m.y;
+	let cxv = sxv - m.x * sv;
+	let cyv = syv - m.y * sv;
+	let cvv = svv - sv * sv / n;
+	let det = cxx * cyy - cxy * cxy;
+	//the slopes of the plane, or of a line where the texels are in a row
+	var a = vec2(0.);
+	var b = vec2(0.);
+	var rank = 2.;
+	if(det > 1e-3){
+		a = (cxv * cyy - cyv * cxy) / det;
+		b = (cyv * cxx - cxv * cxy) / det;
+		rank = 3.;
+	}else if(cxx > 1e-3){
+		a = cxv / cxx;
+	}else if(cyy > 1e-3){
+		b = cyv / cyy;
+	}
+	let variance = max(cvv - a * cxv - b * cyv, vec2(0.)) / (n - rank);
+	//the sun by its range instead: it is lit or not but for a penumbra, so what it has is edges, not gradients. All the
+	//texels have to agree (adaptiveSunThreshold 0), as a texel does for its sun rays to count for more (addPackedSun)
+	let threshold = uniforms.adaptiveThreshold * scale;
+	fit.finer = variance.x > threshold * threshold || (LIGHTMAP_SUN && sunHigh - sunLow > uniforms.adaptiveSunThreshold * scale);
+	fit.value = sv / n - a * m.x - b * m.y;
+	fit.slopeX = a;
+	fit.slopeY = b;
+	return fit;
+}
+
+//fillTexel: the weight of a coarser texel falls to 0 at this distance (in coarser texels) from the texel that is filled
+const FILL_RADIUS = 2.;
+
+/*
+uniforms.adaptive: the texel of a surface point at a level gets the lighting of a coarser level, which is a steady
+gradient there (fitTexels): as a full texel, so no cell bids on it and the lookup of the shading reads it as any other.
+The lighting is that of a plane fitted to the 4 x 4 texels of the coarser level around its center, the near ones
+weighing more ((1 - d2 / FILL_RADIUS2)2, which is 0 at the ones that come in or drop out from 1 texel to the next: no
+steps). The coarser texels hold as many rays as a texel of this level would, over 4 or 16 times the area: interpolated
+between the nearest 4 their noise showed as soft blotches the size of a coarser texel. The plane is of about 3 times
+the rays, and of the gradient, so it still runs on to the edge of a surface where the texels are on 1 side only.
+A texel that is full already stays, one with part of its paths is replaced: it would show as noise
+ */
+fn fillTexel(surface: Surface, level: u32, coarser: u32, fit: TexelFit) {
+	let texel = getTexel(surface, level);
+	let tileIndex = findOrInsert(surface.id, level, texel / TILE_SIZE, uniforms.frame);
+	if(tileIndex == TILE_NONE){
+		return;
+	}
+	let index = getTexelIndex(tileIndex, texel);
+	if(getTexelCount(index) >= uniforms.accumulationMax){
+		return;
+	}
+	//the center of the texel on the chart, in texels of the coarser level
+	let center = (vec2<f32>(vec2<i32>(texel) - vec2(TEXEL_OFFSET)) + .5) * getTexelSize(level) / getTexelSize(coarser);
+	let raysMin = u32(uniforms.accumulationMax * .5);
+	let q = center - .5;
+	let f = fract(q);
+	let texel0 = vec2<i32>(floor(q)) + vec2(TEXEL_OFFSET);
+	//the weighted sums of the fit, as fitTexels has them, and the range of the values
+	var n = 0.;
+	var sp = vec2(0.);
+	var spp = vec3(0.);
+	var sv = vec2(0.);
+	var sxv = vec2(0.);
+	var syv = vec2(0.);
+	var low = vec2(1.);
+	var high = vec2(0.);
+	var lastTile = vec2(0xFFFFFFFFu);
+	var lastIndex = TILE_NONE;
+	for(var y = -1; y <= 2; y++){
+		for(var x = -1; x <= 2; x++){
+			let t = vec2<u32>(texel0 + vec2(x, y));
+			let tile = t / TILE_SIZE;
+			if(any(tile != lastTile)){
+				lastIndex = find(surface.id, coarser, tile);
+				lastTile = tile;
+			}
+			if(lastIndex == TILE_NONE){
+				continue;
+			}
+			let r = unpackTexelRays(atomicLoad(&lightingBuffer[getTexelIndex(lastIndex, t)]));
+			if(r.y < raysMin || (LIGHTMAP_SUN && r.w * PACKED_SUN_SCALE < raysMin)){
+				continue;
+			}
+			//from the center of the texel that is filled to the center of this one
+			let p = vec2(f32(x), f32(y)) - f;
+			let falloff = max(1. - dot(p, p) / (FILL_RADIUS * FILL_RADIUS), 0.);
+			let w = falloff * falloff;
+			let v = vec2(f32(r.x) / f32(r.y), select(0., f32(r.z) / f32(max(r.w, 1u)), LIGHTMAP_SUN));
+			n += w;
+			sp += w * p;
+			spp += w * vec3(p.x * p.x, p.y * p.y, p.x * p.y);
+			sv += w * v;
+			sxv += w * p.x * v;
+			syv += w * p.y * v;
+			if(w > 0.){
+				low = min(low, v);
+				high = max(high, v);
+			}
+		}
+	}
+	var value: vec2<f32>;
+	if(n < 1e-3){
+		//none (the texel of the point at the coarser level is one of them, and full, so not expected): the plane of
+		//the fit, from the middle of that texel
+		let d = center - (vec2<f32>(vec2<i32>(getTexel(surface, coarser)) - vec2(TEXEL_OFFSET)) + .5);
+		value = fit.value + fit.slopeX * d.x + fit.slopeY * d.y;
+	}else{
+		let m = sp / n;
+		let cxx = spp.x - n * m.x * m.x;
+		let cyy = spp.y - n * m.y * m.y;
+		let cxy = spp.z - n * m.x * m.y;
+		let cxv = sxv - m.x * sv;
+		let cyv = syv - m.y * sv;
+		let det = cxx * cyy - cxy * cxy;
+		//the slopes of the plane, or of a line where the texels are in a row, as fitTexels
+		var sx = vec2(0.);
+		var sy = vec2(0.);
+		if(det > .01 * n * n){
+			sx = (cxv * cyy - cyv * cxy) / det;
+			sy = (cyv * cxx - cxv * cxy) / det;
+		}else if(cxx > .05 * n){
+			sx = cxv / cxx;
+		}else if(cyy > .05 * n){
+			sy = cyv / cyy;
+		}
+		//at the texel that is filled (p is 0 there). Within the range of the texels: where they are all on 1 side (the
+		//edge of a surface) a plane through a few of them would carry their noise further out
+		value = clamp(sv / n - sx * m.x - sy * m.y, low, high);
+	}
+	//the sun of the texels that were tested (fitTexels), which agree: the 4 x 4 here reach further, and a texel a bit
+	//off lit or not is one in a penumbra to the rest (isPenumbra)
+	value.y = fit.value.y;
+	value = saturate(value);
+	let caps = getPackedCaps();
+	//PACKED_SKY_MAX rays, which is over the cap (getPackedCaps): a texel that was filled, not traced, see claim_main
+	var rays = vec4(u32(round(value.x * f32(PACKED_SKY_MAX))), PACKED_SKY_MAX, 0u, 0u);
+	if(LIGHTMAP_SUN){
+		rays = vec4(rays.xy, u32(round(value.y * f32(caps.y))), caps.y);
+	}
+	atomicStore(&lightingBuffer[index], packTexelRays(rays));
+}
+
 /*
 1 claim_main: every cell inserts its tiles and bids on its texel, unless the texel is resolved
 2 select_main: the cell with the highest bid of a texel goes in traceCells, at most traceCellsMax of them
@@ -835,12 +1079,25 @@ fn claim_main(@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>) {
 	let cellID = GlobalInvocationID.xy;
 	let texelSlot = getCellTexelSlot(cellID);
 	traceCells[texelSlot] = TILE_NONE;
+	let adaptive = uniforms.adaptive != 0u && PACKED_TEXELS;
+	if(adaptive){
+		//the texel the cell bid on in the frame before had near hits as its finest level (trace_main): its claim keeps
+		//that, see below
+		let nearSlot = getCellNearSlot(cellID);
+		if(traceCells[nearSlot] == NEAR_SEEN){
+			let seen = traceCells[getCellBidSlot(cellID)];
+			if(seen != TILE_NONE){
+				atomicOr(&claimBuffer[seen], CLAIM_NEAR);
+			}
+		}
+		traceCells[nearSlot] = 0u;
+	}
 	let point = getCellPoint(cellID);
 	if(!point.valid){
 		return;
 	}
-	let indices = getCellTexels(point, true);
 	let levels = min(uniforms.ancestorLevels, ANCESTOR_LEVELS_MAX);
+	let indices = getCellTexels(point, true);
 	//before the count of the texel is read below: a texel that is reset is not resolved
 	if(uniforms.changeCount > 0u){
 		//the changes since the finest texel of the cell was last sampled only, none while it takes samples: its coarser
@@ -871,47 +1128,134 @@ fn claim_main(@builtin(global_invocation_id) GlobalInvocationID : vec3<u32>) {
 	//the coarser texels there, which are inside that 1 tile, got no samples either: nothing for the resolve to show
 	//but an open sky, white blocks on the ground. With it the resolve finds the coarser texel
 	var own = 0u;
-	while(own < levels && indices[own] == TILE_NONE){
-		own++;
+	//the texel that gets the rays of the cell, and the one whose claim it bids on (adaptive: the one of the level of
+	//the pixel, see below)
+	var texelIndex = TILE_NONE;
+	var claimIndex = TILE_NONE;
+	//uniforms.adaptive: a hit of a ray of the cell within this distance is a near one, see below
+	var nearDistance = 0.;
+	if(adaptive){
+		/*
+		The texel of the pixel's level first: full, and the cell is done, as ever. Else the coarsest level first: the
+		rays of the cell go to its texel there until that is full. Then to the one of the next finer level, but only
+		where that is needed, and so on down to the level of the pixel. Where it is not, the texels of the levels below
+		get no rays: they are filled from that level (fillTexel), and the lookup of the shading reads them as any other.
+		A finer level is needed where
+		- the full texels of the level are not a steady gradient (fitTexels), or
+		- something is near: adaptiveNearRays of the rays of a cell hit within adaptiveNear texels of the level
+		  (trace_main). Lighting changes over about the distance to what blocks it, so there it can change inside a
+		  texel, which the texels around it can't show: the dark line where a roof meets a higher wall, the grooves of
+		  a facade. The batch of such a cell goes to the texel of the finer level too, and a finer texel that has traced
+		  rays (not PACKED_SKY_MAX of them, a filled one) is the mark: from then on the cells in it trace for it.
+		  The finest level of a cell has no finer one to mark. Its texel keeps the mark itself (CLAIM_NEAR of its claim),
+		  for when it is a coarser level of a cell: after a zoom in the levels of before are full, and without the mark
+		  the new finer one was filled from them where a fresh lightmap would have sampled it.
+		The levels above the one that gets the rays get the batch too, as ever (trace_main), the ones below it don't.
+		The cell bids on the claim of the texel of the pixel's level whatever level its rays go to: 1 cell per such
+		texel traces, so a coarser texel gets the rays of all the cells in it in a frame, from all over it, as it does
+		as an ancestor. With the bid on the coarser texel itself 1 cell per frame traced for it, and a level took as
+		many frames as the finest one.
+		A texel with a quarter of its paths that is far off a gradient already (3 times the threshold: its noise is
+		twice that of a full one) doesn't wait to be full: the finer level starts, and fills it as its ancestor
+		 */
+		if(indices[0] != TILE_NONE && getTexelCount(indices[0]) >= uniforms.accumulationMax){
+			return;
+		}
+		let level = u32(getSurfaceLevel(point.surface.id, point.worldPosition, point.n));
+		let cap = getPackedCaps().x;
+		let raysFull = u32(uniforms.accumulationMax * .5);
+		let raysEarly = u32(uniforms.accumulationMax * .25);
+		for(var k = i32(levels); k >= 1; k--){
+			let index = indices[k];
+			if(index == TILE_NONE){
+				//no room for its tile: the finer level
+				continue;
+			}
+			//the finer texel has rays of its own, or this one had near hits as the finest level: it is needed
+			var started = (atomicLoad(&claimBuffer[index]) & CLAIM_NEAR) != 0u;
+			if(!started && indices[k - 1] != TILE_NONE){
+				let finerRays = unpackTexelRays(atomicLoad(&lightingBuffer[indices[k - 1]])).y;
+				started = finerRays > 0u && finerRays <= cap;
+			}
+			if(started){
+				continue;
+			}
+			let tileIndex = index / (TILE_SIZE * TILE_SIZE);
+			let count = getTexelCount(index);
+			if(count < uniforms.accumulationMax){
+				if(count >= f32(raysEarly) && fitTexels(point.surface, level + u32(k), tileIndex, raysEarly, 3.).finer){
+					continue;
+				}
+				own = u32(k);
+				texelIndex = index;
+				nearDistance = uniforms.adaptiveNear * getTexelSize(level + u32(k));
+				break;
+			}
+			let fit = fitTexels(point.surface, level + u32(k), tileIndex, raysFull, 1.);
+			if(fit.finer){
+				continue;
+			}
+			for(var j = k - 1; j >= 0; j--){
+				fillTexel(point.surface, level + u32(j), level + u32(k), fit);
+			}
+			return;
+		}
+		if(texelIndex == TILE_NONE){
+			texelIndex = indices[0];
+			nearDistance = uniforms.adaptiveNear * getTexelSize(level);
+		}
+		if(texelIndex == TILE_NONE){
+			return;
+		}
+		claimIndex = select(indices[0], texelIndex, indices[0] == TILE_NONE);
+	}else{
+		while(own < levels && indices[own] == TILE_NONE){
+			own++;
+		}
+		texelIndex = indices[own];
+		if(texelIndex == TILE_NONE){
+			return;
+		}
+		if(getTexelCount(texelIndex) >= uniforms.accumulationMax){
+			return;
+		}
+		claimIndex = texelIndex;
 	}
-	let texelIndex = indices[own];
-	if(texelIndex == TILE_NONE){
-		return;
+	traceCells[texelSlot] = claimIndex;
+	traceCells[getCellBidSlot(cellID)] = texelIndex;
+	if(adaptive){
+		traceCells[getCellNearSlot(cellID)] = bitcast<u32>(nearDistance);
 	}
-	if(getTexelCount(texelIndex) >= uniforms.accumulationMax){
-		return;
-	}
-	traceCells[texelSlot] = texelIndex;
 
 	//the texel gets a sample this frame, from this cell or the one that wins the bid, and so do the coarser texels
 	//above it: the frame of their claim is when they were last sampled, see resetStaleTexel. Not over a claim of this
 	//frame, which can be the bid of a cell that has the texel as its own
 	let stamp = (uniforms.frame & CLAIM_FRAME_MASK) << CLAIM_FRAME_SHIFT;
-	for(var i = own + 1u; i <= levels; i++){
-		if(indices[i] != TILE_NONE){
+	for(var i = own; i <= levels; i++){
+		if(indices[i] != TILE_NONE && indices[i] != claimIndex){
 			let ancestorClaim = &claimBuffer[indices[i]];
 			let ancestorOld = atomicLoad(ancestorClaim);
 			if((ancestorOld >> CLAIM_FRAME_SHIFT) != (stamp >> CLAIM_FRAME_SHIFT)){
 #ifdef HAS_ATOMIC_CAS
-				atomicCompareExchangeWeak(ancestorClaim, ancestorOld, stamp);
+				atomicCompareExchangeWeak(ancestorClaim, ancestorOld, stamp | (ancestorOld & CLAIM_NEAR));
 #else
-				casClaim(indices[i], ancestorOld, stamp);
+				casClaim(indices[i], ancestorOld, stamp | (ancestorOld & CLAIM_NEAR));
 #endif
 			}
 		}
 	}
 
 	let key = getClaimKey(cellID);
-	let claim = &claimBuffer[texelIndex];
+	let claim = &claimBuffer[claimIndex];
 	var old = atomicLoad(claim);
 	for(var i = 0u; i < 16u; i++){
-		if((old >> CLAIM_FRAME_SHIFT) == (key >> CLAIM_FRAME_SHIFT) && old >= key){
+		if((old >> CLAIM_FRAME_SHIFT) == (key >> CLAIM_FRAME_SHIFT) && (old & ~CLAIM_NEAR) >= key){
 			return;
 		}
 #ifdef HAS_ATOMIC_CAS
-		let cmp = atomicCompareExchangeWeak(claim, old, key);
+		let cmp = atomicCompareExchangeWeak(claim, old, key | (old & CLAIM_NEAR));
 #else
-		let cmp = casClaim(texelIndex, old, key);
+		let cmp = casClaim(claimIndex, old, key | (old & CLAIM_NEAR));
 #endif
 		if(cmp.exchanged){
 			return;
@@ -949,7 +1293,7 @@ fn select_main(
 	workgroupBarrier();
 	let texelIndex = traceCells[getCellTexelSlot(cellID)];
 	let key = getClaimKey(cellID);
-	var won = texelIndex != TILE_NONE && atomicLoad(&claimBuffer[texelIndex]) == key;
+	var won = texelIndex != TILE_NONE && (atomicLoad(&claimBuffer[texelIndex]) & ~CLAIM_NEAR) == key;
 	//the place of the cell among the ones of its workgroup that trace
 	var local = 0u;
 	if(won){
@@ -1003,6 +1347,8 @@ fn select_main(
 	}
 }
 
+//uniforms.adaptive: what a near hit of a sky ray adds to the sum of a thread, see trace_main
+const NEAR_HIT = 1024.;
 //the paths of a cell summed per thread, see trace_main, and its sun rays (LIGHTMAP_SUN)
 var<workgroup> pathSums: array<f32, TRACE_GROUP_SIZE>;
 var<workgroup> sunSums: array<f32, TRACE_GROUP_SIZE>;
@@ -1084,7 +1430,7 @@ fn trace_main(
 	//the sun rays the texel took (about: it counts them weighted), so they walk its sequence without gaps, see above
 	var sunIndex = 0u;
 	if(hasCell){
-		let texelIndex = traceCells[getCellTexelSlot(cellID)];
+		let texelIndex = traceCells[getCellBidSlot(cellID)];
 		wall = (point.surface.id & SURFACE_WALL) != 0u;
 		skyNormal = point.n;
 		if(PACKED_TEXELS){
@@ -1136,7 +1482,14 @@ fn trace_main(
 			//a visit weighs sampleCount
 			sunIndex = u32(sunTexel.y / f32(uniforms.sampleCount)) * sunRays;
 		}
-		let seed = getTexelSeed(texelIndex);
+		//of the texel the cell bid on: with uniforms.adaptive several cells trace for 1 coarser texel in a frame, from
+		//the same count of paths. Seeded by that texel they would all trace the same directions
+		let seed = getTexelSeed(traceCells[getCellTexelSlot(cellID)]);
+		//uniforms.adaptive: the sky rays that hit within this distance are counted, see below. 0 without it
+		var nearDistance = 0.;
+		if(uniforms.adaptive != 0u && PACKED_TEXELS){
+			nearDistance = bitcast<f32>(traceCells[getCellNearSlot(cellID)]);
+		}
 		let skyRo = point.worldPosition + point.n * MIN_DIST;
 		let d = distance(point.worldPosition, uniforms.cameraPosition);
 		let sunRo = point.worldPosition + point.n * max(MIN_DIST, d * SUN_RAY_BIAS);
@@ -1152,11 +1505,17 @@ fn trace_main(
 			}else{
 				ray = getPathRay(skyNormal, seed, i - sunRays, skyRays, wall);
 			}
-			if(ray.w > 0. && !isOccluded(ro, ray.xyz)){
-				if(sun){
-					sunSum += ray.w;
-				}else{
-					sum += ray.w;
+			if(ray.w > 0.){
+				let hit = getOccluderDistance(ro, ray.xyz);
+				if(hit < 0.){
+					if(sun){
+						sunSum += ray.w;
+					}else{
+						sum += ray.w;
+					}
+				}else if(!sun && hit < nearDistance){
+					//a near hit: counted in the same sum, NEAR_HIT each (the hits weigh 1 with PACKED_TEXELS and are few)
+					sum += NEAR_HIT;
 				}
 			}
 		}
@@ -1177,9 +1536,30 @@ fn trace_main(
 		sunTotal += sunSums[localIndex + i];
 	}
 	if(PACKED_TEXELS){
-		//the rays weigh 0 or 1, so the sums are the hits
+		//the rays weigh 0 or 1, so the sums are the hits, and NEAR_HIT per near hit (uniforms.adaptive)
+		let nearHits = u32(round(total)) / u32(NEAR_HIT);
+		total -= f32(nearHits) * NEAR_HIT;
 		let batch = vec4(u32(round(total)), skyRays * skyRayCount, u32(round(sunTotal)), sunRays);
-		addPackedBatch(getCellTexels(point, false), min(uniforms.ancestorLevels, ANCESTOR_LEVELS_MAX), batch, sunRayCount);
+		let packedIndices = getCellTexels(point, false);
+		let packedLevels = min(uniforms.ancestorLevels, ANCESTOR_LEVELS_MAX);
+		//adaptive: from the level of the texel the cell bid on (claim_main)
+		var first = 0u;
+		if(uniforms.adaptive != 0u){
+			let bid = traceCells[getCellBidSlot(cellID)];
+			while(first < packedLevels && packedIndices[first] != bid){
+				first++;
+			}
+			//something is near: the texel of the finer level gets the batch too, which starts it, see claim_main. The
+			//finest level has none: its texel is marked, by claim_main of the next frame (which has the claims)
+			if(nearHits >= uniforms.adaptiveNearRays){
+				if(first > 0u){
+					first--;
+				}else{
+					traceCells[getCellNearSlot(cellID)] = NEAR_SEEN;
+				}
+			}
+		}
+		addPackedBatch(packedIndices, packedLevels, first, batch, sunRayCount);
 		return;
 	}
 	let visibility = total / f32(max(skyRays, 1u));

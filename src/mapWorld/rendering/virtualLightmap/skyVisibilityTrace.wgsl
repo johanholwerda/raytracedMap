@@ -249,3 +249,143 @@ fn isOccluded(ro: vec3<f32>, rd: vec3<f32>) -> bool {
 	}
 	return false;
 }
+
+/*
+The adaptive lightmap (uniforms.adaptive of updateVirtualLightmap.wgsl), a prototype: isOccluded and what it calls once
+more, with the distance along the ray to what it hit, -1 for a ray that reaches the sky. Not the closest hit: the first
+one the traversal finds ends it, so the distance is an upper bound of the closest. Copies instead of 1 set of functions,
+so the shaders that only need isOccluded compile as they did
+ */
+fn getBuildingDistance(ro: vec3<f32>, rd: vec3<f32>, r0: vec4<f32>, r2: vec4<f32>) -> f32 {
+	let base = r0.x;
+	let top = r0.y;
+	let edgeStart = bitcast<u32>(r0.z);
+	let edgeCount = bitcast<u32>(r0.w) & CITY_EDGE_COUNT_MASK;
+	if(!hitsBuildingBox(ro, rd, r0, r2)){
+		return -1.;
+	}
+	var tCap = -1.;
+	if(rd.y < 0. && ro.y >= top){
+		tCap = (top - ro.y) / rd.y;
+	}else if(rd.y > 0. && ro.y <= base){
+		tCap = (base - ro.y) / rd.y;
+	}
+	let testCap = tCap > MIN_DIST;
+	let capPoint = ro.xz + rd.xz * tCap;
+	var inside = false;
+	let roIn = (ro.y >= base) & (ro.y <= top);
+	for(var i = 0u; i < edgeCount; i++){
+		let e = cityBuffer[edgeStart + i];
+		let a = e.xy;
+		let b = e.zw;
+		let d = b - a;
+		let denom = cross2(rd.xz, d);
+		let w = a - ro.xz;
+		let num = cross2(w, d);
+		let t = num / denom;
+		let s = cross2(w, rd.xz) / denom;
+		let y = ro.y + rd.y * t;
+		let lenSq = dot(d, d);
+		let along = -dot(w, d);
+		let crossing = (t > MIN_DIST) & (s >= 0.) & (s <= 1.) & (y >= base) & (y <= top);
+		let near = roIn & (denom > 0.) & (num * num < NEAR_WALL * NEAR_WALL * lenSq) & (along >= 0.) & (along <= lenSq);
+		if(crossing | near){
+			return select(0., t, crossing);
+		}
+		if(testCap && (a.y > capPoint.y) != (b.y > capPoint.y)){
+			let x = a.x + (capPoint.y - a.y) / (b.y - a.y) * d.x;
+			if(capPoint.x < x){
+				inside = !inside;
+			}
+		}
+	}
+	return select(-1., tCap, inside);
+}
+
+fn getTreeDistance(ro: vec3<f32>, rd: vec3<f32>, r0: vec4<f32>, r1: vec4<f32>) -> f32 {
+	let u = r1.zw;
+	let v = vec2(-u.y, u.x);
+	let w = ro.xz - r1.xy;
+	let p = vec3(dot(w, u), ro.y, dot(w, v));
+	let d = vec3(dot(rd.xz, u), rd.y, dot(rd.xz, v));
+	let invD = getInverseDirection(d);
+	let pInvD = p * invD;
+	let crownBase = r0.z;
+	let k = -r0.w;
+	let crown = intersectAABB(pInvD, invD, vec3(-1., crownBase, -1.), vec3(1., r0.y, 1.));
+	let trunk = intersectAABB(pInvD, invD, vec3(-k, r0.x, -k), vec3(k, crownBase, k));
+	if(crown.y > MIN_DIST && crown.x <= crown.y){
+		return max(crown.x, 0.);
+	}
+	if(trunk.y > MIN_DIST && trunk.x <= trunk.y){
+		return max(trunk.x, 0.);
+	}
+	return -1.;
+}
+
+fn getRecordDistance(ro: vec3<f32>, rd: vec3<f32>, record: u32) -> f32 {
+	let r0 = cityBuffer[record];
+	if(bitcast<u32>(r0.w) >= CITY_TREE){
+		return getTreeDistance(ro, rd, r0, cityBuffer[record + 1u]);
+	}
+	return getBuildingDistance(ro, rd, r0, cityBuffer[record + 2u]);
+}
+
+fn getOccluderDistance(ro: vec3<f32>, rd: vec3<f32>) -> f32 {
+	if(uniforms.cityTileCount == 0u){
+		return -1.;
+	}
+	let invRd = getInverseDirection(rd);
+	let roInvRd = ro * invRd;
+	var stack: array<u32, CITY_STACK_SIZE>;
+	var stackSize = 0u;
+	var node = getCityStart(ro, rd, invRd);
+	if(node == CITY_NONE){
+		return -1.;
+	}
+	loop {
+		let n0 = cityBuffer[node];
+		let n1 = cityBuffer[node + 1u];
+		let n2 = cityBuffer[node + 2u];
+		let n3 = cityBuffer[node + 3u];
+		let a = bitcast<u32>(n0.w);
+		let b = bitcast<u32>(n1.w);
+		let tA = intersectAABB(roInvRd, invRd, n0.xyz, n1.xyz);
+		let tB = intersectAABB(roInvRd, invRd, n2.xyz, n3.xyz);
+		var visitA = tA.y >= max(tA.x, 0.);
+		var visitB = tB.y >= max(tB.x, 0.);
+		if(visitA && a >= CITY_LEAF){
+			let t = getRecordDistance(ro, rd, a & ~CITY_LEAF);
+			if(t >= 0.){
+				return t;
+			}
+			visitA = false;
+		}
+		if(visitB && b >= CITY_LEAF){
+			let t = getRecordDistance(ro, rd, b & ~CITY_LEAF);
+			if(t >= 0.){
+				return t;
+			}
+			visitB = false;
+		}
+		if(visitA && visitB){
+			let aIsNear = tA.x <= tB.x;
+			node = select(b, a, aIsNear);
+			if(stackSize < CITY_STACK_SIZE){
+				stack[stackSize] = select(a, b, aIsNear);
+				stackSize++;
+			}
+			continue;
+		}
+		if(visitA || visitB){
+			node = select(b, a, visitA);
+			continue;
+		}
+		if(stackSize == 0u){
+			break;
+		}
+		stackSize--;
+		node = stack[stackSize];
+	}
+	return -1.;
+}
